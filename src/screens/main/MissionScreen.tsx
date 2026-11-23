@@ -13,8 +13,12 @@ import {
   AppState,
   AppStateStatus,
   Modal,
+  BackHandler,
+  Keyboard,
+  RefreshControl,
 } from 'react-native';
 import { RouteProp, useIsFocused, useRoute } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MainTabParamList } from '../../types/navigation';
 import { Colors, Spacing, BorderRadius, Typography, Shadows } from '../../constants/theme';
 import { StaffHeader } from '../../components/common/StaffHeader';
@@ -43,8 +47,14 @@ import { DeliveryCancelAction } from '../../components/delivery/DeliveryCancelAc
 
 import {
   ScanLine,
-  ChevronDown,
+  ArrowLeft,
   ArrowRight,
+  ChevronDown,
+  ChevronRight,
+  ClipboardList,
+  FileText,
+  Plus,
+  SlidersHorizontal,
   Check,
   MapPin,
   CheckCircle2,
@@ -54,7 +64,6 @@ import {
   User,
   Camera,
   QrCode,
-  Unlock,
   Package,
   Bell,
   ShieldCheck,
@@ -62,7 +71,6 @@ import {
   UserCheck,
   Clock,
   Truck,
-  Zap,
 } from 'lucide-react-native';
 import { QRScannerModal } from '../../components/scanning/QRScannerModal';
 import { FaceScanModal } from '../../components/scanning/FaceScanModal';
@@ -145,15 +153,49 @@ type TaskType =
   | 'dieu_robot_sos';
 
 type PriorityLevel = 'high' | 'normal' | 'low';
+type MissionSection = 'tracking' | 'create' | 'detail';
+const CREATE_STEPS = ['route', 'auth', 'items', 'review'] as const;
+type CreateStep = (typeof CREATE_STEPS)[number];
 
-const TASK_TYPES: { id: TaskType; label: string }[] = [
-  { id: 'dan_benh_nhan',       label: 'Dẫn bệnh nhân' },
-  { id: 'ho_tro_chi_duong',    label: 'Hỗ trợ chỉ đường' },
-  { id: 'van_chuyen_tai_lieu', label: 'Vận chuyển tài liệu' },
-  { id: 'van_chuyen_thuoc',    label: 'Vận chuyển thuốc' },
-  { id: 'van_chuyen_mau',      label: 'Vận chuyển máu xét nghiệm' },
-  { id: 'van_chuyen_vat_tu',   label: 'Vận chuyển vật tư y tế' },
-  { id: 'dieu_robot_sos',      label: 'Điều robot đến SOS' },
+const MISSION_TABS = [
+  { id: 'tracking', label: 'Theo dõi', icon: ClipboardList },
+  { id: 'create', label: 'Tạo giao nhận', icon: Plus },
+] as const;
+
+const AUTH_MODE_OPTIONS = [
+  {
+    id: 'qr',
+    title: 'Xác thực bằng mã QR',
+    description: 'Người gửi và người nhận hiển thị mã QR để robot quét.',
+    icon: QrCode,
+    color: Colors.primaryDark,
+    background: Colors.primaryLight,
+  },
+  {
+    id: 'face',
+    title: 'Gửi bằng QR · Nhận bằng khuôn mặt',
+    description: 'Người nhận cần có ảnh đã duyệt để xác thực trên camera robot.',
+    icon: Camera,
+    color: Colors.warningText,
+    background: Colors.warningSurface,
+  },
+  {
+    id: 'no_auth',
+    title: 'Giao tài liệu · Mã QR',
+    description: 'Dùng mã QR ở cả điểm lấy và điểm giao. Chọn sẵn loại hàng là tài liệu.',
+    icon: FileText,
+    color: Colors.primaryDark,
+    background: Colors.primaryLight,
+  },
+] as const;
+
+const PRIORITY_LABELS: Record<PriorityLevel, string> = { low: 'Thấp', normal: 'Bình thường', high: 'Cao' };
+
+const DELIVERY_ITEM_TYPES: { id: TaskType; label: string }[] = [
+  { id: 'van_chuyen_tai_lieu', label: 'Tài liệu' },
+  { id: 'van_chuyen_thuoc', label: 'Thuốc' },
+  { id: 'van_chuyen_mau', label: 'Mẫu máu xét nghiệm' },
+  { id: 'van_chuyen_vat_tu', label: 'Vật tư y tế' },
 ];
 
 const STEP_LABELS: Record<string, string> = {
@@ -176,6 +218,14 @@ const STEP_LABELS: Record<string, string> = {
 export const MissionScreen: React.FC = () => {
   const route = useRoute<RouteProp<MainTabParamList, 'Explore'>>();
   const isFocused = useIsFocused();
+  const insets = useSafeAreaInsets();
+  const [section, setSection] = useState<MissionSection>('tracking');
+  const [createStep, setCreateStep] = useState<CreateStep>('route');
+  const [submitIssue, setSubmitIssue] = useState('');
+  const createStepIndex = CREATE_STEPS.indexOf(createStep);
+  const [showOptions, setShowOptions] = useState(false);
+  const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
+  const handledFocusRequest = useRef('');
   const [appState, setAppState] = useState<AppStateStatus>(
     (AppState.currentState as AppStateStatus) || 'active'
   );
@@ -243,7 +293,6 @@ export const MissionScreen: React.FC = () => {
   const staffProfile = useStaffProfileStore((s) => s.staffMe?.staffProfile);
 
   const [authMode, setAuthMode] = useState<DeliveryAuthMode>('qr');
-  const [showAuthModeSheet, setShowAuthModeSheet] = useState(false);
   const [showAuthGuideDetail, setShowAuthGuideDetail] = useState(false);
   const [showMapSheet, setShowMapSheet] = useState(false);
   const [receiverFaceStatus, setReceiverFaceStatus] = useState<StaffFaceStatusResponse | null>(null);
@@ -269,6 +318,7 @@ export const MissionScreen: React.FC = () => {
   const [deliveryRoom, setDeliveryRoom] = useState<RoomDto | null>(null);
   const [deliveryEndpoint, setDeliveryEndpoint] = useState<EndpointResponse | null>(null);
   const [roomDutyWarning, setRoomDutyWarning] = useState<string | null>(null);
+  const [isResolvingRoomDuty, setIsResolvingRoomDuty] = useState(false);
   const [showDeliveryRoomModal, setShowDeliveryRoomModal] = useState(false);
   const [isLoadingFacility, setIsLoadingFacility] = useState(false);
 
@@ -290,9 +340,10 @@ export const MissionScreen: React.FC = () => {
   );
   const syncDeliveryNotifications = useDeliveryNotificationStore((s) => s.syncNow);
   const [snapshot, setSnapshot] = useState<JobSnapshot | null>(null);
-  const [manualJobIdInput, setManualJobIdInput] = useState('');
   const [isLoadingJobs, setIsLoadingJobs] = useState(false);
+  const [jobsError, setJobsError] = useState('');
   const [jobError, setJobError] = useState('');
+  const [attemptError, setAttemptError] = useState('');
   const [isSendingStepResponse, setIsSendingStepResponse] = useState(false);
   const [respondedStepId, setRespondedStepId] = useState('');
   const [scan, setScan] = useState<DeliveryScanContext | null>(null);
@@ -313,10 +364,14 @@ export const MissionScreen: React.FC = () => {
   const selectedJobId = useRef<string | null>(null);
   const jobReadRevision = useRef(0);
   const faceStatusReqIdRef = useRef(0);
+  const roomDutyRequestId = useRef(0);
+  const editedItem = useRef(false);
+  const submitCheckInFlight = useRef(false);
   const stepInFlight = useRef(false);
   const submitInFlight = useRef(false);
   const attemptRef = useRef<DeliveryAttempt | null>(null);
-  const scrollViewRef = useRef<React.ElementRef<typeof ScrollView> | null>(null);
+  const trackingScrollOffset = useRef(0);
+  const handoffScrollRef = useRef<React.ElementRef<typeof ScrollView> | null>(null);
   const handoffCardYRef = useRef<number>(0);
   const handoffActionOffsetYRef = useRef<number>(0);
   const deliveriesMapRef = useRef<Record<string, DeliveryResponse>>({});
@@ -341,16 +396,9 @@ export const MissionScreen: React.FC = () => {
   const scrollToHandoffControls = useCallback(() => {
     setTimeout(() => {
       const y = Math.max(0, handoffCardYRef.current + handoffActionOffsetYRef.current - 16);
-      scrollViewRef.current?.scrollTo({ y, animated: true });
+      handoffScrollRef.current?.scrollTo({ y, animated: true });
     }, 140);
   }, []);
-
-  const fromRoom = selectedPickupDuty
-    ? `${selectedPickupDuty.room.roomName} (${selectedPickupDuty.room.roomCode}) · phòng trực của bạn`
-    : senderDutyReason || 'Chưa xác định điểm lấy hàng (A)';
-  const toRoom = deliveryRoom
-    ? `${deliveryRoom.roomName} (${deliveryRoom.roomCode})`
-    : deliveryEndpoint?.endpointName || 'Chọn điểm giao hàng (B)';
 
   // Danh sách phòng trên bản đồ đang sử dụng cho Điểm giao hàng (B)
   const availableDeliveryRooms = React.useMemo(() => {
@@ -465,6 +513,9 @@ export const MissionScreen: React.FC = () => {
 
   // Chọn nhân viên trực -> Tự động điền phòng đang trực của người đó vào Điểm giao hàng (B)
   const handleStaffSelect = useCallback((staff: OnDutyStaffResponse) => {
+    roomDutyRequestId.current += 1;
+    setIsResolvingRoomDuty(false);
+    setSubmitIssue('');
     const matchedRoom = availableDeliveryRooms.find(room => room.roomId === staff.roomId);
     if (!matchedRoom) {
       setDeliveryRoom(null); setDeliveryEndpoint(null);
@@ -490,6 +541,8 @@ export const MissionScreen: React.FC = () => {
   }, [availableDeliveryRooms, availableEndpoints]);
 
   const handleClearStaff = useCallback(() => {
+    roomDutyRequestId.current += 1;
+    setIsResolvingRoomDuty(false);
     setSelectedReceiverStaff(null);
     setReceiver('');
     setReceiverAccountId('');
@@ -501,6 +554,11 @@ export const MissionScreen: React.FC = () => {
   // Chọn phòng nhận hàng (Điểm B) -> Lọc nhân viên trực tại phòng đó
   const handleSelectDeliveryRoom = useCallback(
     async (room: RoomDto) => {
+      const requestId = ++roomDutyRequestId.current;
+      const requestScope = scopeRef.current;
+      const isCurrent = () => scopeRef.current === requestScope && roomDutyRequestId.current === requestId;
+      setRoomDutyWarning(null);
+      setSubmitIssue('');
       setDeliveryRoom(room);
       setShowDeliveryRoomModal(false);
 
@@ -518,12 +576,14 @@ export const MissionScreen: React.FC = () => {
 
       // Lọc danh sách Staff để chỉ hiện người đang trực tại phòng đó
       if (activeMap) {
+        setIsResolvingRoomDuty(true);
         try {
           const res = await staffApi.getOnDutyStaff({
             mapId: activeMap.mapId,
             roomId: room.roomId,
           });
-          const staffInRoom = res.content || [];
+          if (!isCurrent()) return;
+          const staffInRoom = (res.content || []).filter((staff) => staff.roomId === room.roomId);
 
           if (staffInRoom.length === 0) {
             setRoomDutyWarning('Phòng này chưa có nhân viên đang trực.');
@@ -559,6 +619,8 @@ export const MissionScreen: React.FC = () => {
           }
         } catch (err) {
           console.log('Error loading staff for room:', err);
+        } finally {
+          if (isCurrent()) setIsResolvingRoomDuty(false);
         }
       }
     },
@@ -568,6 +630,8 @@ export const MissionScreen: React.FC = () => {
   // Đổi bản đồ -> Cập nhật lại các lựa chọn theo bản đồ mới
   const handleSelectMap = useCallback(
     (map: MapResponse) => {
+      roomDutyRequestId.current += 1;
+      setIsResolvingRoomDuty(false);
       const endpoints = allEndpoints.filter(
         (endpoint) => endpoint.mapId === map.mapId && endpoint.active !== false
       );
@@ -665,6 +729,7 @@ export const MissionScreen: React.FC = () => {
     }
     if (selectedJobId.current !== target) {
       selectedJobId.current = target;
+      handoffActionOffsetYRef.current = 0;
       setScan(null);
       setFaceMonitorContext(null);
       setRecentQrVerified(null);
@@ -672,7 +737,6 @@ export const MissionScreen: React.FC = () => {
       setSnapshot(null);
       setRespondedStepId('');
     }
-    setManualJobIdInput(target);
     setJobError('');
     const requestScope = scopeRef.current;
     try {
@@ -684,20 +748,53 @@ export const MissionScreen: React.FC = () => {
     }
   }, [refreshSelectedJob]);
 
+  const openJob = useCallback((jobId: string) => {
+    Keyboard.dismiss();
+    setSection('detail');
+    handoffScrollRef.current?.scrollTo({ y: 0, animated: false });
+    void followJob(jobId);
+  }, [followJob]);
+
+  const showTracking = useCallback(() => {
+    Keyboard.dismiss();
+    setSection('tracking');
+  }, []);
+
+  const goToCreateStep = useCallback((step: CreateStep) => {
+    if (submitCheckInFlight.current || submitInFlight.current) return;
+    Keyboard.dismiss();
+    setSubmitIssue('');
+    setCreateStep(step);
+  }, []);
+
   useEffect(() => {
-    const incomingJobId = route.params?.focusJobId;
-    if (!incomingJobId) return;
-    void followJob(incomingJobId);
-    const timer = setTimeout(() => {
-      if (handoffCardYRef.current > 0) {
-        scrollViewRef.current?.scrollTo({
-          y: Math.max(0, handoffCardYRef.current - 12),
-          animated: true,
-        });
+    if (Platform.OS !== 'android' || !isFocused || section === 'tracking') return;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (submitCheckInFlight.current || submitInFlight.current) return true;
+      if (section === 'create' && !pendingDeliveryLabel && createStepIndex > 0) {
+        goToCreateStep(CREATE_STEPS[createStepIndex - 1]);
+      } else {
+        showTracking();
       }
-    }, 120);
-    return () => clearTimeout(timer);
-  }, [route.params?.focusJobId, route.params?.focusJobNonce, followJob]);
+      return true;
+    });
+    return () => subscription.remove();
+  }, [isFocused, section, createStepIndex, pendingDeliveryLabel, goToCreateStep, showTracking]);
+
+  useEffect(() => {
+    const show = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow',
+      () => setIsKeyboardVisible(true)
+    );
+    const hide = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide',
+      () => setIsKeyboardVisible(false)
+    );
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, []);
 
   const getJobDisplayInfo = useCallback(
     (job: JobResponse) => {
@@ -751,18 +848,18 @@ export const MissionScreen: React.FC = () => {
 
       // 3. Trạng thái bằng tiếng Việt
       let statusLabel = 'Chờ điều phối';
-      let statusColor = '#D97706';
+      let statusColor: string = Colors.warningText;
       let statusBg = '#FEF3C7';
 
       switch (job.status) {
         case 'RUNNING':
-          statusLabel = 'Đang vận chuyển';
-          statusColor = '#0284C7';
+          statusLabel = 'Đang thực hiện';
+          statusColor = Colors.primaryDark;
           statusBg = '#E0F2FE';
           break;
         case 'QUEUED':
           statusLabel = 'Chờ điều phối';
-          statusColor = '#D97706';
+          statusColor = Colors.warningText;
           statusBg = '#FEF3C7';
           break;
         case 'ACCEPTED':
@@ -772,22 +869,22 @@ export const MissionScreen: React.FC = () => {
           break;
         case 'SUCCEEDED':
           statusLabel = 'Hoàn tất';
-          statusColor = '#059669';
+          statusColor = Colors.successText;
           statusBg = '#D1FAE5';
           break;
         case 'FAILED':
           statusLabel = 'Thất bại';
-          statusColor = '#DC2626';
+          statusColor = '#B42318';
           statusBg = '#FEE2E2';
           break;
         case 'CANCELLED':
           statusLabel = 'Đã hủy';
-          statusColor = '#64748B';
+          statusColor = '#475569';
           statusBg = '#F1F5F9';
           break;
         case 'RECOVERY_REQUIRED':
           statusLabel = 'Cần kiểm tra';
-          statusColor = '#EA580C';
+          statusColor = Colors.warningText;
           statusBg = '#FFEDD5';
           break;
         default:
@@ -797,6 +894,8 @@ export const MissionScreen: React.FC = () => {
       return {
         title,
         route,
+        fromText,
+        toText,
         statusLabel,
         statusColor,
         statusBg,
@@ -824,6 +923,7 @@ export const MissionScreen: React.FC = () => {
           Boolean((j.inputJson as any)?.pickup_endpoint_id)
       );
       setRecentJobs(deliveryJobs);
+      setJobsError('');
 
       // Nạp chi tiết DeliveryResponse cho các job có serviceRequestId chưa có trong cache
       const missingIds = Array.from(
@@ -853,7 +953,7 @@ export const MissionScreen: React.FC = () => {
       }
     } catch (error) {
       if (scopeRef.current === requestScope) {
-        setJobError((error as { message?: string })?.message || 'Không tải được danh sách nhiệm vụ.');
+        setJobsError((error as { message?: string })?.message || 'Không tải được danh sách nhiệm vụ.');
       }
     } finally {
       if (scopeRef.current === requestScope) setIsLoadingJobs(false);
@@ -963,6 +1063,8 @@ export const MissionScreen: React.FC = () => {
     selectedJobId.current = null;
     attemptRef.current = null;
     faceStatusReqIdRef.current += 1;
+    roomDutyRequestId.current += 1;
+    submitCheckInFlight.current = false;
     deliveriesMapRef.current = {};
     setDeliveriesMap({});
     setAttemptReady(false);
@@ -974,8 +1076,18 @@ export const MissionScreen: React.FC = () => {
     setRecentQrVerified(null);
     setRecentFaceVerified(null);
     setRecentJobs([]);
-    setManualJobIdInput('');
+    trackingScrollOffset.current = 0;
+    setSection('tracking');
+    setCreateStep('route');
+    setSubmitIssue('');
+    setIsResolvingRoomDuty(false);
+    setDeliveryRoom(null);
+    setDeliveryEndpoint(null);
+    setReceiverShiftId(undefined);
+    setRoomDutyWarning(null);
+    setJobsError('');
     setJobError('');
+    setAttemptError('');
     setPendingDeliveryLabel('');
     setIsSubmitting(false);
     setIsSendingStepResponse(false);
@@ -993,13 +1105,22 @@ export const MissionScreen: React.FC = () => {
       if (attempt?.payload?.authenticationMethod) {
         setAuthMode(attempt.payload.authenticationMethod === 'FACE_VERIFICATION' ? 'face' : 'qr');
       }
-      setPendingDeliveryLabel(attempt ? attempt.submitted ? 'Tìm lại Job' : attempt.requestId ? 'Gửi lại yêu cầu đã tạo' : 'Thử lại yêu cầu' : '');
+      setPendingDeliveryLabel(attempt ? attempt.submitted ? 'Tìm lại nhiệm vụ' : attempt.requestId ? 'Gửi lại yêu cầu đã tạo' : 'Thử lại yêu cầu' : '');
       setAttemptReady(true);
     }).catch(error => {
-      if (scopeRef.current === scope) setJobError(error?.message || 'Không đọc được yêu cầu đang chờ.');
+      if (scopeRef.current === scope) setAttemptError(error?.message || 'Không đọc được yêu cầu đang chờ.');
     });
     void loadRecentJobsAndDetail();
   }, [scope, user?.accountId, loadRecentJobsAndDetail]);
+
+  useEffect(() => {
+    const incomingJobId = route.params?.focusJobId;
+    if (!isFocused || !incomingJobId || !currentSenderAccount?.accountId) return;
+    const request = JSON.stringify([incomingJobId, route.params?.focusJobNonce]);
+    if (handledFocusRequest.current === request) return;
+    handledFocusRequest.current = request;
+    openJob(incomingJobId);
+  }, [currentSenderAccount?.accountId, isFocused, openJob, route.params?.focusJobId, route.params?.focusJobNonce]);
 
   // Kiểm tra trạng thái khuôn mặt của người nhận khi chọn chế độ Face hoặc đổi người nhận
   useEffect(() => {
@@ -1255,68 +1376,45 @@ export const MissionScreen: React.FC = () => {
   const currentItemUnit = currentCategoryAndUnit.unit;
   const quantityCheck = validateQuantity(quantity);
 
-  const submitValidationMessage = useMemo(() => {
-    const activePendingMethod = resolveAuthenticationMethod(authMode);
-    if (
-      attemptRef.current &&
-      pendingDeliveryLabel &&
-      !shouldDiscardAttemptForMethodChange(attemptRef.current, activePendingMethod)
-    ) {
-      return null;
-    }
+  const routeValidationMessage = useMemo(() => {
+    if (isLoadingFacility) return 'Đang tải bản đồ và danh sách phòng…';
     if (!activeMap) return 'Chưa chọn bản đồ hoạt động.';
     if (senderDutyReason) return senderDutyReason;
-    if (!selectedPickupDuty || !pickupEndpoint) {
-      return 'Chưa xác định phòng trực lấy hàng của bạn (Điểm A).';
+    if (!selectedPickupDuty || !pickupEndpoint) return 'Chưa xác định phòng trực lấy hàng.';
+    if (!deliveryRoom || !deliveryEndpoint) return 'Chọn phòng giao hàng để tiếp tục.';
+    if (selectedPickupDuty.room.roomId === deliveryRoom.roomId || pickupEndpoint.endpointId === deliveryEndpoint.endpointId) {
+      return 'Điểm lấy hàng và điểm giao hàng phải là hai vị trí khác nhau.';
     }
-    if (!deliveryRoom || !deliveryEndpoint) {
-      return 'Vui lòng chọn phòng giao hàng (Điểm B).';
+    if (isResolvingRoomDuty) return 'Đang tìm nhân viên trực tại phòng nhận…';
+    if (!receiver.trim() || !selectedReceiverStaff || selectedReceiverStaff.roomId !== deliveryRoom.roomId ||
+        !UUID_PATTERN.test(normalizedReceiverId)) {
+      return 'Chọn nhân viên nhận hàng đang trực.';
     }
-    if (
-      selectedPickupDuty.room.roomId === deliveryRoom.roomId ||
-      pickupEndpoint.endpointId === deliveryEndpoint.endpointId
-    ) {
-      return 'Điểm lấy hàng (A) và điểm giao hàng (B) phải ở hai vị trí khác nhau.';
-    }
-    if (!receiver.trim() || !receiverAccountId.trim()) {
-      return 'Vui lòng chọn nhân viên nhận hàng đang trực.';
-    }
-    if (!itemName.trim()) {
-      return 'Vui lòng nhập tên hàng cần vận chuyển.';
-    }
-    if (!quantityCheck.valid) {
-      return quantityCheck.error || 'Vui lòng nhập số lượng hợp lệ.';
-    }
-    if (authMode === 'face') {
-      if (isLoadingFaceStatus && !faceReadiness.ready) {
-        return 'Đang kiểm tra trạng thái khuôn mặt trên máy chủ...';
-      }
-      if (!faceReadiness.ready) {
-        return (
-          faceReadiness.blockingReason ||
-          'Chỉ người nhận cần có ảnh đại diện READY được Admin duyệt trước khi tạo đơn khuôn mặt (người giao dùng mã QR).'
-        );
-      }
+    if (!user?.accountId || !UUID_PATTERN.test(senderAccountId)) {
+      return 'Chưa xác định được tài khoản người gửi.';
     }
     return null;
   }, [
-    activeMap,
-    senderDutyReason,
-    selectedPickupDuty,
-    pickupEndpoint,
-    deliveryRoom,
-    deliveryEndpoint,
-    receiver,
-    receiverAccountId,
-    itemName,
-    quantityCheck.valid,
-    quantityCheck.error,
-    authMode,
-    pendingDeliveryLabel,
-    isLoadingFaceStatus,
-    faceReadiness.ready,
-    faceReadiness.blockingReason,
+    isLoadingFacility, activeMap, senderDutyReason, selectedPickupDuty, pickupEndpoint,
+    deliveryRoom, deliveryEndpoint, isResolvingRoomDuty, receiver, selectedReceiverStaff,
+    normalizedReceiverId, senderAccountId, user?.accountId,
   ]);
+  const authValidationMessage = authMode !== 'face'
+    ? null
+    : isLoadingFaceStatus
+      ? 'Đang kiểm tra trạng thái khuôn mặt…'
+      : faceReadiness.ready ? null : faceReadiness.blockingReason || 'Cần kiểm tra khuôn mặt người nhận.';
+  const itemsValidationMessage = !itemName.trim()
+    ? 'Nhập tên hàng cần vận chuyển.'
+    : !quantityCheck.valid
+      ? quantityCheck.error || 'Nhập số lượng hợp lệ.'
+      : null;
+  const stepValidation = {
+    route: routeValidationMessage,
+    auth: authValidationMessage,
+    items: itemsValidationMessage,
+    review: routeValidationMessage || authValidationMessage || itemsValidationMessage,
+  };
 
   const hasMatchingPendingAttempt = Boolean(
     attemptRef.current &&
@@ -1324,13 +1422,7 @@ export const MissionScreen: React.FC = () => {
       !shouldDiscardAttemptForMethodChange(attemptRef.current, resolveAuthenticationMethod(authMode))
   );
 
-  const canSubmit = hasMatchingPendingAttempt
-    ? !isSubmitting && attemptReady
-    : !isSubmitting && !isLoadingFacility && attemptReady && !submitValidationMessage;
-
-  const toggleTask = useCallback((id: TaskType) => {
-    setSelectedTasks(previous => previous.includes(id) ? previous.filter(task => task !== id) : [...previous, id]);
-  }, []);
+  const canSubmit = !isSubmitting && attemptReady && (hasMatchingPendingAttempt || !stepValidation.review);
 
   const handleSelectAuthMode = useCallback((mode: DeliveryAuthMode) => {
     setAuthMode(mode);
@@ -1340,6 +1432,7 @@ export const MissionScreen: React.FC = () => {
       setPendingDeliveryLabel('');
       void saveDeliveryAttempt(scopeRef.current, null).catch(() => {});
     }
+    if (editedItem.current) return;
     if (mode === 'no_auth') {
       setSelectedTasks(['van_chuyen_tai_lieu']);
       setItemName('Tài liệu y tế / Hồ sơ bệnh án');
@@ -1355,6 +1448,8 @@ export const MissionScreen: React.FC = () => {
   const handleDiscardPendingAttempt = useCallback(() => {
     attemptRef.current = null;
     setPendingDeliveryLabel('');
+    setSubmitIssue('');
+    setCreateStep('route');
     void saveDeliveryAttempt(scopeRef.current, null).catch(() => {});
   }, []);
 
@@ -1363,40 +1458,23 @@ export const MissionScreen: React.FC = () => {
     submitInFlight.current = true;
     attemptRef.current = attempt;
     setIsSubmitting(true);
+    setSubmitIssue('');
     const current = () => scopeRef.current === scope && attemptRef.current === attempt;
-    const isFaceAttempt =
-      resolveAuthenticationMethod(attempt.payload?.authenticationMethod) === 'FACE_VERIFICATION';
     try {
       await saveDeliveryAttempt(scope, attempt);
       const job = await continueDeliverySubmission(attempt, submissionApi, current, () => saveDeliveryAttempt(scope, attempt));
       if (!current()) return;
       if (!job?.jobId) {
-        Alert.alert('Đã gửi yêu cầu', 'Máy chủ đang tạo Job. Bấm Tìm lại Job để tiếp tục.');
+        setSubmitIssue('Yêu cầu đã được gửi. Bấm Tìm lại nhiệm vụ để kiểm tra kết quả.');
         return;
       }
       await saveDeliveryAttempt(scope, null);
+      if (!current()) return;
       attemptRef.current = null;
       setPendingDeliveryLabel('');
-      void followJob(job.jobId);
-      Alert.alert(
-        'Đã tạo nhiệm vụ giao hàng thành công! 🎉',
-        `Nhiệm vụ: ${itemName || 'Giao hàng y tế'}\nPhương thức: ${
-          isFaceAttempt ? 'Gửi QR · Nhận khuôn mặt' : 'Mã QR'
-        }\n\nLộ trình: ${fromRoom} → ${toRoom}\n\n${
-          isFaceAttempt
-            ? 'Robot đang di chuyển đến điểm lấy hàng (A). Khi Robot tới nơi, người gửi hiển thị mã QR cho Robot quét; tại điểm giao hàng (B), người nhận đứng trước Camera Robot để xác thực khuôn mặt mở khóa Servo.'
-            : 'Robot đang di chuyển đến điểm lấy hàng. Khi robot đến nơi và kích hoạt bước xác thực, bạn hãy mở mã QR để quét mở khóa Servo.'
-        }`,
-        [
-          { text: 'Đóng', style: 'cancel' },
-          {
-            text: 'Theo dõi nhiệm vụ',
-            onPress: () => {
-              void followJob(job.jobId);
-            },
-          },
-        ]
-      );
+      setCreateStep('route');
+      openJob(job.jobId);
+      void loadRecentJobsAndDetail();
     } catch (error) {
       if (!current()) return;
       const problem = error as { status?: number; message?: string };
@@ -1407,11 +1485,11 @@ export const MissionScreen: React.FC = () => {
           setPendingDeliveryLabel('');
         } catch { /* Keep the attempt until local persistence can be reconciled. */ }
       }
-      Alert.alert(attempt.requestId ? 'Chưa gửi được nhiệm vụ' : 'Chưa tạo được yêu cầu', problem.message || 'Hãy thử lại.');
+      setSubmitIssue(problem.message || 'Chưa gửi được nhiệm vụ. Vui lòng thử lại.');
     } finally {
       if (scopeRef.current === scope) {
         if (attemptRef.current === attempt) {
-          setPendingDeliveryLabel(attempt.submitted ? 'Tìm lại Job' : attempt.requestId ? 'Gửi lại yêu cầu đã tạo' : 'Thử lại yêu cầu');
+          setPendingDeliveryLabel(attempt.submitted ? 'Tìm lại nhiệm vụ' : attempt.requestId ? 'Gửi lại yêu cầu đã tạo' : 'Thử lại yêu cầu');
         }
         submitInFlight.current = false;
         setIsSubmitting(false);
@@ -1420,168 +1498,109 @@ export const MissionScreen: React.FC = () => {
   };
 
   const handleSubmit = async () => {
-    if (submitInFlight.current || !attemptReady) return;
+    if (submitCheckInFlight.current || submitInFlight.current || !canSubmit) return;
+    if (hasMatchingPendingAttempt && attemptRef.current) {
+      void sendDelivery(attemptRef.current);
+      return;
+    }
+    if (createStep !== 'review' || !activeMap || !selectedPickupDuty || !pickupEndpoint ||
+        !deliveryRoom || !deliveryEndpoint || quantityCheck.value === undefined) return;
+
+    submitCheckInFlight.current = true;
+    setIsSubmitting(true);
+    setSubmitIssue('');
     const targetMethod = resolveAuthenticationMethod(authMode);
-    if (attemptRef.current) {
-      if (shouldDiscardAttemptForMethodChange(attemptRef.current, targetMethod)) {
-        attemptRef.current = null;
-        setPendingDeliveryLabel('');
-        await saveDeliveryAttempt(scope, null).catch(() => {});
-      } else {
-        void sendDelivery(attemptRef.current);
-        return;
-      }
-    }
-    if (!activeMap) {
-      Alert.alert('Chưa chọn bản đồ', 'Vui lòng chọn bản đồ đang sử dụng.');
-      return;
-    }
-    if (senderDutyReason || !selectedPickupDuty || !pickupEndpoint) {
-      Alert.alert(
-        'Không thể lấy hàng từ ca trực',
-        senderDutyReason || 'Chưa xác định được phòng trực hợp lệ của người gửi trên bản đồ này.'
-      );
-      return;
-    }
-    if (!deliveryRoom || !deliveryEndpoint) {
-      Alert.alert(
-        'Thiếu điểm giao hàng',
-        'Vui lòng chọn phòng nhận hoặc nhân viên nhận hàng trên bản đồ.'
-      );
-      return;
-    }
-    if (
-      selectedPickupDuty.room.roomId === deliveryRoom.roomId ||
-      pickupEndpoint.endpointId === deliveryEndpoint.endpointId
-    ) {
-      Alert.alert('Trùng điểm A và B', 'Điểm lấy hàng (A) và điểm giao hàng (B) phải ở hai vị trí khác nhau.');
-      return;
-    }
-
-    const senderId = (currentSenderAccount?.accountId || user?.accountId || '').trim().toLowerCase();
-    const receiverId = receiverAccountId.trim().toLowerCase();
-    if (!user?.accountId || !UUID_PATTERN.test(senderId) || !UUID_PATTERN.test(receiverId)) {
-      Alert.alert('Thiếu tài khoản được phân công', 'Nhập Account ID (UUID) của người gửi và người nhận.');
-      return;
-    }
-    const quantityValidation = validateQuantity(quantity);
-    if (!quantityValidation.valid || quantityValidation.value === undefined) {
-      Alert.alert(
-        'Số lượng không hợp lệ',
-        quantityValidation.error || 'Vui lòng nhập số lượng nguyên dương từ 1 đến 2.147.483.647.'
-      );
-      return;
-    }
-    const itemQuantity = quantityValidation.value;
-    if (!itemName.trim() || !receiver.trim()) {
-      Alert.alert('Thiếu thông tin giao hàng', 'Vui lòng nhập đầy đủ tên hàng và người nhận.');
-      return;
-    }
-    if (authMode === 'face') {
-      const latestReadiness = await refreshFaceReadiness();
-      if (!latestReadiness || !latestReadiness.ready) {
-        Alert.alert(
-          'Chưa đủ điều kiện xác thực khuôn mặt',
-          latestReadiness?.blockingReason ||
-            faceReadiness.blockingReason ||
-            'Cần ảnh đại diện của người nhận ở trạng thái READY do Admin duyệt trước khi tạo đơn khuôn mặt (người giao dùng mã QR).'
-        );
-        return;
-      }
-    }
-
-    // Kiểm tra lại ca trực của người nhận trước khi gửi
-    if (selectedReceiverStaff?.shiftId) {
-      try {
-        const dutyCheck = await staffApi.getOnDutyStaff({
-          mapId: activeMap.mapId,
-          roomId: deliveryRoom.roomId,
-        });
-        const stillOnDuty = (dutyCheck.content || []).find(
-          (s) => s.accountId.toLowerCase() === receiverId && s.shiftId === selectedReceiverStaff.shiftId
-        );
-        if (!stillOnDuty) {
-          Alert.alert(
-            'Ca trực đã thay đổi ⚠️',
-            `Người nhận (${receiver}) không còn trong ca trực hợp lệ tại phòng ${deliveryRoom.roomName}. Danh sách đã được làm mới, vui lòng chọn lại.`
-          );
-          setSelectedReceiverStaff(null);
-          setReceiver('');
-          setReceiverAccountId('');
-          setReceiverShiftId(undefined);
+    const itemQuantity = quantityCheck.value;
+    const current = () => scopeRef.current === scope;
+    try {
+      if (authMode === 'face') {
+        const latestReadiness = await refreshFaceReadiness();
+        if (!current()) return;
+        if (!latestReadiness?.ready) {
+          setCreateStep('auth');
+          setSubmitIssue(latestReadiness?.blockingReason || 'Chưa xác minh được khuôn mặt người nhận. Vui lòng thử lại.');
           return;
         }
-      } catch (checkErr) {
-        console.log('Error verifying receiver duty:', checkErr);
+      }
+
+      if (selectedReceiverStaff?.shiftId) {
+        try {
+          const dutyCheck = await staffApi.getOnDutyStaff({
+            mapId: activeMap.mapId,
+            roomId: deliveryRoom.roomId,
+          });
+          if (!current()) return;
+          const stillOnDuty = (dutyCheck.content || []).some(
+            (staff) => staff.accountId.toLowerCase() === normalizedReceiverId &&
+              staff.shiftId === selectedReceiverStaff.shiftId && staff.roomId === deliveryRoom.roomId
+          );
+          if (!stillOnDuty) {
+            handleClearStaff();
+            setCreateStep('route');
+            setSubmitIssue('Ca trực của người nhận đã thay đổi. Hãy chọn lại nhân viên đang trực.');
+            return;
+          }
+        } catch (error) {
+          if (!current()) return;
+          console.log('Error verifying receiver duty:', error);
+        }
+      }
+      if (!current()) return;
+
+      const { category: itemCategory, unit } = getItemCategoryAndUnit(selectedTasks);
+
+      const modeTag =
+        authMode === 'no_auth'
+          ? '[CHẾ ĐỘ: GIAO TÀI LIỆU · XÁC NHẬN QR]'
+          : authMode === 'qr'
+          ? '[CHẾ ĐỘ: CẦN XÁC NHẬN QR - MỞ KHÓA SERVO]'
+          : `[CHẾ ĐỘ: HÀNG QUAN TRỌNG · GỬI QR / NHẬN KHUÔN MẶT (${receiver.trim()})]`;
+      const deliveryNote = notes.trim() ? `${modeTag} ${notes.trim()}` : modeTag;
+
+      const payload = {
+        mapId: activeMap.mapId,
+        targetMode: 'ENDPOINT' as const,
+        pickupRoomId: selectedPickupDuty.room.roomId,
+        pickupEndpointId: pickupEndpoint.endpointId,
+        deliveryRoomId: deliveryRoom.roomId,
+        deliveryEndpointId: deliveryEndpoint.endpointId,
+        expectedSenderAccountId: senderAccountId,
+        expectedReceiverAccountId: normalizedReceiverId,
+        receiverShiftId: receiverShiftId || selectedReceiverStaff?.shiftId || undefined,
+        recipientName: receiver.trim(),
+        requiresConfirmation: true,
+        authenticationMethod: targetMethod,
+        priority: { high: 80, normal: 50, low: 20 }[priority],
+        deliveryNote,
+        items: [
+          {
+            itemCode: 'ITEM-01',
+            itemName: itemName.trim(),
+            itemCategory,
+            unit,
+            quantity: itemQuantity,
+            sensitive: targetMethod === 'FACE_VERIFICATION',
+          },
+        ],
+      };
+
+      const nextAttempt = prepareDeliveryAttempt(
+        null,
+        payload,
+        () => globalThis.crypto?.randomUUID?.() ||
+          'delivery-' + Date.now() + '-' + Math.random().toString(36).slice(2)
+      );
+      void sendDelivery(nextAttempt);
+    } catch (error) {
+      if (current()) {
+        setSubmitIssue((error as { message?: string })?.message || 'Chưa gửi được nhiệm vụ. Vui lòng thử lại.');
+      }
+    } finally {
+      if (current()) {
+        submitCheckInFlight.current = false;
+        if (!submitInFlight.current) setIsSubmitting(false);
       }
     }
-
-    const { category: itemCategory, unit } = getItemCategoryAndUnit(selectedTasks);
-
-    const modeTag =
-      authMode === 'no_auth'
-        ? '[CHẾ ĐỘ: KHÔNG CẦN XÁC NHẬN - GIAO MỞ TỰ DO]'
-        : authMode === 'qr'
-        ? '[CHẾ ĐỘ: CẦN XÁC NHẬN QR - MỞ KHÓA SERVO]'
-        : `[CHẾ ĐỘ: HÀNG QUAN TRỌNG · GỬI QR / NHẬN KHUÔN MẶT (${receiver.trim()})]`;
-    const deliveryNote = notes.trim() ? `${modeTag} ${notes.trim()}` : modeTag;
-
-    const payload = {
-      mapId: activeMap.mapId,
-      targetMode: 'ENDPOINT' as const,
-      pickupRoomId: selectedPickupDuty.room.roomId,
-      pickupEndpointId: pickupEndpoint.endpointId,
-      deliveryRoomId: deliveryRoom.roomId,
-      deliveryEndpointId: deliveryEndpoint.endpointId,
-      expectedSenderAccountId: senderId,
-      expectedReceiverAccountId: receiverId,
-      receiverShiftId: receiverShiftId || selectedReceiverStaff?.shiftId || undefined,
-      recipientName: receiver.trim(),
-      requiresConfirmation: true,
-      authenticationMethod: targetMethod,
-      priority: { high: 80, normal: 50, low: 20 }[priority],
-      deliveryNote,
-      items: [
-        {
-          itemCode: 'ITEM-01',
-          itemName: itemName.trim(),
-          itemCategory,
-          unit,
-          quantity: itemQuantity,
-          sensitive: targetMethod === 'FACE_VERIFICATION',
-        },
-      ],
-    };
-
-    const modeName =
-      authMode === 'no_auth'
-        ? '🔓 Giao mở / Mặc định QR theo BE'
-        : authMode === 'qr'
-        ? '🛡️ Cần xác nhận QR (Khóa Servo)'
-        : '👤 Gửi QR · Nhận khuôn mặt (Hàng quan trọng)';
-
-    Alert.alert(
-      'Xác nhận tạo nhiệm vụ giao hàng',
-      `Phương thức: ${modeName} (${targetMethod})\nLộ trình: ${fromRoom} → ${toRoom}\nVật phẩm: ${itemName.trim()} × ${itemQuantity}\nNgười nhận: ${receiver.trim()} (${receiverId})`,
-      [
-        { text: 'Hủy', style: 'cancel' },
-        {
-          text: 'Tạo & gửi',
-          onPress: () => {
-            if (submitInFlight.current || scopeRef.current !== scope) return;
-            if (attemptRef.current && !shouldDiscardAttemptForMethodChange(attemptRef.current, targetMethod)) return;
-            const nextAttempt = prepareDeliveryAttempt(
-              null,
-              payload,
-              () =>
-                globalThis.crypto?.randomUUID?.() ||
-                'delivery-' + Date.now() + '-' + Math.random().toString(36).slice(2)
-            );
-            void sendDelivery(nextAttempt);
-          },
-        },
-      ]
-    );
   };
 
   const responseLabel = response?.responseType === 'PAYLOAD_CONFIRMED'
@@ -1596,288 +1615,389 @@ export const MissionScreen: React.FC = () => {
     isFaceJob && activeJob && recentFaceVerified && recentFaceVerified.jobId === activeJob.jobId
   );
 
+  const listContentOffset = useMemo(() => section === 'tracking'
+    ? { x: 0, y: trackingScrollOffset.current }
+    : undefined, [section]);
+  const activeJobInfo = activeJob ? getJobDisplayInfo(activeJob) : null;
+  const activeAuthOption = AUTH_MODE_OPTIONS.find(({ id }) => id === authMode) ?? AUTH_MODE_OPTIONS[0];
+  const dockClearance = Platform.OS === 'ios' ? Math.max(insets.bottom - 4, 12) + 76 : 92;
+  const showCreateFooter = section === 'create' && !isKeyboardVisible;
+  const showHandoffFooter = section === 'detail' && Boolean(qrContext || response);
+  const isFinalCreateStep = createStep === 'review' || hasMatchingPendingAttempt;
+  const canContinueCreate = isFinalCreateStep ? canSubmit : !isSubmitting && !stepValidation[createStep];
+  const submitLabel = hasMatchingPendingAttempt ? pendingDeliveryLabel : 'Tạo nhiệm vụ giao hàng';
+  const formFeedback = submitIssue || (hasMatchingPendingAttempt
+    ? attemptError
+    : isFinalCreateStep
+      ? attemptError || stepValidation.review
+      : stepValidation[createStep]);
+  const reviewSections = [
+    {
+      step: 'route',
+      title: 'Lộ trình và người nhận',
+      icon: MapPin,
+      fields: [
+        ...(availableMaps.length > 1 ? [{ label: 'Bản đồ', value: activeMap?.mapName }] : []),
+        {
+          label: 'Điểm lấy hàng',
+          value: selectedPickupDuty ? selectedPickupDuty.room.roomName + ' (' + selectedPickupDuty.room.roomCode + ')' : null,
+        },
+        {
+          label: 'Điểm giao hàng',
+          value: deliveryRoom ? deliveryRoom.roomName + ' (' + deliveryRoom.roomCode + ')' : null,
+        },
+        { label: 'Người nhận', value: receiver },
+      ],
+    },
+    {
+      step: 'auth',
+      title: 'Phương thức xác thực',
+      icon: ShieldCheck,
+      fields: [{ label: 'Xác nhận', value: activeAuthOption.title }],
+    },
+    {
+      step: 'items',
+      title: 'Thông tin hàng',
+      icon: Package,
+      fields: [
+        { label: 'Loại hàng', value: DELIVERY_ITEM_TYPES.find(({ id }) => selectedTasks.includes(id))?.label },
+        { label: 'Vật phẩm', value: itemName.trim() },
+        { label: 'Số lượng', value: `${quantityCheck.value ?? quantity} ${currentItemUnit}` },
+        { label: 'Ưu tiên', value: PRIORITY_LABELS[priority] },
+        ...(notes.trim() ? [{ label: 'Ghi chú', value: notes.trim() }] : []),
+      ],
+    },
+  ] as const;
+
+  const refreshTracking = () => {
+    if (isLoadingJobs) return;
+    void loadRecentJobsAndDetail();
+    void loadDeliveryNotifications();
+  };
+
   return (
     <KeyboardAvoidingView style={styles.root} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <StaffHeader />
-      <ScrollView
-        ref={scrollViewRef}
-        contentContainerStyle={styles.content}
-        keyboardShouldPersistTaps="handled"
-      >
-        <Text style={styles.eyebrow}>GIAO NHẬN HÀNG</Text>
-        <Text style={styles.title}>Nhiệm vụ của bạn</Text>
-        <Text style={styles.muted}>Theo dõi robot, xác thực tại điểm gửi và điểm nhận, xác nhận từng bước bàn giao.</Text>
-
-        <View
-          style={styles.card}
-          onLayout={(event) => {
-            handoffCardYRef.current = event.nativeEvent.layout.y;
-          }}
-        >
-          <View style={styles.row}>
-            <Text style={styles.heading}>Theo dõi giao nhận</Text>
-            <TouchableOpacity
-              style={styles.smallButton}
-              disabled={isLoadingJobs}
-              onPress={() => {
-                void loadRecentJobsAndDetail(selectedJobId.current || undefined);
-                void loadDeliveryNotifications();
-              }}
-            >
-              {isLoadingJobs ? <ActivityIndicator color={Colors.primary} /> : <RefreshCw size={18} color={Colors.primary} />}
-              <Text style={styles.link}>Làm mới</Text>
-            </TouchableOpacity>
+      {section === 'detail' ? (
+        <View style={[styles.shell, styles.detailTopBar]}>
+          <TouchableOpacity
+            style={styles.iconButton}
+            onPress={showTracking}
+            accessibilityRole="button"
+            accessibilityLabel="Quay về danh sách nhiệm vụ"
+            activeOpacity={0.75}
+          >
+            <ArrowLeft size={22} color={Colors.heroSurface} />
+          </TouchableOpacity>
+          <Text style={styles.detailHeading} accessibilityRole="header">Chi tiết giao nhận</Text>
+          <TouchableOpacity
+            style={styles.iconButton}
+            onPress={() => { if (selectedJobId.current) void followJob(selectedJobId.current); }}
+            accessibilityRole="button"
+            accessibilityLabel="Làm mới trạng thái nhiệm vụ"
+            activeOpacity={0.75}
+          >
+            <RefreshCw size={18} color={Colors.heroSurface} />
+          </TouchableOpacity>
+        </View>
+      ) : (
+        <View style={styles.missionHeader}>
+          <View style={styles.shell}>
+            {section === 'tracking' && <View style={styles.missionTitleRow}>
+              <View style={styles.flex}>
+                <Text style={styles.title} accessibilityRole="header">Nhiệm vụ</Text>
+                <Text style={styles.missionSubtitle}>Giao nhận bằng robot</Text>
+              </View>
+              <View style={styles.missionIcon}><Truck size={24} color={Colors.primaryDark} strokeWidth={1.8} /></View>
+            </View>}
+            <View style={styles.missionTabs}>
+              {MISSION_TABS.map(({ id, label, icon: Icon }) => {
+                const selected = section === id;
+                return (
+                  <TouchableOpacity
+                    key={id}
+                    style={[styles.missionTab, selected && styles.missionTabSelected]}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected }}
+                    onPress={() => id === 'tracking' ? showTracking() : setSection('create')}
+                    activeOpacity={0.8}
+                  >
+                    <Icon size={17} color={selected ? Colors.primaryDark : Colors.textMuted} />
+                    <Text style={[styles.missionTabLabel, selected && styles.missionTabLabelSelected]}>{label}</Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
           </View>
-
+        </View>
+      )}
+      <ScrollView
+        key={section === 'create' ? hasMatchingPendingAttempt ? 'create-pending' : createStep : section}
+        ref={section === 'detail' ? handoffScrollRef : undefined}
+        style={styles.flex}
+        contentOffset={listContentOffset}
+        onScroll={section === 'tracking' ? (event) => {
+          trackingScrollOffset.current = Math.max(0, event.nativeEvent.contentOffset.y);
+        } : undefined}
+        scrollEventThrottle={32}
+        contentContainerStyle={[styles.shell, styles.content, {
+          paddingBottom: showCreateFooter || showHandoffFooter || isKeyboardVisible ? 20 : dockClearance + 20,
+        }]}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+        refreshControl={section === 'tracking' ? (
+          <RefreshControl refreshing={isLoadingJobs && recentJobs.length > 0} onRefresh={refreshTracking} tintColor={Colors.actionSurface} colors={[Colors.actionSurface]} />
+        ) : undefined}
+      >
+        {section === 'tracking' && <>
           {deliveryNotifications.length > 0 && (
             <View style={styles.deliveryNoticeSection}>
               <View style={styles.deliveryNoticeHeader}>
-                <Bell size={16} color="#0369A1" />
-                <Text style={styles.deliveryNoticeHeaderText}>
-                  Bạn có đơn giao hàng cần theo dõi ({deliveryNotifications.length})
+                <Bell size={17} color={Colors.primaryDark} />
+                <Text style={styles.deliveryNoticeHeaderText} accessibilityRole="header">
+                  Bạn có đơn giao hàng cần theo dõi
                 </Text>
+                <Text style={styles.noticeCount}>{deliveryNotifications.length}</Text>
               </View>
-              {deliveryNotifications.map((notif) => (
+              {deliveryNotifications.map((notif, index) => (
                 <TouchableOpacity
                   key={notif.alertId}
-                  style={styles.deliveryNoticeCard}
+                  style={[styles.deliveryNoticeCard, index > 0 && styles.rowDivider]}
                   onPress={() => {
+                    setSection('detail');
                     void followJob(notif.jobId);
                   }}
-                  activeOpacity={0.82}
+                  accessibilityRole="button"
+                  activeOpacity={0.8}
                 >
                   <View style={styles.deliveryNoticeBody}>
-                    <Text style={styles.deliveryNoticeTitle} numberOfLines={1}>
-                      {notif.title}
-                    </Text>
-                    <Text style={styles.deliveryNoticeRoute} numberOfLines={1}>
-                      {notif.routeSummary}
-                    </Text>
-                    <Text style={styles.deliveryNoticeMsg} numberOfLines={2}>
-                      {notif.message}
-                    </Text>
+                    <Text style={styles.deliveryNoticeTitle} numberOfLines={2}>{notif.title}</Text>
+                    <Text style={styles.deliveryNoticeRoute} numberOfLines={2}>{notif.routeSummary}</Text>
+                    <Text style={styles.deliveryNoticeMsg} numberOfLines={2}>{notif.message}</Text>
                   </View>
-                  <View style={styles.deliveryNoticeAction}>
-                    <Text style={styles.deliveryNoticeActionText}>Theo dõi</Text>
-                    <ArrowRight size={14} color="#FFFFFF" />
-                  </View>
+                  <ChevronRight size={20} color={Colors.primaryDark} />
                 </TouchableOpacity>
               ))}
             </View>
           )}
-          {/* Danh sách nhiệm vụ giao nhận của tài khoản */}
           <View style={styles.deliveryJobList}>
-            {recentJobs.length === 0 ? (
+            <View style={styles.row}>
+              <Text style={[styles.heading, styles.flex]} accessibilityRole="header">Giao nhận gần đây</Text>
+              <TouchableOpacity
+                style={styles.iconButton}
+                disabled={isLoadingJobs}
+                onPress={refreshTracking}
+                accessibilityRole="button"
+                accessibilityLabel="Làm mới danh sách nhiệm vụ"
+                accessibilityState={{ disabled: isLoadingJobs, busy: isLoadingJobs }}
+                activeOpacity={0.75}
+              >
+                {isLoadingJobs
+                  ? <ActivityIndicator size="small" color={Colors.actionSurface} />
+                  : <RefreshCw size={18} color={Colors.heroSurface} />}
+              </TouchableOpacity>
+            </View>
+            {!!jobsError && <Text accessibilityRole="alert" style={styles.error}>{jobsError}</Text>}
+            {recentJobs.length === 0 && !jobsError && (
               <View style={styles.emptyJobsBox}>
-                <Package size={26} color="#94A3B8" />
-                <Text style={styles.emptyJobsText}>
+                <View style={styles.emptyJobsIcon}>
                   {isLoadingJobs
-                    ? 'Đang tải danh sách nhiệm vụ giao nhận...'
-                    : 'Chưa có nhiệm vụ giao nhận nào trong phạm vi tài khoản của bạn.'}
+                    ? <ActivityIndicator color={Colors.actionSurface} />
+                    : <Package size={24} color={Colors.actionSurface} />}
+                </View>
+                <Text style={styles.emptyJobsTitle}>
+                  {isLoadingJobs ? 'Đang tải nhiệm vụ…' : 'Chưa có nhiệm vụ giao nhận'}
                 </Text>
-              </View>
-            ) : (
-              recentJobs.map((job) => {
-                const info = getJobDisplayInfo(job);
-                const isSelected = activeJob?.jobId === job.jobId;
-                return (
+                {!isLoadingJobs && (
                   <TouchableOpacity
-                    key={job.jobId}
-                    style={[
-                      styles.jobItemCard,
-                      isSelected && styles.jobItemCardActive,
-                    ]}
-                    onPress={() => {
-                      void followJob(job.jobId);
-                    }}
-                    activeOpacity={0.8}
+                    style={styles.emptyJobsAction}
+                    onPress={() => setSection('create')}
+                    accessibilityRole="button"
+                    activeOpacity={0.75}
                   >
-                    <View style={styles.jobItemHeader}>
-                      <View style={styles.jobItemTitleRow}>
-                        <View
-                          style={[
-                            styles.jobItemIconBox,
-                            isSelected && { backgroundColor: '#E0F2FE' },
-                          ]}
-                        >
-                          <Truck
-                            size={16}
-                            color={isSelected ? Colors.primary : Colors.textSecondary}
-                          />
-                        </View>
-                        <Text
-                          style={[
-                            styles.jobItemTitle,
-                            isSelected && { color: Colors.primary },
-                          ]}
-                          numberOfLines={1}
-                        >
-                          {info.title}
-                        </Text>
-                      </View>
-                      <View
-                        style={[
-                          styles.jobItemMethodBadge,
-                          info.authMethod === 'FACE_VERIFICATION'
-                            ? styles.jobItemMethodBadgeFace
-                            : styles.jobItemMethodBadgeQr,
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.jobItemMethodBadgeText,
-                            info.authMethod === 'FACE_VERIFICATION'
-                              ? styles.jobItemMethodBadgeTextFace
-                              : styles.jobItemMethodBadgeTextQr,
-                          ]}
-                        >
-                          {info.authMethodLabel}
-                        </Text>
-                      </View>
-                      <View
-                        style={[
-                          styles.jobItemStatusBadge,
-                          { backgroundColor: info.statusBg },
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.jobItemStatusText,
-                            { color: info.statusColor },
-                          ]}
-                        >
-                          {info.statusLabel}
-                        </Text>
-                      </View>
-                    </View>
-
-                    <View style={styles.jobItemRouteRow}>
-                      <MapPin size={13} color="#64748B" />
-                      <Text style={styles.jobItemRouteText} numberOfLines={1}>
-                        {info.route}
-                      </Text>
-                    </View>
+                    <Plus size={17} color={Colors.primaryDark} />
+                    <Text style={styles.emptyJobsActionText}>Tạo giao nhận</Text>
                   </TouchableOpacity>
-                );
-              })
+                )}
+              </View>
+            )}
+            {recentJobs.length > 0 && (
+              <View style={styles.jobListSurface}>
+                {recentJobs.map((job, index) => {
+                  const info = getJobDisplayInfo(activeJob?.jobId === job.jobId ? activeJob : job);
+                  const MethodIcon = info.authMethod === 'FACE_VERIFICATION' ? Camera : QrCode;
+                  return (
+                    <TouchableOpacity
+                      key={job.jobId}
+                      style={[styles.jobItemCard, index > 0 && styles.rowDivider]}
+                      onPress={() => openJob(job.jobId)}
+                      accessibilityRole="button"
+                      activeOpacity={0.75}
+                    >
+                      <View style={styles.jobItemIconBox}><Package size={19} color={Colors.primaryDark} strokeWidth={1.8} /></View>
+                      <View style={styles.jobItemBody}>
+                        <Text style={styles.jobItemTitle} numberOfLines={2}>{info.title}</Text>
+                        <Text style={styles.jobItemRouteText} numberOfLines={2}>{info.route}</Text>
+                        <View style={styles.jobMeta}>
+                          <View style={[styles.jobItemStatusBadge, { backgroundColor: info.statusBg }]}>
+                            <View style={[styles.jobStatusDot, { backgroundColor: info.statusColor }]} />
+                            <Text style={[styles.jobItemStatusText, { color: info.statusColor }]}>{info.statusLabel}</Text>
+                          </View>
+                          <View style={styles.jobMethod}>
+                            <MethodIcon size={13} color={Colors.textSecondary} />
+                            <Text style={styles.jobMethodText}>
+                              {info.authMethod === 'FACE_VERIFICATION' ? 'QR + khuôn mặt' : 'Mã QR'}
+                            </Text>
+                          </View>
+                        </View>
+                      </View>
+                      <ChevronRight size={17} color={Colors.textMuted} />
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
             )}
           </View>
+        </>}
+        {section === 'detail' && <View
+          style={styles.detailBody}
+          onLayout={(event) => {
+            handoffCardYRef.current = event.nativeEvent.layout.y;
+          }}
+        >
           {!!jobError && <Text accessibilityRole="alert" style={styles.error}>{jobError}</Text>}
-          {activeJob ? <>
-            <View style={styles.statusBox}>
-              <View style={styles.jobHeaderRow}>
-                <View style={styles.flex}>
-                  <Text style={styles.heading}>{getJobDisplayInfo(activeJob).title}</Text>
-                  <Text style={styles.small}>
-                    {getJobDisplayInfo(activeJob).route} · Phương thức: {getJobDisplayInfo(activeJob).authMethodLabel}
-                  </Text>
-                </View>
-                <View style={[
-                  styles.statusBadge,
-                  activeJob.status === 'SUCCEEDED' ? styles.statusBadgeSuccess
-                  : activeJob.status === 'RUNNING' ? styles.statusBadgeRunning
-                  : styles.statusBadgePending
-                ]}>
-                  <Text style={[
-                    styles.statusBadgeText,
-                    activeJob.status === 'SUCCEEDED' ? styles.statusBadgeTextSuccess
-                    : activeJob.status === 'RUNNING' ? styles.statusBadgeTextRunning
-                    : styles.statusBadgeTextPending
-                  ]}>
-                    {activeJob.status === 'QUEUED' ? '⏳ HÀNG ĐỢI'
-                      : activeJob.status === 'RUNNING' ? '⚡ ĐANG CHẠY'
-                      : activeJob.status === 'SUCCEEDED' ? '✓ HOÀN TẤT'
-                      : activeJob.status}
-                  </Text>
+          {activeJob && activeJobInfo ? <>
+            <View style={styles.jobDetailOverview}>
+              <View style={styles.jobDetailStatusRow}>
+                <Text style={styles.detailCode}>{activeJob.jobCode}</Text>
+                <View style={[styles.jobItemStatusBadge, { backgroundColor: activeJobInfo.statusBg }]}>
+                  <View style={[styles.jobStatusDot, { backgroundColor: activeJobInfo.statusColor }]} />
+                  <Text style={[styles.jobItemStatusText, { color: activeJobInfo.statusColor }]}>{activeJobInfo.statusLabel}</Text>
                 </View>
               </View>
-
-              {/* Chi tiết bước hiện tại */}
-              <View style={styles.stepProgressCard}>
-                <View style={styles.stepProgressHeader}>
-                  {activeJob.status === 'QUEUED' ? (
-                    <Clock size={16} color="#D97706" />
-                  ) : activeJob.status === 'SUCCEEDED' ? (
-                    <CheckCircle2 size={16} color="#059669" />
-                  ) : faceContext ? (
-                    <Camera size={16} color="#B45309" />
-                  ) : qrContext ? (
-                    <QrCode size={16} color="#0284C7" />
-                  ) : (
-                    <Truck size={16} color={Colors.primary} />
-                  )}
-                  <Text style={styles.stepProgressTitle}>
-                    {activeJob.status === 'SUCCEEDED'
-                      ? 'Nhiệm vụ đã hoàn tất'
-                      : activeJob.status === 'RECOVERY_REQUIRED'
-                      ? 'Cần kiểm tra robot và thùng hàng'
-                      : activeJob.cancelRequestedAt
-                      ? 'Đang xử lý yêu cầu hủy'
-                      : currentStep
-                      ? getDeliveryStepLabel(
-                          currentStep.stepCodeSnapshot,
-                          activeJobMethod,
-                          currentStep.stepTypeSnapshot
-                        )
-                      : 'Đang trong hàng đợi điều phối Robot'}
-                  </Text>
+              <Text style={styles.detailTitle} accessibilityRole="header">{activeJobInfo.title}</Text>
+              <View style={styles.detailRoute}>
+                <View style={styles.detailRouteRow}>
+                  <Text style={styles.detailRouteMarker}>A</Text>
+                  <View style={styles.flex}>
+                    <Text style={styles.detailRouteLabel}>Điểm lấy hàng</Text>
+                    <Text style={styles.detailRouteName}>{activeJobInfo.fromText}</Text>
+                  </View>
                 </View>
-                <Text style={styles.stepProgressDesc}>
-                  {activeJob.status === 'QUEUED'
-                    ? 'Robot đang offline hoặc chưa nhận nhiệm vụ. Khi Robot sẵn sàng, hệ thống sẽ tự động điều phối Robot chạy tới Điểm A.'
-                    : currentStep?.stepCodeSnapshot === 'MOVE_SENDER'
-                    ? 'Robot đang tự hành di chuyển đến Điểm lấy hàng A. Vui lòng đợi Robot tới nơi, nút hiện mã QR sẽ tự động kích hoạt.'
-                    : currentStep?.stepCodeSnapshot === 'AUTH_SENDER'
-                    ? '🟢 Robot đã đến Điểm lấy hàng A! Hãy bấm nút "Hiện mã QR" bên dưới để đưa cho Robot quét mở ngăn tủ.'
-                    : currentStep?.stepCodeSnapshot === 'UNLOCK_SENDER'
-                    ? '🔓 Quét QR thành công! Robot đang mở khóa Servo ngăn tủ để bạn đặt hàng vào...'
-                    : currentStep?.stepCodeSnapshot === 'PAYLOAD_SENDER'
-                    ? '📦 Hãy đặt đủ hàng vào thùng rồi bấm nút "Xác nhận đã bỏ hàng vào thùng" bên dưới.'
-                    : currentStep?.stepCodeSnapshot === 'CLOSE_SENDER'
-                    ? '🔒 Hãy đóng nắp ngăn tủ, để tay ra khỏi cơ cấu khóa rồi bấm nút bên dưới để Robot đóng Servo.'
-                    : currentStep?.stepCodeSnapshot === 'LOCK_SENDER'
-                    ? '⚙️ Robot đang điều khiển đóng & khóa Servo ngăn tủ (A)...'
-                    : currentStep?.stepCodeSnapshot === 'VERIFY_SENDER'
-                    ? '✅ Hãy kiểm tra nắp tủ đã khóa chắc chắn và bấm xác nhận bên dưới.'
-                    : currentStep?.stepCodeSnapshot === 'MOVE_RECEIVER'
-                    ? isFaceJob
-                      ? 'Robot đang vận chuyển hàng đến Điểm giao hàng B. Khi tới nơi, camera robot sẽ bật xác thực khuôn mặt người nhận.'
-                      : 'Robot đang vận chuyển hàng đến Điểm giao hàng B...'
-                    : currentStep?.stepCodeSnapshot === 'AUTH_RECEIVER'
-                    ? isFaceJob
-                      ? `🟢 Robot đã đến Điểm B! ${
-                          faceRuntimeState?.expectedPersonName || 'Người nhận'
-                        } vui lòng đứng trước Camera Robot để xác thực khuôn mặt mở tủ lấy hàng.`
-                      : '🟢 Robot đã đến Điểm B! Người nhận bấm nút bên dưới để hiện mã QR cho Robot quét mở tủ lấy hàng.'
-                    : currentStep?.stepCodeSnapshot === 'UNLOCK_RECEIVER'
-                    ? isFaceJob
-                      ? '🔓 Xác thực khuôn mặt người nhận thành công! Robot đang mở khóa Servo ngăn tủ để bạn lấy hàng...'
-                      : '🔓 Quét QR thành công! Robot đang mở khóa Servo ngăn tủ để bạn lấy hàng...'
-                    : currentStep?.stepCodeSnapshot === 'PAYLOAD_RECEIVER'
-                    ? '📦 Hãy lấy hàng khỏi thùng rồi bấm nút "Xác nhận đã lấy / giao hàng" bên dưới.'
-                    : currentStep?.stepCodeSnapshot === 'CLOSE_RECEIVER'
-                    ? '🔒 Hãy đóng nắp ngăn tủ, để tay ra khỏi cơ cấu khóa rồi bấm nút bên dưới để Robot đóng Servo.'
-                    : currentStep?.stepCodeSnapshot === 'LOCK_RECEIVER'
-                    ? '⚙️ Robot đang điều khiển đóng & khóa Servo ngăn tủ (B)...'
-                    : currentStep?.stepCodeSnapshot === 'VERIFY_RECEIVER'
-                    ? '✅ Hãy kiểm tra nắp tủ đã khóa chắc chắn và bấm xác nhận hoàn tất giao nhận.'
-                    : 'Theo dõi chỉ dẫn hiển thị trên màn hình.'}
+                <View style={styles.detailRouteRow}>
+                  <Text style={styles.detailRouteMarker}>B</Text>
+                  <View style={styles.flex}>
+                    <Text style={styles.detailRouteLabel}>Điểm giao hàng</Text>
+                    <Text style={styles.detailRouteName}>{activeJobInfo.toText}</Text>
+                  </View>
+                </View>
+              </View>
+              <View style={styles.jobMethod}>
+                {isFaceJob ? <Camera size={14} color="#BDD3E2" /> : <QrCode size={14} color="#BDD3E2" />}
+                <Text style={styles.detailCode}>{activeJobInfo.authMethodLabel}</Text>
+              </View>
+            </View>
+            <View style={styles.stepProgressCard}>
+              <View style={styles.stepProgressHeader}>
+                <View style={styles.stepProgressIcon}>
+                  {activeJob.status === 'QUEUED' ? (
+                    <Clock size={20} color={Colors.warningText} />
+                  ) : activeJob.status === 'SUCCEEDED' ? (
+                    <CheckCircle2 size={20} color={Colors.successText} />
+                  ) : faceContext ? (
+                    <Camera size={20} color={Colors.primaryDark} />
+                  ) : qrContext ? (
+                    <QrCode size={20} color={Colors.primaryDark} />
+                  ) : (
+                    <Truck size={20} color={Colors.primaryDark} />
+                  )}
+                </View>
+                <Text style={styles.stepProgressTitle} accessibilityRole="header">
+                  {activeJob.status === 'SUCCEEDED'
+                    ? 'Nhiệm vụ đã hoàn tất'
+                    : activeJob.status === 'RECOVERY_REQUIRED'
+                    ? 'Cần kiểm tra robot và thùng hàng'
+                    : activeJob.cancelRequestedAt
+                    ? 'Đang xử lý yêu cầu hủy'
+                    : activeJob.status === 'FAILED'
+                    ? 'Nhiệm vụ gặp lỗi'
+                    : activeJob.status === 'CANCELLED'
+                    ? 'Nhiệm vụ đã hủy'
+                    : currentStepCode === 'AUTH_SENDER'
+                    ? 'Xác thực người gửi bằng mã QR'
+                    : currentStepCode === 'AUTH_RECEIVER'
+                    ? isFaceJob ? 'Xác thực người nhận bằng khuôn mặt' : 'Xác thực người nhận bằng mã QR'
+                    : currentStep
+                    ? getDeliveryStepLabel(
+                        currentStep.stepCodeSnapshot,
+                        activeJobMethod,
+                        currentStep.stepTypeSnapshot
+                      ).replace(/^\d+\.\s*/, '')
+                    : activeJob.status === 'ACCEPTED'
+                    ? 'Robot đã nhận nhiệm vụ'
+                    : 'Chờ điều phối robot'}
                 </Text>
               </View>
+              <Text style={styles.stepProgressDesc}>
+                {activeJob.status === 'SUCCEEDED'
+                  ? 'Hàng đã được bàn giao tại điểm nhận.'
+                  : activeJob.status === 'FAILED' || activeJob.status === 'CANCELLED'
+                  ? 'Đã kết thúc luồng bàn giao.'
+                  : activeJob.status === 'QUEUED'
+                  ? 'Hệ thống sẽ điều robot đến điểm lấy hàng khi robot sẵn sàng.'
+                  : currentStep?.stepCodeSnapshot === 'MOVE_SENDER'
+                  ? 'Robot đang tự hành di chuyển đến Điểm lấy hàng A. Vui lòng đợi Robot tới nơi, nút hiện mã QR sẽ tự động kích hoạt.'
+                  : currentStep?.stepCodeSnapshot === 'AUTH_SENDER'
+                  ? 'Robot đã đến điểm lấy hàng. Đưa mã QR trước camera robot để mở ngăn hàng.'
+                  : currentStep?.stepCodeSnapshot === 'UNLOCK_SENDER'
+                  ? 'Quét QR thành công! Robot đang mở khóa Servo ngăn tủ để bạn đặt hàng vào...'
+                  : currentStep?.stepCodeSnapshot === 'PAYLOAD_SENDER'
+                  ? 'Hãy đặt đủ hàng vào thùng rồi bấm nút "Xác nhận đã bỏ hàng vào thùng" bên dưới.'
+                  : currentStep?.stepCodeSnapshot === 'CLOSE_SENDER'
+                  ? 'Hãy đóng nắp ngăn tủ, để tay ra khỏi cơ cấu khóa rồi bấm nút bên dưới để Robot đóng Servo.'
+                  : currentStep?.stepCodeSnapshot === 'LOCK_SENDER'
+                  ? 'Robot đang điều khiển đóng & khóa Servo ngăn tủ (A)...'
+                  : currentStep?.stepCodeSnapshot === 'VERIFY_SENDER'
+                  ? 'Hãy kiểm tra nắp tủ đã khóa chắc chắn và bấm xác nhận bên dưới.'
+                  : currentStep?.stepCodeSnapshot === 'MOVE_RECEIVER'
+                  ? isFaceJob
+                    ? 'Robot đang vận chuyển hàng đến Điểm giao hàng B. Khi tới nơi, camera robot sẽ bật xác thực khuôn mặt người nhận.'
+                    : 'Robot đang vận chuyển hàng đến Điểm giao hàng B...'
+                  : currentStep?.stepCodeSnapshot === 'AUTH_RECEIVER'
+                  ? isFaceJob
+                    ? `Robot đã đến Điểm B! ${
+                        faceRuntimeState?.expectedPersonName || 'Người nhận'
+                      } vui lòng đứng trước Camera Robot để xác thực khuôn mặt mở tủ lấy hàng.`
+                    : 'Robot đã đến điểm giao hàng. Người nhận đưa mã QR trước camera robot để mở ngăn hàng.'
+                  : currentStep?.stepCodeSnapshot === 'UNLOCK_RECEIVER'
+                  ? isFaceJob
+                    ? 'Xác thực khuôn mặt người nhận thành công! Robot đang mở khóa Servo ngăn tủ để bạn lấy hàng...'
+                    : 'Quét QR thành công! Robot đang mở khóa Servo ngăn tủ để bạn lấy hàng...'
+                  : currentStep?.stepCodeSnapshot === 'PAYLOAD_RECEIVER'
+                  ? 'Hãy lấy hàng khỏi thùng rồi bấm nút "Xác nhận đã lấy / giao hàng" bên dưới.'
+                  : currentStep?.stepCodeSnapshot === 'CLOSE_RECEIVER'
+                  ? 'Hãy đóng nắp ngăn tủ, để tay ra khỏi cơ cấu khóa rồi bấm nút bên dưới để Robot đóng Servo.'
+                  : currentStep?.stepCodeSnapshot === 'LOCK_RECEIVER'
+                  ? 'Robot đang điều khiển đóng & khóa Servo ngăn tủ (B)...'
+                  : currentStep?.stepCodeSnapshot === 'VERIFY_RECEIVER'
+                  ? 'Hãy kiểm tra nắp tủ đã khóa chắc chắn và bấm xác nhận hoàn tất giao nhận.'
+                  : 'Theo dõi chỉ dẫn hiển thị trên màn hình.'}
+              </Text>
 
               {!!activeJob.failureReason && <Text style={styles.error}>{activeJob.failureReason}</Text>}
-              {!!assignedAccount && (
-                <Text style={styles.small}>
-                  {phase === 'sender'
-                    ? `👤 Người gửi: ${myTurn ? 'Bạn' : 'Nhân viên gửi'}`
-                    : `👤 Người nhận: ${myTurn ? 'Bạn' : snapshot?.delivery?.recipientName || 'Nhân viên nhận hàng'}`}
-                </Text>
+              {runningStep && !!assignedAccount && (
+                <View style={styles.stepAssignee}>
+                  <User size={15} color={Colors.primaryDark} />
+                  <Text style={styles.stepAssigneeText}>
+                    {phase === 'sender'
+                      ? `Người gửi: ${myTurn ? 'Bạn' : 'Nhân viên gửi'}`
+                      : `Người nhận: ${myTurn ? 'Bạn' : snapshot?.delivery?.recipientName || 'Nhân viên nhận hàng'}`}
+                  </Text>
+                </View>
               )}
               {runningStep && !myTurn && <Text style={styles.muted}>Đang chờ nhân viên được phân công thực hiện bước này.</Text>}
             </View>
-
-            <DeliveryCancelAction key={`${scope}:${activeJob.jobId}`} snapshot={{ job: activeJob, delivery: snapshot?.delivery }}
-              accountId={user?.accountId || ''} refresh={refreshSelectedJob} unavailable={!!jobError || isSendingStepResponse} />
 
             <View
               onLayout={(event) => {
@@ -1945,7 +2065,7 @@ export const MissionScreen: React.FC = () => {
                   <View style={styles.faceRuntimeActions}>
                     {faceContext && (
                       <TouchableOpacity
-                        style={[styles.button, styles.quickQrButton, styles.qrButtonActive, { flex: 1 }]}
+                        style={[styles.button, styles.quickQrButton, styles.qrButtonActive, styles.faceRuntimePrimary]}
                         onPress={() => {
                           setFaceMonitorContext(faceContext);
                         }}
@@ -1965,119 +2085,49 @@ export const MissionScreen: React.FC = () => {
                       activeOpacity={0.8}
                     >
                       <RefreshCw size={15} color={Colors.primary} />
-                      <Text style={styles.link}>Làm mới BE</Text>
+                      <Text style={styles.link}>Làm mới</Text>
                     </TouchableOpacity>
                   </View>
                 </View>
               )}
 
-              {/* Nút Hiện mã QR: hiển thị ở đơn QR và ở chặng Người gửi (Điểm A) của đơn khuôn mặt */}
-              {qrContext && (
-                <TouchableOpacity
-                  style={[
-                    styles.button,
-                    styles.quickQrButton,
-                    styles.qrButtonActive,
-                  ]}
-                  onPress={() => {
-                    setScan(qrContext);
-                  }}
-                  activeOpacity={0.8}
-                >
-                  <Zap size={20} color="#fff" />
-                  <Text style={styles.quickQrButtonText}>
-                    ⚡ HIỆN MÃ QR CHO ROBOT QUÉT (MỞ SERVO)
-                  </Text>
-                </TouchableOpacity>
+              {!isFaceStageActive && !qrContext && !response && runningStep?.stepTypeSnapshot === 'AUTHENTICATE' && myTurn && (
+                <Text style={styles.small}>Đang chờ bước xác thực bằng mã QR sẵn sàng.</Text>
               )}
 
-              {!isFaceStageActive && !qrContext && !response && (
-                <TouchableOpacity
-                  style={[
-                    styles.button,
-                    styles.quickQrButton,
-                  ]}
-                  onPress={() => {
-                    const running = runningStep;
-                    const stepAssignedAccount = expectedDeliveryAccount(activeJob, phase, snapshot?.delivery);
-                    const currentAccountId = user?.accountId?.toLowerCase();
-                    if (!running || running.stepTypeSnapshot !== 'AUTHENTICATE') {
-                      Alert.alert(
-                        'Chưa tới bước quét mã',
-                        'Robot hiện đang di chuyển hoặc chưa sẵn sàng ở bước quét mã xác thực. Vui lòng theo dõi tiến trình di chuyển của robot.'
-                      );
-                    } else if (stepAssignedAccount && currentAccountId && stepAssignedAccount !== currentAccountId) {
-                      Alert.alert(
-                        'Tài khoản không được phân công',
-                        `Chặng này dành cho ${phase === 'receiver' ? 'Người nhận' : 'Người gửi'} được chỉ định. Tài khoản hiện tại không có quyền xác thực mở Servo.`
-                      );
-                    } else {
-                      Alert.alert(
-                        'Chưa sẵn sàng xác thực',
-                        'Bước xác thực mã QR cho nhiệm vụ này hiện chưa sẵn sàng.'
-                      );
-                    }
-                  }}
-                  activeOpacity={0.8}
-                >
-                  <Zap size={20} color="#fff" />
-                  <Text style={styles.quickQrButtonText}>
-                    CHỜ ROBOT ĐẾN BƯỚC QUÉT MÃ QR
-                  </Text>
-                </TouchableOpacity>
-              )}
-
-              {response && <View style={[styles.actions, styles.handoffActionHighlight]}>
+              {response && <View style={styles.handoffActionHighlight}>
                 <Text style={styles.handoffActionCaption}>
                   {response.responseType === 'PAYLOAD_CONFIRMED'
                     ? (phase === 'sender'
-                      ? 'Bước tiếp theo: Đặt hàng vào thùng và xác nhận'
-                      : 'Bước tiếp theo: Lấy hàng khỏi thùng và xác nhận giao')
+                      ? 'Đặt hàng vào thùng rồi xác nhận.'
+                      : 'Lấy hàng khỏi thùng rồi xác nhận.')
                     : response.responseType === 'DOOR_CLOSED'
-                    ? 'Bước tiếp theo: Đóng nắp thùng để Robot khóa Servo'
-                    : 'Bước tiếp theo: Kiểm tra khóa Servo ngăn hàng'}
+                    ? 'Đóng nắp thùng và rút tay khỏi cơ cấu khóa.'
+                    : 'Kiểm tra nắp thùng đã khóa chắc.'}
                 </Text>
                 {response.responseType === 'PAYLOAD_CONFIRMED' && Array.isArray(response.data?.items) &&
                   response.data.items.map((item: any, index: number) => <Text key={index} style={styles.small}>{item.item_name || item.item_code || 'Hàng được giao'} · {item.quantity} {item.unit || ''}</Text>)}
-                <TouchableOpacity
-                  style={[
-                    styles.button,
-                    styles.confirmActionButton,
-                    (!canRespond || isSendingStepResponse) && styles.disabled,
-                  ]}
-                  disabled={!canRespond || isSendingStepResponse}
-                  onPress={() => { void handleRespondStep(); }}
-                  activeOpacity={0.8}
-                >
-                  {isSendingStepResponse ? <ActivityIndicator color="#fff" /> : <PackageCheck size={20} color="#fff" />}
-                  <Text style={styles.confirmActionButtonText}>
-                    {respondedStepId === runningStep?.jobStepId ? 'Đã gửi, chờ cập nhật' : responseLabel}
-                  </Text>
-                </TouchableOpacity>
               </View>}
             </View>
-            <Text style={styles.small}>
-              {isFaceJob
-                ? 'Đơn hàng quan trọng: người giao hiển thị mã QR tại Điểm A; người nhận xác thực khuôn mặt qua Camera Robot tại Điểm B.'
-                : 'Xác thực QR và phản hồi cơ cấu mở khóa là hai bước riêng. Hãy thực hiện theo hướng dẫn đang hiển thị.'}
-            </Text>
-          </> : <Text style={styles.muted}>Chọn nhiệm vụ hoặc nhập Job ID để xem bước giao nhận.</Text>}
-        </View>
-
-        {/* ===== FORM TẠO NHIỆM VỤ GIAO NHẬN MỚI (5 NHÓM CHUẨN MOBILE) ===== */}
-        <View style={styles.createTaskContainer}>
-          <View style={styles.createTaskHeader}>
-            <Text style={styles.eyebrow}>GIAO NHIỆM VỤ CHO ROBOT</Text>
-            <Text style={styles.title}>Tạo giao nhận mới</Text>
-            <Text style={styles.muted}>
-              Thiết kế tối ưu thao tác một tay cho nhân viên y tế: chọn phương thức, vật phẩm, lộ trình và người nhận.
-            </Text>
-          </View>
-
-          {!!pendingDeliveryLabel && hasMatchingPendingAttempt && (
-            <View style={styles.statusBox}>
+            <DeliveryCancelAction
+              key={`${scope}:${activeJob.jobId}`}
+              snapshot={{ job: activeJob, delivery: snapshot?.delivery }}
+              accountId={user?.accountId || ''}
+              refresh={refreshSelectedJob}
+              unavailable={!!jobError || isSendingStepResponse}
+            />
+          </> : !jobError && (
+            <View style={styles.emptyJobsBox}>
+              <ActivityIndicator color={Colors.actionSurface} />
+              <Text style={styles.emptyJobsText}>Đang tải chi tiết giao nhận…</Text>
+            </View>
+          )}
+        </View>}
+        {section === 'create' && (hasMatchingPendingAttempt ? (
+            <View style={styles.groupCard}>
+              <Text style={styles.heading} accessibilityRole="header">Yêu cầu đang chờ</Text>
               <Text style={styles.muted}>
-                Một yêu cầu đang chờ kết quả từ máy chủ ({resolveAuthenticationMethod(attemptRef.current?.payload?.authenticationMethod)}). Các lần thử lại giữ nguyên nội dung ban đầu đã gửi.
+                Lần thử lại sẽ dùng thông tin đã gửi trong yêu cầu trước đó.
               </Text>
               <Text selectable style={styles.small}>
                 {attemptRef.current?.requestId || 'Đang xác định kết quả tạo yêu cầu...'}
@@ -2088,367 +2138,98 @@ export const MissionScreen: React.FC = () => {
                 disabled={isSubmitting}
               >
                 <X size={14} color={Colors.danger} />
-                <Text style={[styles.link, { color: Colors.danger }]}>Hủy thử lại / Tạo đơn mới</Text>
+                <Text style={[styles.link, { color: Colors.danger }]}>Bỏ lần thử lại và tạo mới</Text>
               </TouchableOpacity>
             </View>
-          )}
-
-          {/* NHÓM 1: PHƯƠNG THỨC BẢO MẬT & XÁC THỰC */}
-          <View style={styles.groupCard}>
-            <View style={styles.groupHeaderRow}>
-              <View style={styles.groupNumberCircle}>
-                <Text style={styles.groupNumberText}>1</Text>
-              </View>
-              <View style={styles.flex}>
-                <Text style={styles.groupTitle}>Phương thức bảo mật</Text>
-                <Text style={styles.groupSubtitle}>Cơ chế xác thực khi mở hộc tủ robot</Text>
-              </View>
+        ) : (
+        <View style={styles.createTaskContainer}>
+          <View
+            style={styles.wizardProgress}
+            accessibilityRole="progressbar"
+            accessibilityValue={{ min: 1, max: CREATE_STEPS.length, now: createStepIndex + 1 }}
+          >
+            <Text style={styles.wizardProgressLabel}>Bước {createStepIndex + 1}/{CREATE_STEPS.length}</Text>
+            <View style={styles.wizardProgressTrack}>
+              {CREATE_STEPS.map((step, index) => (
+                <View key={step} style={[
+                  styles.wizardProgressSegment,
+                  index < createStepIndex && styles.wizardProgressCompleted,
+                  index === createStepIndex && styles.wizardProgressActive,
+                ]} />
+              ))}
             </View>
-
-            {/* Selector mở Bottom Sheet */}
-            <TouchableOpacity
-              style={styles.authModeSelectorCard}
-              onPress={() => setShowAuthModeSheet(true)}
-              activeOpacity={0.8}
-              accessibilityLabel="Chọn phương thức bảo mật"
-              accessibilityRole="button"
-            >
-              <View
-                style={[
-                  styles.authModeIconCircle,
-                  authMode === 'no_auth' && styles.authModeIconCircleNoAuth,
-                  authMode === 'qr' && styles.authModeIconCircleQr,
-                  authMode === 'face' && styles.authModeIconCircleFace,
-                ]}
-              >
-                {authMode === 'no_auth' && <Unlock size={20} color="#0284C7" />}
-                {authMode === 'qr' && <QrCode size={20} color={Colors.primary} />}
-                {authMode === 'face' && <Camera size={20} color="#D97706" />}
-              </View>
-              <View style={styles.flex}>
-                <Text style={styles.authModeSelectorTitle}>
-                  {authMode === 'no_auth'
-                    ? '1. Giao mở tự do (Không cần xác nhận)'
-                    : authMode === 'qr'
-                    ? '2. Bảo mật quét mã QR (Khuyên dùng)'
-                    : '3. Gửi QR · Nhận khuôn mặt (Hàng quan trọng)'}
-                </Text>
-                <Text style={styles.authModeSelectorSub}>
-                  {authMode === 'no_auth'
-                    ? 'Robot tự động mở hộc khi đến phòng nhận'
-                    : authMode === 'qr'
-                    ? 'Khóa Servo · Robot quét mã QR từ điện thoại'
-                    : 'Người giao hiển thị mã QR · Người nhận quét khuôn mặt (READY)'}
-                </Text>
-              </View>
-              <ChevronDown size={20} color={Colors.textSecondary} />
-            </TouchableOpacity>
-
-            {/* Câu hướng dẫn chính */}
-            <Text style={styles.authModeGuideShort}>
-              {authMode === 'no_auth'
-                ? '• Phù hợp: Văn thư, hồ sơ bệnh án, đồ dùng không nhạy cảm.'
-                : authMode === 'qr'
-                ? '• Phù hợp: Thuốc theo toa, vật tư y tế, mẫu bệnh phẩm. Robot quét mã QR từ điện thoại để mở ngăn tủ.'
-                : '• Phù hợp: Thuốc đặc trị, mẫu máu khẩn, hàng quan trọng. Người giao hiển thị mã QR tại Điểm A; người nhận cần avatar READY để robot nhận diện khuôn mặt tại Điểm B.'}
-            </Text>
-
-            {/* Nút Xem chi tiết hướng dẫn (Toggle) */}
-            <TouchableOpacity
-              style={styles.guideToggleBtn}
-              onPress={() => setShowAuthGuideDetail(!showAuthGuideDetail)}
-              activeOpacity={0.7}
-            >
-              <Text style={styles.guideToggleBtnText}>
-                {showAuthGuideDetail ? '▲ Thu gọn hướng dẫn' : '▼ Xem chi tiết quy trình giao nhận'}
-              </Text>
-            </TouchableOpacity>
-
-            {showAuthGuideDetail && (
-              <View style={styles.authGuideDetailBox}>
-                <Text style={styles.authGuideDetailText}>
-                  {authMode === 'no_auth'
-                    ? '• Hệ thống mặc định gửi phương thức QR nếu không chọn khuôn mặt.\n• Thực hiện xác nhận theo từng bước hiển thị trên ứng dụng.'
-                    : authMode === 'qr'
-                    ? '• Hộc chứa hàng được robot khóa chặt bằng chốt Servo điện tử.\n• Khi robot đến nơi, Staff App sẽ hiển thị mã QR trên màn hình.\n• Đưa mã QR trước camera robot để mở khóa Servo và lấy hàng.'
-                    : '• Người giao tại Điểm A luôn hiển thị mã QR trên điện thoại để Robot quét mở ngăn (không cần avatar READY).\n• Chỉ người nhận tại Điểm B phải có ảnh đại diện được Admin duyệt (READY) và đứng trước Camera Robot để xác thực khuôn mặt mở khóa Servo.'}
-                </Text>
-              </View>
-            )}
-
-            {/* Trạng thái sẵn sàng khuôn mặt người nhận từ BE (GET /api/v1/staff/{accountId}/face-status) */}
-            {authMode === 'face' && (
-              <View style={styles.faceVerificationBox}>
-                <View style={styles.faceReadinessPanel}>
-                  <View style={styles.faceReadinessHeader}>
-                    <View style={styles.flex}>
-                      <Text style={styles.faceReadinessHeading}>Trạng thái khuôn mặt người nhận (BE Face Status)</Text>
-                      <Text style={styles.faceReadinessSub}>
-                        Người giao dùng mã QR · Chỉ người nhận cần trạng thái READY trước khi tạo đơn
-                      </Text>
-                    </View>
-                    <TouchableOpacity
-                      style={styles.smallButton}
-                      disabled={isLoadingFaceStatus}
-                      onPress={() => {
-                        void refreshFaceReadiness();
-                      }}
-                    >
-                      {isLoadingFaceStatus ? (
-                        <ActivityIndicator size="small" color={Colors.primary} />
-                      ) : (
-                        <RefreshCw size={15} color={Colors.primary} />
-                      )}
-                      <Text style={styles.link}>Làm mới</Text>
-                    </TouchableOpacity>
-                  </View>
-
-                  <View style={styles.faceParticipantRow}>
-                    <View style={styles.faceParticipantTop}>
-                      <Text style={styles.faceParticipantRole}>Người giao (Điểm A)</Text>
-                      <View style={[styles.faceStatusPill, styles.faceStatusPillReady]}>
-                        <Text style={[styles.faceStatusPillText, styles.faceStatusPillTextReady]}>
-                          Mã QR · Điểm A
-                        </Text>
-                      </View>
-                    </View>
-                    <Text style={styles.faceParticipantGuidance}>
-                      Người giao hiển thị mã QR trên điện thoại để Robot quét mở ngăn tại Điểm A, không cần đăng ký khuôn mặt.
-                    </Text>
-                  </View>
-
-                  <View style={styles.faceParticipantRow}>
-                    <View style={styles.faceParticipantTop}>
-                      <Text style={styles.faceParticipantRole}>Người nhận (Điểm B)</Text>
-                      <View
-                        style={[
-                          styles.faceStatusPill,
-                          faceReadiness.receiver?.ready
-                            ? styles.faceStatusPillReady
-                            : faceReadiness.receiver
-                            ? styles.faceStatusPillWarn
-                            : styles.faceStatusPillMuted,
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.faceStatusPillText,
-                            faceReadiness.receiver?.ready
-                              ? styles.faceStatusPillTextReady
-                              : faceReadiness.receiver
-                              ? styles.faceStatusPillTextWarn
-                              : styles.faceStatusPillTextMuted,
-                          ]}
-                        >
-                          {faceReadiness.receiver
-                            ? `${faceReadiness.receiver.statusLabel} · ${faceReadiness.receiver.status}`
-                            : 'Chưa chọn'}
-                        </Text>
-                      </View>
-                    </View>
-                    <Text style={styles.faceParticipantGuidance}>
-                      {faceReadiness.receiver
-                        ? faceReadiness.receiver.guidance
-                        : 'Vui lòng chọn nhân viên nhận hàng ở Nhóm 3 để kiểm tra trạng thái khuôn mặt.'}
-                    </Text>
-                  </View>
-
-                  <View
-                    style={[
-                      styles.faceReadinessBanner,
-                      faceReadiness.ready
-                        ? styles.faceVerifiedSuccess
-                        : styles.submitWarningBox,
-                    ]}
-                  >
-                    {faceReadiness.ready ? (
-                      <CheckCircle2 size={18} color="#059669" />
-                    ) : (
-                      <AlertCircle size={16} color="#D97706" />
-                    )}
-                    <Text
-                      style={[
-                        faceReadiness.ready ? styles.faceVerifiedTitle : styles.submitWarningText,
-                        { flex: 1 },
-                      ]}
-                    >
-                      {faceReadiness.summaryMessage}
-                    </Text>
-                  </View>
-                </View>
-              </View>
-            )}
           </View>
 
-          {/* NHÓM 2: THÔNG TIN HÀNG HÓA & SỐ LƯỢNG */}
-          <View style={styles.groupCard}>
+          {createStep === 'route' && <View style={styles.groupCard}>
             <View style={styles.groupHeaderRow}>
-              <View style={styles.groupNumberCircle}>
-                <Text style={styles.groupNumberText}>2</Text>
-              </View>
-              <View style={styles.flex}>
-                <Text style={styles.groupTitle}>Thông tin hàng hóa</Text>
-                <Text style={styles.groupSubtitle}>Loại hàng, tên vật phẩm và số lượng cần chuyển</Text>
-              </View>
+              <View style={styles.groupIcon}><MapPin size={20} color={Colors.primaryDark} /></View>
+              <Text style={[styles.groupTitle, styles.flex]} accessibilityRole="header">Lộ trình và người nhận</Text>
             </View>
-
-            {/* Loại hàng: Chip dạng pill */}
-            <Text style={styles.fieldLabel}>Loại hàng y tế</Text>
-            <View style={styles.taskChipsRow}>
-              {TASK_TYPES.filter((task) => task.id.startsWith('van_chuyen_')).map((task) => {
-                const isActive = selectedTasks.includes(task.id);
-                return (
-                  <TouchableOpacity
-                    key={task.id}
-                    style={[styles.taskChip, isActive && styles.taskChipActive]}
-                    onPress={() => setSelectedTasks([task.id])}
-                    activeOpacity={0.75}
-                  >
-                    {isActive && <Check size={14} color="#FFFFFF" strokeWidth={3} />}
-                    <Text style={[styles.taskChipText, isActive && styles.taskChipTextActive]}>
-                      {task.label}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-
-            {/* Tên hàng */}
-            <Text style={styles.fieldLabel}>Tên hàng / Vật phẩm</Text>
-            <View style={styles.inputContainer}>
-              <TextInput
-                style={styles.textInput}
-                value={itemName}
-                onChangeText={setItemName}
-                placeholder="Nhập tên vật phẩm y tế cần chuyển..."
-                placeholderTextColor="#A1A1AA"
-              />
-            </View>
-
-            {/* Số lượng: QuantityStepper */}
-            <QuantityStepper
-              value={quantity}
-              onChangeValue={setQuantity}
-              unit={currentItemUnit}
-              disabled={isSubmitting || !!attemptRef.current}
-            />
-          </View>
-
-          {/* NHÓM 3: LỘ TRÌNH DI CHUYỂN & NHÂN VIÊN */}
-          <View style={styles.groupCard}>
-            <View style={styles.groupHeaderRow}>
-              <View style={styles.groupNumberCircle}>
-                <Text style={styles.groupNumberText}>3</Text>
-              </View>
-              <View style={styles.flex}>
-                <Text style={styles.groupTitle}>Lộ trình di chuyển & Nhân viên</Text>
-                <Text style={styles.groupSubtitle}>Điểm lấy A, điểm giao B và nhân viên trực nhận hàng</Text>
-              </View>
-            </View>
-
-            {/* Bản đồ hoạt động */}
             <View style={styles.mapSelectorRow}>
-              <Text style={styles.fieldLabel}>Bản đồ đang sử dụng:</Text>
+              <Text style={styles.fieldLabel}>Bản đồ</Text>
               {availableMaps.length > 1 ? (
                 <TouchableOpacity
                   style={styles.mapSelectBtn}
                   onPress={() => setShowMapSheet(true)}
+                  accessibilityRole="button"
                   activeOpacity={0.8}
                 >
                   <Text style={styles.mapSelectBtnText}>{activeMap?.mapName || 'Chọn bản đồ'}</Text>
-                  <ChevronDown size={14} color={Colors.hero} />
+                  <ChevronDown size={15} color={Colors.primaryDark} />
                 </TouchableOpacity>
               ) : (
-                <View style={styles.mapReadOnlyBadge}>
-                  <Text style={styles.mapReadOnlyText}>{activeMap?.mapName || 'Bản đồ chính'}</Text>
-                </View>
+                <Text style={styles.mapReadOnlyText}>
+                  {activeMap?.mapName || (isLoadingFacility ? 'Đang tải…' : 'Chưa có bản đồ hoạt động')}
+                </Text>
               )}
             </View>
-
-            {/* Card Lộ trình A -> B */}
             <View style={styles.routeCard}>
-              {/* Điểm lấy A */}
               <View style={styles.routeLeg}>
-                <View style={styles.routeMarkerA}>
-                  <Text style={styles.routeMarkerLetter}>A</Text>
-                </View>
-                <View style={styles.flex}>
-                  <Text style={styles.routeLegLabel}>ĐIỂM LẤY HÀNG (Phòng trực của bạn)</Text>
-                  <TouchableOpacity
-                    style={[
-                      styles.routeSelectBox,
-                      senderDutyRooms.length > 1 && styles.routeSelectBoxInteractive,
-                    ]}
-                    onPress={() => {
-                      if (senderDutyRooms.length > 1) setShowPickupRoomModal(true);
-                    }}
-                    disabled={senderDutyRooms.length <= 1}
-                    activeOpacity={senderDutyRooms.length > 1 ? 0.7 : 1}
-                  >
-                    <Text style={[styles.routeRoomName, senderDutyReason && { color: '#DC2626' }]}>
-                      {selectedPickupDuty
-                        ? selectedPickupDuty.room.roomName
-                        : senderDutyReason || 'Đang xác định ca trực...'}
+                <View style={styles.routeMarkerA}><Text style={styles.routeMarkerLetter}>A</Text></View>
+                <TouchableOpacity
+                  style={[styles.flex, styles.routeSelectBox]}
+                  onPress={() => setShowPickupRoomModal(true)}
+                  disabled={senderDutyRooms.length <= 1}
+                  accessibilityRole={senderDutyRooms.length > 1 ? 'button' : undefined}
+                  activeOpacity={0.75}
+                >
+                  <View style={styles.flex}>
+                    <Text style={styles.routeLegLabel}>Điểm lấy hàng · Phòng trực của bạn</Text>
+                    <Text style={[styles.routeRoomName, senderDutyReason && styles.error]}>
+                      {selectedPickupDuty?.room.roomName || senderDutyReason || 'Đang xác định ca trực…'}
                     </Text>
                     {selectedPickupDuty && (
                       <Text style={styles.routeEndpointDetail}>
-                        Phòng {selectedPickupDuty.room.roomCode} · Điểm robot: {selectedPickupDuty.endpoint.endpointName}
-                        {senderDutyRooms.length > 1 ? ' · (Chạm để đổi phòng trực)' : ''}
+                        {selectedPickupDuty.room.roomCode} · {selectedPickupDuty.endpoint.endpointName}
                       </Text>
                     )}
-                  </TouchableOpacity>
-                </View>
+                  </View>
+                  {senderDutyRooms.length > 1 && <ChevronRight size={18} color={Colors.primaryDark} />}
+                </TouchableOpacity>
               </View>
-
-              {/* Đường nối giữa A và B */}
-              <View style={styles.routeDividerRow}>
-                <View style={styles.routeDottedLine} />
-                <View style={styles.senderPill}>
-                  <User size={12} color="#71717A" />
-                  <Text style={styles.senderPillText}>
-                    Người gửi: {currentSenderAccount?.fullName || currentSenderAccount?.username || 'Bạn (Nhân viên trực)'}
-                  </Text>
-                </View>
-              </View>
-
-              {/* Điểm giao B */}
+              <View style={styles.routeDividerRow}><View style={styles.routeDottedLine} /></View>
               <View style={styles.routeLeg}>
-                <View style={styles.routeMarkerB}>
-                  <Text style={styles.routeMarkerLetter}>B</Text>
-                </View>
-                <View style={styles.flex}>
-                  <Text style={styles.routeLegLabel}>ĐIỂM GIAO HÀNG (Phòng nhận hàng)</Text>
-                  <TouchableOpacity
-                    style={[styles.routeSelectBox, styles.routeSelectBoxInteractive]}
-                    onPress={() => setShowDeliveryRoomModal(true)}
-                    activeOpacity={0.8}
-                  >
-                    <Text style={styles.routeRoomName}>
-                      {deliveryRoom
-                        ? `${deliveryRoom.roomName} (${deliveryRoom.roomCode})`
-                        : 'Chọn phòng giao hàng (Điểm B)'}
+                <View style={styles.routeMarkerB}><Text style={styles.routeMarkerLetter}>B</Text></View>
+                <TouchableOpacity
+                  style={[styles.flex, styles.routeSelectBox]}
+                  onPress={() => setShowDeliveryRoomModal(true)}
+                  disabled={!activeMap || isLoadingFacility}
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: !activeMap || isLoadingFacility }}
+                  activeOpacity={0.75}
+                >
+                  <View style={styles.flex}>
+                    <Text style={styles.routeLegLabel}>Điểm giao hàng</Text>
+                    <Text style={[styles.routeRoomName, !deliveryRoom && styles.routeEndpointPlaceholder]}>
+                      {deliveryRoom ? `${deliveryRoom.roomName} (${deliveryRoom.roomCode})` : 'Chọn phòng giao hàng'}
                     </Text>
-                    {deliveryEndpoint ? (
-                      <Text style={styles.routeEndpointDetail}>
-                        Điểm robot đón trả: {deliveryEndpoint.endpointName}
-                      </Text>
-                    ) : (
-                      <Text style={styles.routeEndpointPlaceholder}>Chạm để chọn phòng trên bản đồ</Text>
-                    )}
-                  </TouchableOpacity>
-                </View>
+                    {deliveryEndpoint && <Text style={styles.routeEndpointDetail}>{deliveryEndpoint.endpointName}</Text>}
+                  </View>
+                  <ChevronRight size={18} color={Colors.primaryDark} />
+                </TouchableOpacity>
               </View>
             </View>
-
-            {senderDutyReason && (
-              <View style={styles.senderDutyWarningBox}>
-                <AlertCircle size={14} color="#DC2626" />
-                <Text style={styles.senderDutyWarningText}>{senderDutyReason}</Text>
-              </View>
-            )}
-
-            {/* Người nhận: StaffOnDutyPicker */}
-            <Text style={styles.fieldLabel}>Người nhận hàng (Nhân viên đang trực)</Text>
+            <Text style={styles.fieldLabel}>Nhân viên nhận hàng</Text>
             <StaffOnDutyPicker
               mapId={activeMap?.mapId}
               roomId={deliveryRoom?.roomId}
@@ -2464,118 +2245,329 @@ export const MissionScreen: React.FC = () => {
                 <Text style={styles.roomDutyWarningText}>{roomDutyWarning}</Text>
               </View>
             )}
-            <Text style={styles.smallHelper}>
-              {deliveryRoom
-                ? `Đang lọc nhân viên trực tại ${deliveryRoom.roomName}. Chọn người nhận để hoàn tất.`
-                : 'Chọn nhân viên từ danh sách trực (tự điền phòng nhận), hoặc chọn phòng trước để lọc nhân viên.'}
-            </Text>
-          </View>
+            {!deliveryRoom && (
+              <Text style={styles.smallHelper}>Chọn nhân viên đang trực để tự điền phòng nhận.</Text>
+            )}
+          </View>}
 
-          {/* NHÓM 4: THÔNG TIN BỔ SUNG */}
-          <View style={styles.groupCard}>
+          {createStep === 'auth' && <View style={styles.groupCard}>
             <View style={styles.groupHeaderRow}>
-              <View style={styles.groupNumberCircle}>
-                <Text style={styles.groupNumberText}>4</Text>
-              </View>
-              <View style={styles.flex}>
-                <Text style={styles.groupTitle}>Thông tin bổ sung</Text>
-                <Text style={styles.groupSubtitle}>Mức độ ưu tiên và ghi chú dặn dò</Text>
-              </View>
+              <View style={styles.groupIcon}><ShieldCheck size={20} color={Colors.primaryDark} /></View>
+              <Text style={[styles.groupTitle, styles.flex]} accessibilityRole="header">Xác thực giao nhận</Text>
             </View>
-
-            {/* Mức độ ưu tiên: Segmented control */}
-            <Text style={styles.fieldLabel}>Mức độ ưu tiên</Text>
-            <View style={styles.segmentedControl}>
-              {(['low', 'normal', 'high'] as const).map((level) => {
-                const isActive = priority === level;
-                const label = { low: 'Thấp', normal: 'Bình thường', high: 'Cao' }[level];
-                return (
-                  <TouchableOpacity
-                    key={level}
-                    style={[styles.segmentBtn, isActive && styles.segmentBtnActive]}
-                    onPress={() => setPriority(level)}
-                    activeOpacity={0.8}
-                  >
-                    <Text style={[styles.segmentBtnText, isActive && styles.segmentBtnTextActive]}>
-                      {label}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-
-            {/* Ghi chú */}
-            <Text style={styles.fieldLabel}>Ghi chú giao nhận</Text>
-            <View style={[styles.inputContainer, { minHeight: 80, alignItems: 'stretch' }]}>
-              <TextInput
-                multiline
-                style={[styles.textInput, { minHeight: 70, textAlignVertical: 'top' }]}
-                value={notes}
-                onChangeText={setNotes}
-                placeholder="Nhập ghi chú giao nhận (nếu có)..."
-                placeholderTextColor="#A1A1AA"
-              />
-            </View>
-          </View>
-
-          {/* NHÓM 5: TÓM TẮT & NÚT TẠO NHIỆM VỤ */}
-          <View style={styles.summaryCard}>
-            <Text style={styles.summaryTitle}>Tóm tắt nhiệm vụ</Text>
-            <View style={styles.summaryRow}>
-              <Text style={styles.summaryLabel}>Vật phẩm:</Text>
-              <Text style={styles.summaryValue} numberOfLines={1}>
-                {itemName.trim() || 'Chưa đặt tên'} · {quantity.trim() || '0'} {currentItemUnit}
-              </Text>
-            </View>
-            <View style={styles.summaryRow}>
-              <Text style={styles.summaryLabel}>Lộ trình:</Text>
-              <Text style={styles.summaryValue} numberOfLines={1}>
-                {selectedPickupDuty?.room.roomName || 'A'} → {deliveryRoom?.roomName || 'B'}
-              </Text>
-            </View>
-            <View style={styles.summaryRow}>
-              <Text style={styles.summaryLabel}>Người nhận:</Text>
-              <Text style={styles.summaryValue} numberOfLines={1}>
-                {receiver || 'Chưa chọn người nhận'}
-              </Text>
-            </View>
-
-            {/* Dòng cảnh báo nếu form chưa hợp lệ */}
-            {!hasMatchingPendingAttempt && !!submitValidationMessage && (
-              <View style={styles.submitWarningBox}>
-                <AlertCircle size={14} color="#D97706" />
-                <Text style={styles.submitWarningText}>{submitValidationMessage}</Text>
+            {AUTH_MODE_OPTIONS.map((option) => {
+              const selected = authMode === option.id;
+              const Icon = option.icon;
+              return (
+                <TouchableOpacity
+                  key={option.id}
+                  style={[styles.sheetRadioItem, selected && styles.sheetRadioItemSelected]}
+                  onPress={() => { if (!selected) handleSelectAuthMode(option.id); }}
+                  accessibilityRole="radio"
+                  accessibilityState={{ checked: selected }}
+                  accessibilityLabel={option.title}
+                  activeOpacity={0.8}
+                >
+                  <View style={[styles.sheetRadioIconCircle, { backgroundColor: option.background }]}>
+                    <Icon size={20} color={option.color} />
+                  </View>
+                  <View style={styles.flex}>
+                    <Text style={styles.sheetRadioTitle}>{option.title}</Text>
+                    <Text style={styles.sheetRadioSub}>{option.description}</Text>
+                  </View>
+                  <View style={[styles.itemTypeIndicator, selected && styles.itemTypeIndicatorSelected]}>
+                    {selected && <Check size={11} strokeWidth={3} color={Colors.textInverse} />}
+                  </View>
+                </TouchableOpacity>
+              );
+            })}
+            <TouchableOpacity
+              style={styles.guideToggleBtn}
+              onPress={() => setShowAuthGuideDetail((visible) => !visible)}
+              accessibilityRole="button"
+              accessibilityState={{ expanded: showAuthGuideDetail }}
+              activeOpacity={0.7}
+            >
+              <Text style={styles.guideToggleBtnText}>Hướng dẫn xác thực</Text>
+              <ChevronDown size={15} color={Colors.primaryDark} style={showAuthGuideDetail && styles.chevronExpanded} />
+            </TouchableOpacity>
+            {showAuthGuideDetail && (
+              <View style={styles.authGuideDetailBox}>
+                <Text style={styles.authGuideDetailText}>
+                  {authMode === 'no_auth'
+                    ? 'Khi robot đến nơi, mở nhiệm vụ và hiển thị mã QR để robot quét. Sau đó làm theo hướng dẫn trên màn hình.'
+                    : authMode === 'qr'
+                    ? '• Hộc chứa hàng được robot khóa chặt bằng chốt Servo điện tử.\n• Khi robot đến nơi, Staff App sẽ hiển thị mã QR trên màn hình.\n• Đưa mã QR trước camera robot để mở khóa Servo và lấy hàng.'
+                    : '• Người giao tại Điểm A luôn hiển thị mã QR trên điện thoại để Robot quét mở ngăn (không cần avatar READY).\n• Chỉ người nhận tại Điểm B phải có ảnh đại diện được Admin duyệt (READY) và đứng trước Camera Robot để xác thực khuôn mặt mở khóa Servo.'}
+                </Text>
               </View>
             )}
 
-            {/* Nút Tạo nhiệm vụ / Thử lại */}
-            <TouchableOpacity
-              disabled={!canSubmit}
-              style={[
-                styles.submitButton,
-                !canSubmit && styles.submitButtonDisabled,
-              ]}
-              onPress={handleSubmit}
-              activeOpacity={0.85}
-              accessibilityLabel="Tạo nhiệm vụ giao hàng"
-              accessibilityRole="button"
-            >
-              {isSubmitting ? (
-                <ActivityIndicator color="#FFFFFF" size="small" />
-              ) : (
-                <>
-                  <ArrowRight size={18} color="#FFFFFF" strokeWidth={2.5} />
-                  <Text style={styles.submitButtonText}>
-                    {hasMatchingPendingAttempt
-                      ? pendingDeliveryLabel || 'Thử lại yêu cầu'
-                      : 'Tạo nhiệm vụ giao hàng'}
-                  </Text>
-                </>
+            {authMode === 'face' && (
+              <View style={styles.faceReadinessPanel}>
+                <View style={styles.faceReadinessHeader}>
+                  <View style={styles.flex}>
+                    <Text style={styles.faceReadinessHeading}>Khuôn mặt người nhận</Text>
+                    <Text style={styles.faceReadinessSub}>{receiver}</Text>
+                  </View>
+                  <TouchableOpacity
+                    style={[styles.smallButton, styles.faceRefreshButton]}
+                    disabled={isLoadingFaceStatus}
+                    accessibilityRole="button"
+                    accessibilityLabel="Làm mới trạng thái khuôn mặt"
+                    onPress={() => {
+                      setSubmitIssue('');
+                      void refreshFaceReadiness();
+                    }}
+                  >
+                    {isLoadingFaceStatus
+                      ? <ActivityIndicator size="small" color={Colors.primaryDark} />
+                      : <RefreshCw size={16} color={Colors.primaryDark} />}
+                  </TouchableOpacity>
+                </View>
+                <Text accessibilityLiveRegion="polite" style={[
+                  styles.faceReadinessMessage,
+                  faceReadiness.ready && !isLoadingFaceStatus && styles.faceReadinessMessageReady,
+                ]}>
+                  {isLoadingFaceStatus
+                    ? 'Đang kiểm tra ảnh của người nhận…'
+                    : faceReadiness.ready
+                      ? 'Ảnh đã được duyệt. Người nhận có thể xác thực bằng khuôn mặt.'
+                      : faceReadiness.summaryMessage}
+                </Text>
+              </View>
+            )}
+          </View>}
+
+          {createStep === 'items' && <>
+            <View style={styles.groupCard}>
+              <View style={styles.groupHeaderRow}>
+                <View style={styles.groupIcon}><Package size={20} color={Colors.primaryDark} /></View>
+                <Text style={[styles.groupTitle, styles.flex]} accessibilityRole="header">Hàng cần vận chuyển</Text>
+              </View>
+              <Text style={styles.fieldLabel}>Loại hàng</Text>
+              <View style={styles.itemTypeGrid}>
+                {DELIVERY_ITEM_TYPES.map((task) => {
+                  const isActive = selectedTasks.includes(task.id);
+                  return (
+                    <TouchableOpacity
+                      key={task.id}
+                      style={[styles.itemTypeOption, isActive && styles.itemTypeSelected]}
+                      onPress={() => {
+                        editedItem.current = true;
+                        setSelectedTasks([task.id]);
+                      }}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: isActive }}
+                      activeOpacity={0.75}
+                    >
+                      <Text style={[styles.itemTypeLabel, isActive && styles.itemTypeLabelSelected]}>{task.label}</Text>
+                      <View style={[styles.itemTypeIndicator, isActive && styles.itemTypeIndicatorSelected]}>
+                        {isActive && <Check size={11} color={Colors.textInverse} strokeWidth={3} />}
+                      </View>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              {/* Tên hàng */}
+              <Text style={styles.fieldLabel}>Tên vật phẩm</Text>
+              <View style={styles.inputContainer}>
+                <TextInput
+                  style={styles.textInput}
+                  value={itemName}
+                  onChangeText={(value) => {
+                    editedItem.current = true;
+                    setItemName(value);
+                  }}
+                  accessibilityLabel="Tên vật phẩm"
+                  returnKeyType="done"
+                  placeholder="Nhập tên vật phẩm"
+                  placeholderTextColor="#A1A1AA"
+                />
+              </View>
+
+              {/* Số lượng: QuantityStepper */}
+              <QuantityStepper
+                value={quantity}
+                onChangeValue={(value) => {
+                  editedItem.current = true;
+                  setQuantity(value);
+                }}
+                unit={currentItemUnit}
+                disabled={isSubmitting || !!attemptRef.current}
+              />
+            </View>
+
+            {/* NHÓM 4: THÔNG TIN BỔ SUNG */}
+            <View style={styles.groupCard}>
+              <TouchableOpacity
+                style={styles.optionsToggle}
+                onPress={() => setShowOptions((visible) => !visible)}
+                accessibilityRole="button"
+                accessibilityState={{ expanded: showOptions }}
+                activeOpacity={0.75}
+              >
+                <View style={styles.groupIcon}><SlidersHorizontal size={20} color={Colors.primaryDark} /></View>
+                <View style={styles.flex}>
+                  <Text style={styles.groupTitle}>Ưu tiên và ghi chú</Text>
+                  <Text style={styles.muted}>{PRIORITY_LABELS[priority]}{notes.trim() ? ' · Có ghi chú' : ''}</Text>
+                </View>
+                <ChevronDown size={18} color={Colors.textSecondary} style={showOptions && styles.chevronExpanded} />
+              </TouchableOpacity>
+              {showOptions && (
+                <View style={styles.optionsFields}>
+                  <Text style={styles.fieldLabel}>Mức độ ưu tiên</Text>
+                  <View style={styles.segmentedControl}>
+                    {(['low', 'normal', 'high'] as const).map((level) => {
+                      const isActive = priority === level;
+                      const label = PRIORITY_LABELS[level];
+                      return (
+                        <TouchableOpacity
+                          key={level}
+                          style={[styles.segmentBtn, isActive && styles.segmentBtnActive]}
+                          onPress={() => setPriority(level)}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: isActive }}
+                          activeOpacity={0.8}
+                        >
+                          <Text style={[styles.segmentBtnText, isActive && styles.segmentBtnTextActive]}>
+                            {label}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+
+                  {/* Ghi chú */}
+                  <Text style={styles.fieldLabel}>Ghi chú giao nhận</Text>
+                  <View style={[styles.inputContainer, { minHeight: 80, alignItems: 'stretch' }]}>
+                    <TextInput
+                      multiline
+                      style={[styles.textInput, { minHeight: 70, textAlignVertical: 'top' }]}
+                      value={notes}
+                      onChangeText={setNotes}
+                      accessibilityLabel="Ghi chú giao nhận"
+                      placeholder="Nhập ghi chú nếu cần"
+                      placeholderTextColor="#A1A1AA"
+                    />
+                  </View>
+                </View>
               )}
-            </TouchableOpacity>
+            </View>
+          </>}
+
+          {createStep === 'review' && <>
+            <Text style={styles.heading} accessibilityRole="header">Kiểm tra trước khi gửi</Text>
+            {reviewSections.map(({ step, title, icon: Icon, fields }) => (
+              <View key={step} style={styles.groupCard}>
+                <View style={styles.groupHeaderRow}>
+                  <View style={styles.groupIcon}><Icon size={19} color={Colors.primaryDark} /></View>
+                  <Text style={[styles.groupTitle, styles.flex]} accessibilityRole="header">{title}</Text>
+                  <TouchableOpacity
+                    style={styles.reviewEdit}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Sửa ${title.toLowerCase()}`}
+                    disabled={isSubmitting}
+                    onPress={() => goToCreateStep(step)}
+                  >
+                    <Text style={styles.reviewEditText}>Sửa</Text>
+                  </TouchableOpacity>
+                </View>
+                {fields.map(({ label, value }) => (
+                  <View key={label} style={styles.reviewField}>
+                    <Text style={styles.reviewLabel}>{label}</Text>
+                    <Text style={styles.reviewValue}>{value || 'Chưa chọn'}</Text>
+                  </View>
+                ))}
+              </View>
+            ))}
+          </>}
+        </View>
+        ))}
+      </ScrollView>
+      {showCreateFooter && (
+        <View style={[styles.actionFooter, { paddingBottom: dockClearance }]}>
+          <View style={[styles.shell, styles.actionFooterContent]}>
+            {!!formFeedback && (
+              <View style={styles.formFeedbackRow}>
+                <AlertCircle size={15} color={Colors.primaryDark} />
+                <Text accessibilityLiveRegion="polite" style={styles.formFeedback}>{formFeedback}</Text>
+              </View>
+            )}
+            <View style={styles.wizardActions}>
+              {!hasMatchingPendingAttempt && createStepIndex > 0 && (
+                <TouchableOpacity
+                  style={styles.wizardBackButton}
+                  accessibilityRole="button"
+                  disabled={isSubmitting}
+                  accessibilityState={{ disabled: isSubmitting }}
+                  onPress={() => goToCreateStep(CREATE_STEPS[createStepIndex - 1])}
+                  activeOpacity={0.8}
+                >
+                  <ArrowLeft size={17} color={Colors.primaryDark} />
+                  <Text style={styles.wizardBackText}>Quay lại</Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity
+                disabled={!canContinueCreate}
+                style={[
+                  styles.submitButton,
+                  styles.flex,
+                  !canContinueCreate && styles.submitButtonDisabled,
+                ]}
+                onPress={() => {
+                  if (isFinalCreateStep) void handleSubmit();
+                  else goToCreateStep(CREATE_STEPS[createStepIndex + 1]);
+                }}
+                activeOpacity={0.85}
+                accessibilityRole="button"
+                accessibilityState={{ disabled: !canContinueCreate, busy: isSubmitting }}
+              >
+                {isSubmitting && <ActivityIndicator color={Colors.textInverse} size="small" />}
+                <Text style={styles.submitButtonText}>
+                  {isSubmitting ? 'Đang gửi…' : isFinalCreateStep ? submitLabel : 'Tiếp tục'}
+                </Text>
+                {!isFinalCreateStep && <ArrowRight size={18} color={Colors.textInverse} />}
+              </TouchableOpacity>
+            </View>
           </View>
         </View>
-      </ScrollView>
+      )}
+      {showHandoffFooter && (
+        <View style={[styles.actionFooter, { paddingBottom: dockClearance }]}>
+          <View style={[styles.shell, styles.actionFooterContent]}>
+            {qrContext && (
+              <TouchableOpacity
+                style={styles.submitButton}
+                onPress={() => setScan(qrContext)}
+                accessibilityRole="button"
+                activeOpacity={0.85}
+              >
+                <QrCode size={20} color={Colors.textInverse} />
+                <Text style={styles.submitButtonText}>Hiện mã QR cho robot quét</Text>
+              </TouchableOpacity>
+            )}
+            {!qrContext && response && (
+              <TouchableOpacity
+                style={[styles.submitButton, (!canRespond || isSendingStepResponse) && styles.submitButtonDisabled]}
+                disabled={!canRespond || isSendingStepResponse}
+                onPress={() => { void handleRespondStep(); }}
+                accessibilityRole="button"
+                accessibilityState={{ disabled: !canRespond || isSendingStepResponse, busy: isSendingStepResponse }}
+                activeOpacity={0.85}
+              >
+                {isSendingStepResponse
+                  ? <ActivityIndicator color={Colors.textInverse} size="small" />
+                  : <PackageCheck size={20} color={Colors.textInverse} />}
+                <Text style={styles.submitButtonText}>
+                  {respondedStepId === runningStep?.jobStepId ? 'Đã gửi, chờ cập nhật' : responseLabel}
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+      )}
       {scan && (
         <QRScannerModal
           key={scan.jobId + scan.stepId + scan.accountId}
@@ -2621,75 +2613,9 @@ export const MissionScreen: React.FC = () => {
         />
       )}
 
-      {/* Bottom Sheet chọn phương thức giao nhận */}
-      <MobileBottomSheet
-        visible={showAuthModeSheet}
-        onClose={() => setShowAuthModeSheet(false)}
-        title="Phương thức bảo mật"
-        subtitle="Chọn cơ chế mở ngăn chứa hàng khi robot đến nơi"
-      >
-        <View style={styles.sheetContent}>
-          {[
-            {
-              id: 'no_auth' as const,
-              title: '1. Giao mở tự do (Không cần xác nhận)',
-              sub: 'Robot tự động mở nắp hộc khi đến nơi. Phù hợp văn thư, hồ sơ, vật phẩm thông thường.',
-              icon: Unlock,
-              color: '#0284C7',
-              bg: '#E0F2FE',
-            },
-            {
-              id: 'qr' as const,
-              title: '2. Bảo mật quét mã QR (Khuyên dùng)',
-              sub: 'Khóa Servo ngăn tủ an toàn. Robot sẽ quét mã QR trên điện thoại nhân viên để mở nắp.',
-              icon: QrCode,
-              color: Colors.primary,
-              bg: Colors.successSurface,
-            },
-            {
-              id: 'face' as const,
-              title: '3. Gửi QR · Nhận khuôn mặt (Hàng quan trọng)',
-              sub: 'Người giao hiển thị mã QR tại Điểm A; người nhận xác thực khuôn mặt qua Camera Robot tại Điểm B (chỉ người nhận cần avatar READY).',
-              icon: Camera,
-              color: '#D97706',
-              bg: Colors.warningSurface,
-            },
-          ].map((item) => {
-            const isSelected = authMode === item.id;
-            const IconComponent = item.icon;
-            return (
-              <TouchableOpacity
-                key={item.id}
-                style={[styles.sheetRadioItem, isSelected && styles.sheetRadioItemSelected]}
-                onPress={() => {
-                  handleSelectAuthMode(item.id);
-                  setShowAuthModeSheet(false);
-                }}
-                activeOpacity={0.75}
-              >
-                <View style={[styles.sheetRadioIconCircle, { backgroundColor: item.bg }]}>
-                  <IconComponent size={20} color={item.color} />
-                </View>
-                <View style={styles.flex}>
-                  <Text style={[styles.sheetRadioTitle, isSelected && { color: Colors.hero }]}>
-                    {item.title}
-                  </Text>
-                  <Text style={styles.sheetRadioSub}>{item.sub}</Text>
-                </View>
-                {isSelected ? (
-                  <CheckCircle2 size={20} color="#059669" />
-                ) : (
-                  <View style={styles.sheetRadioUnchecked} />
-                )}
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-      </MobileBottomSheet>
-
       {/* Bottom Sheet chọn bản đồ */}
       <MobileBottomSheet
-        visible={showMapSheet}
+        visible={section === 'create' && createStep === 'route' && showMapSheet}
         onClose={() => setShowMapSheet(false)}
         title="Chọn bản đồ bệnh viện"
         subtitle="Danh sách các bản đồ đang hoạt động trong hệ thống"
@@ -2724,7 +2650,7 @@ export const MissionScreen: React.FC = () => {
 
       {/* Bottom Sheet chọn phòng trực của người gửi (Điểm A) */}
       <MobileBottomSheet
-        visible={showPickupRoomModal}
+        visible={section === 'create' && createStep === 'route' && showPickupRoomModal}
         onClose={() => setShowPickupRoomModal(false)}
         title="Chọn phòng trực của bạn"
         subtitle={`Bạn có nhiều phòng trực trên bản đồ ${activeMap?.mapName || 'hiện tại'}`}
@@ -2763,7 +2689,7 @@ export const MissionScreen: React.FC = () => {
 
       {/* Bottom Sheet chọn phòng giao hàng (Điểm B) */}
       <MobileBottomSheet
-        visible={showDeliveryRoomModal}
+        visible={section === 'create' && createStep === 'route' && showDeliveryRoomModal}
         onClose={() => setShowDeliveryRoomModal(false)}
         title="Chọn phòng giao hàng (Điểm B)"
         subtitle={`Danh sách phòng trên bản đồ ${activeMap?.mapName || 'hiện tại'}`}
@@ -2823,32 +2749,112 @@ export const MissionScreen: React.FC = () => {
 };
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: Colors.background },
-  content: {
-    padding: 18,
-    gap: 16,
-    paddingBottom: 110,
-    maxWidth: 840,
+  root: { flex: 1, backgroundColor: '#F1F5F8' },
+  shell: {
     width: '100%',
+    maxWidth: 680,
     alignSelf: 'center',
   },
-  eyebrow: {
-    fontSize: 11,
+  content: {
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    gap: 14,
+  },
+  missionHeader: {
+    backgroundColor: Colors.surface,
+    borderBottomWidth: 1,
+    borderBottomColor: '#DCE6ED',
+  },
+  missionTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 20,
+    paddingTop: 16,
+    paddingBottom: 12,
+    gap: 12,
+  },
+  missionSubtitle: {
+    fontSize: 14,
+    lineHeight: 20,
+    color: '#526478',
+    marginTop: 2,
+  },
+  missionIcon: {
+    width: 46,
+    height: 46,
+    borderRadius: 15,
+    backgroundColor: '#EAF4FA',
+    borderWidth: 1,
+    borderColor: '#DCECF5',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  missionTabs: {
+    flexDirection: 'row',
+    gap: 16,
+    paddingHorizontal: 20,
+  },
+  missionTab: {
+    flex: 1,
+    flexDirection: 'row',
+    gap: 7,
+    paddingHorizontal: 3,
+    paddingVertical: 10,
+    minHeight: 48,
+    borderBottomWidth: 3,
+    borderBottomColor: 'transparent',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  missionTabSelected: {
+    borderBottomColor: Colors.actionSurface,
+  },
+  missionTabLabel: {
+    flexShrink: 1,
+    textAlign: 'center',
+    fontSize: 14,
+    lineHeight: 20,
     fontWeight: '700',
-    letterSpacing: 1.2,
-    color: Colors.textSecondary,
-    marginBottom: 2,
+    color: '#526478',
+  },
+  missionTabLabelSelected: { color: Colors.primaryDark },
+  detailTopBar: {
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    flexDirection: 'row',
+    gap: 8,
+    alignItems: 'center',
+  },
+  detailHeading: {
+    flex: 1,
+    textAlign: 'center',
+    fontSize: 18,
+    lineHeight: 24,
+    color: Colors.heroSurface,
+    fontWeight: '700',
+  },
+  iconButton: {
+    width: 44,
+    height: 44,
+    borderRadius: 13,
+    backgroundColor: Colors.surface,
+    borderWidth: 1,
+    borderColor: '#DDE6EC',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   title: {
-    fontSize: 26,
+    fontSize: 30,
+    lineHeight: 37,
     fontWeight: '800',
-    color: Colors.textPrimary,
-    letterSpacing: -0.4,
+    color: '#132D41',
+    letterSpacing: -0.8,
   },
   heading: {
     fontSize: 18,
+    lineHeight: 24,
     fontWeight: '700',
-    color: Colors.textPrimary,
+    color: Colors.heroSurface,
     letterSpacing: -0.2,
   },
   label: {
@@ -2880,14 +2886,6 @@ const styles = StyleSheet.create({
     padding: 20,
     gap: 14,
     ...Shadows.card,
-  },
-  statusBox: {
-    backgroundColor: Colors.surfaceMuted,
-    padding: 16,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    gap: 10,
   },
   row: {
     flexDirection: 'row',
@@ -3111,7 +3109,6 @@ const styles = StyleSheet.create({
   },
 
   // Hộp xác thực khuôn mặt
-  faceVerificationBox: { marginTop: 10 },
   faceScanButton: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -3162,70 +3159,128 @@ const styles = StyleSheet.create({
   },
 
   // Tiến trình trạng thái Job & Bước hiện tại
-  jobHeaderRow: {
+  detailBody: { gap: 12 },
+  jobDetailOverview: {
+    gap: 12,
+    padding: 18,
+    borderRadius: 18,
+    backgroundColor: Colors.heroSurface,
+  },
+  jobDetailStatusRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
     justifyContent: 'space-between',
-    alignItems: 'flex-start',
+    gap: 8,
+  },
+  detailCode: {
+    flexShrink: 1,
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '600',
+    color: '#D1E1EA',
+  },
+  detailTitle: {
+    fontSize: 22,
+    lineHeight: 28,
+    color: Colors.textInverse,
+    fontWeight: '800',
+    letterSpacing: -0.3,
+  },
+  detailRoute: {
     gap: 10,
+    paddingVertical: 12,
+    borderTopWidth: 1,
+    borderBottomWidth: 1,
+    borderColor: '#416279',
   },
-  statusBadge: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 12,
+  detailRouteRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
   },
-  statusBadgePending: { backgroundColor: Colors.warningSurface },
-  statusBadgeRunning: { backgroundColor: '#E0F2FE' },
-  statusBadgeSuccess: { backgroundColor: Colors.successSurface },
-  statusBadgeText: { fontSize: 11, fontWeight: '700' },
-  statusBadgeTextPending: { color: Colors.warningText },
-  statusBadgeTextRunning: { color: '#0369A1' },
-  statusBadgeTextSuccess: { color: Colors.successText },
+  detailRouteMarker: {
+    minWidth: 26,
+    paddingVertical: 3,
+    paddingHorizontal: 5,
+    overflow: 'hidden',
+    borderRadius: 7,
+    backgroundColor: '#215370',
+    color: Colors.textInverse,
+    fontSize: 13,
+    lineHeight: 20,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  detailRouteLabel: {
+    color: '#BDCFDB',
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  detailRouteName: {
+    color: Colors.textInverse,
+    fontSize: 14,
+    lineHeight: 21,
+    fontWeight: '600',
+  },
   stepProgressCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 14,
-    padding: 14,
+    backgroundColor: Colors.surface,
+    borderRadius: 16,
+    padding: 15,
     borderWidth: 1,
-    borderColor: Colors.border,
-    gap: 6,
-    marginTop: 4,
+    borderColor: '#DCE6ED',
+    gap: 10,
   },
   stepProgressHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 10,
+  },
+  stepProgressIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: '#EEF5FA',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   stepProgressTitle: {
-    fontSize: 13,
+    fontSize: 16,
+    lineHeight: 22,
     fontWeight: '700',
-    color: Colors.textPrimary,
+    color: Colors.heroSurface,
     flex: 1,
   },
   stepProgressDesc: {
-    fontSize: 12,
-    color: Colors.textSecondary,
-    lineHeight: 18,
+    fontSize: 14,
+    color: '#485D71',
+    lineHeight: 21,
   },
-  qrButtonActive: { backgroundColor: '#0284C7' },
+  stepAssignee: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderTopWidth: 1,
+    borderTopColor: '#E6EDF2',
+    paddingTop: 10,
+  },
+  stepAssigneeText: {
+    flex: 1,
+    fontSize: 13,
+    lineHeight: 19,
+    fontWeight: '600',
+    color: '#334D64',
+  },
+  qrButtonActive: { backgroundColor: Colors.actionSurface },
   quickQrButton: {
     backgroundColor: Colors.actionSurface,
     minHeight: 52,
-    borderRadius: 16,
-    ...Shadows.button,
+    borderRadius: 13,
   },
   quickQrButtonText: {
-    color: '#FFFFFF',
-    fontWeight: '700',
-    fontSize: 14,
-  },
-  confirmActionButton: {
-    backgroundColor: '#166534',
-    minHeight: 52,
-    marginTop: 6,
-    borderRadius: 16,
-    ...Shadows.button,
-  },
-  confirmActionButtonText: {
-    color: '#FFFFFF',
+    flexShrink: 1,
+    textAlign: 'center',
+    color: Colors.textInverse,
     fontWeight: '700',
     fontSize: 14,
   },
@@ -3237,8 +3292,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 10,
     backgroundColor: '#ECFDF5',
-    borderWidth: 1.5,
-    borderColor: '#6EE7B7',
+    borderWidth: 1,
+    borderColor: '#B7DEC9',
     borderRadius: 12,
     padding: 12,
   },
@@ -3253,17 +3308,12 @@ const styles = StyleSheet.create({
     marginTop: 2,
     lineHeight: 17,
   },
-  handoffActionHighlight: {
-    backgroundColor: '#F0FDF4',
-    borderWidth: 1.5,
-    borderColor: '#86EFAC',
-    borderRadius: 14,
-    padding: 12,
-  },
+  handoffActionHighlight: { gap: 8 },
   handoffActionCaption: {
-    fontSize: 12,
+    fontSize: 13,
+    lineHeight: 19,
     fontWeight: '700',
-    color: '#166534',
+    color: Colors.heroSurface,
   },
   selectDisabled: {
     borderColor: '#FCA5A5',
@@ -3313,82 +3363,91 @@ const styles = StyleSheet.create({
     flex: 1,
   },
 
-  // Danh sách nhiệm vụ giao nhận
   deliveryNoticeSection: {
-    backgroundColor: '#F0F9FF',
+    backgroundColor: Colors.surface,
     borderRadius: 16,
     borderWidth: 1,
-    borderColor: '#BAE6FD',
-    padding: 12,
-    gap: 8,
-    marginTop: 4,
+    borderColor: '#DCE6ED',
+    overflow: 'hidden',
   },
   deliveryNoticeHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
+    gap: 8,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    backgroundColor: '#EAF4FA',
+    borderBottomWidth: 1,
+    borderBottomColor: '#DCE6ED',
   },
   deliveryNoticeHeaderText: {
     fontSize: 13,
-    fontWeight: '800',
-    color: '#0369A1',
+    lineHeight: 18,
+    fontWeight: '700',
+    color: Colors.primaryDark,
     flex: 1,
+  },
+  noticeCount: {
+    color: Colors.primaryDark,
+    backgroundColor: '#D7EAF6',
+    borderRadius: 999,
+    overflow: 'hidden',
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    fontSize: 12,
+    fontWeight: '800',
   },
   deliveryNoticeCard: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    backgroundColor: '#FFFFFF',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#E0F2FE',
-    padding: 12,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
   },
-  deliveryNoticeBody: {
-    flex: 1,
-    gap: 2,
+  rowDivider: {
+    borderTopWidth: 1,
+    borderTopColor: '#E6EDF2',
   },
+  deliveryNoticeBody: { flex: 1, gap: 2 },
   deliveryNoticeTitle: {
-    fontSize: 14,
+    fontSize: 15,
     fontWeight: '700',
     color: Colors.textPrimary,
   },
   deliveryNoticeRoute: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#0369A1',
+    fontSize: 13,
+    lineHeight: 18,
+    color: '#485D71',
   },
   deliveryNoticeMsg: {
     fontSize: 12,
+    lineHeight: 17,
     color: Colors.textSecondary,
   },
-  deliveryNoticeAction: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: Colors.actionSurface,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderRadius: 10,
-  },
-  deliveryNoticeActionText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#FFFFFF',
-  },
-  deliveryJobList: {
-    gap: 10,
-    marginTop: 6,
-  },
+  deliveryJobList: { gap: 10 },
   emptyJobsBox: {
-    padding: 24,
+    padding: 22,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: Colors.surfaceMuted,
-    borderRadius: 16,
+    backgroundColor: Colors.surface,
+    borderRadius: 18,
     borderWidth: 1,
-    borderColor: Colors.border,
-    gap: 8,
+    borderColor: '#DDE6EC',
+    gap: 10,
+  },
+  emptyJobsIcon: {
+    width: 52,
+    height: 52,
+    borderRadius: 18,
+    backgroundColor: '#EAF4FA',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  emptyJobsTitle: {
+    fontSize: 15,
+    textAlign: 'center',
+    fontWeight: '700',
+    color: Colors.heroSurface,
   },
   emptyJobsText: {
     fontSize: 13,
@@ -3396,150 +3455,209 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     lineHeight: 20,
   },
-  jobItemCard: {
-    backgroundColor: '#FFFFFF',
+  emptyJobsAction: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    minHeight: 44,
+    paddingHorizontal: 12,
+    borderRadius: 11,
+    backgroundColor: '#EAF4FA',
+  },
+  emptyJobsActionText: {
+    fontSize: 14,
+    color: Colors.primaryDark,
+    fontWeight: '700',
+  },
+  jobListSurface: {
+    backgroundColor: Colors.surface,
     borderWidth: 1,
-    borderColor: Colors.border,
+    borderColor: '#DCE6ED',
     borderRadius: 16,
-    padding: 14,
-    gap: 8,
-    ...Shadows.card,
+    overflow: 'hidden',
   },
-  jobItemCardActive: {
-    borderColor: Colors.hero,
-    backgroundColor: '#FFFFFF',
-    borderWidth: 1.5,
-  },
-  jobItemHeader: {
+  jobItemCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
+    paddingVertical: 13,
+    paddingHorizontal: 12,
+    gap: 10,
   },
-  jobItemTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    flex: 1,
-  },
+  jobItemBody: { flex: 1, gap: 4 },
   jobItemIconBox: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: Colors.surfaceMuted,
+    alignSelf: 'flex-start',
+    width: 36,
+    height: 36,
+    borderRadius: 11,
+    backgroundColor: '#EDF5FA',
     alignItems: 'center',
     justifyContent: 'center',
   },
   jobItemTitle: {
-    fontSize: 14,
+    fontSize: 15,
+    lineHeight: 21,
     fontWeight: '700',
-    color: Colors.textPrimary,
-    flex: 1,
+    color: '#132D41',
   },
   jobItemStatusBadge: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 12,
-  },
-  jobItemStatusText: {
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  jobItemRouteRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingLeft: 4,
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    maxWidth: '100%',
+  },
+  jobStatusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  jobItemStatusText: {
+    flexShrink: 1,
+    fontSize: 11,
+    lineHeight: 16,
+    fontWeight: '700',
   },
   jobItemRouteText: {
-    fontSize: 12,
-    color: Colors.textSecondary,
+    fontSize: 13,
+    lineHeight: 18,
+    color: '#526478',
+  },
+  jobMeta: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 2,
+  },
+  jobMethod: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexShrink: 1,
+    gap: 5,
+  },
+  jobMethodText: {
+    flexShrink: 1,
+    fontSize: 11,
+    lineHeight: 16,
+    color: '#526478',
+  },
+  createTaskContainer: { gap: 12 },
+  wizardProgress: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    paddingHorizontal: 2,
+    paddingVertical: 6,
+  },
+  wizardProgressLabel: {
+    color: Colors.heroSurface,
+    fontSize: 13,
+    lineHeight: 19,
+    fontWeight: '700',
+  },
+  wizardProgressTrack: { flex: 1, flexDirection: 'row', gap: 5 },
+  wizardProgressSegment: {
     flex: 1,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: '#D9E5ED',
   },
-
-  // ===== New Mobile Task Form Styles =====
-  createTaskContainer: {
-    gap: 16,
-    marginTop: 4,
+  wizardProgressCompleted: { backgroundColor: '#6AACC8' },
+  wizardProgressActive: { backgroundColor: Colors.actionSurface },
+  wizardActions: { flexDirection: 'row', gap: 8 },
+  wizardBackButton: {
+    minHeight: 54,
+    paddingHorizontal: 10,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#D5E3ED',
+    backgroundColor: '#F5F9FC',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
   },
-  createTaskHeader: {
-    marginBottom: 4,
+  wizardBackText: {
+    color: Colors.primaryDark,
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '700',
+  },
+  reviewEdit: {
+    minHeight: 44,
+    minWidth: 46,
+    paddingHorizontal: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  reviewEditText: { color: Colors.primaryDark, fontSize: 13, fontWeight: '700' },
+  reviewField: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: '#EBF0F4',
+  },
+  reviewLabel: {
+    flex: 1,
+    color: '#526478',
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  reviewValue: {
+    flex: 1.5,
+    color: Colors.textPrimary,
+    fontSize: 14,
+    fontWeight: '600',
+    textAlign: 'right',
+    lineHeight: 20,
   },
   groupCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 20,
+    backgroundColor: Colors.surface,
+    borderRadius: 16,
     borderWidth: 1,
-    borderColor: Colors.border,
-    padding: 18,
-    gap: 14,
-    ...Shadows.card,
+    borderColor: '#DCE6ED',
+    padding: 14,
+    gap: 11,
   },
   groupHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    marginBottom: 2,
+    gap: 10,
+    paddingBottom: 2,
   },
-  groupNumberCircle: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: Colors.actionSurface,
+  groupIcon: {
+    width: 34,
+    height: 34,
+    borderRadius: 9,
+    backgroundColor: '#EDF5FA',
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  groupNumberText: {
-    fontSize: 14,
-    fontWeight: '800',
-    color: '#FFFFFF',
   },
   groupTitle: {
-    fontSize: 16,
+    fontSize: 17,
+    lineHeight: 23,
     fontWeight: '700',
-    color: Colors.textPrimary,
-  },
-  groupSubtitle: {
-    fontSize: 12,
-    color: Colors.textSecondary,
-    marginTop: 1,
-  },
-  authModeSelectorCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 14,
-    borderRadius: 16,
-    backgroundColor: Colors.surfaceMuted,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    gap: 12,
-  },
-  authModeSelectorTitle: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: Colors.textPrimary,
-  },
-  authModeSelectorSub: {
-    fontSize: 12,
-    color: Colors.textSecondary,
-    marginTop: 2,
-  },
-  authModeGuideShort: {
-    fontSize: 12,
-    lineHeight: 18,
-    color: '#52525B',
-    paddingHorizontal: 4,
+    color: '#132D41',
   },
   guideToggleBtn: {
-    minHeight: 34,
-    justifyContent: 'center',
+    minHeight: 44,
+    flexDirection: 'row',
     alignItems: 'center',
+    alignSelf: 'flex-start',
+    paddingHorizontal: 4,
+    gap: 7,
   },
   guideToggleBtnText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: Colors.hero,
-    textDecorationLine: 'underline',
+    fontSize: 13,
+    fontWeight: '700',
+    color: Colors.primaryDark,
   },
+  chevronExpanded: { transform: [{ rotate: '180deg' }] },
   authGuideDetailBox: {
     backgroundColor: Colors.surfaceMuted,
     borderRadius: 12,
@@ -3558,46 +3676,59 @@ const styles = StyleSheet.create({
     color: Colors.textPrimary,
     marginTop: 4,
   },
-  taskChipsRow: {
+  itemTypeGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 8,
-    paddingVertical: 2,
   },
-  taskChip: {
+  itemTypeOption: {
+    flexGrow: 1,
+    flexBasis: '46%',
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    minHeight: 44,
-    paddingHorizontal: 14,
-    borderRadius: BorderRadius.full,
-    backgroundColor: '#FFFFFF',
+    minHeight: 46,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 10,
+    backgroundColor: '#F8FAFC',
     borderWidth: 1,
-    borderColor: Colors.border,
-    ...Shadows.sm,
+    borderColor: '#DCE6ED',
   },
-  taskChipActive: {
-    backgroundColor: Colors.actionSurface,
-    borderColor: Colors.hero,
+  itemTypeSelected: {
+    backgroundColor: '#EAF4FA',
+    borderColor: Colors.actionSurface,
   },
-  taskChipText: {
+  itemTypeLabel: {
+    flex: 1,
     fontSize: 13,
+    lineHeight: 18,
     fontWeight: '600',
-    color: Colors.textPrimary,
+    color: '#334D64',
   },
-  taskChipTextActive: {
-    color: '#FFFFFF',
-    fontWeight: '700',
+  itemTypeLabelSelected: { color: Colors.primaryDark, fontWeight: '700' },
+  itemTypeIndicator: {
+    width: 17,
+    height: 17,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: '#91A6B8',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  itemTypeIndicatorSelected: {
+    borderColor: Colors.actionSurface,
+    backgroundColor: Colors.actionSurface,
   },
   inputContainer: {
-    backgroundColor: '#FFFFFF',
+    backgroundColor: '#F8FAFC',
     borderWidth: 1,
-    borderColor: Colors.border,
-    borderRadius: 14,
-    paddingHorizontal: 14,
-    minHeight: 52,
+    borderColor: '#DCE6ED',
+    borderRadius: 11,
+    paddingHorizontal: 12,
+    minHeight: 48,
     justifyContent: 'center',
-    ...Shadows.sm,
   },
   textInput: {
     fontSize: 15,
@@ -3616,7 +3747,8 @@ const styles = StyleSheet.create({
     gap: 6,
     backgroundColor: Colors.surfaceMuted,
     paddingHorizontal: 12,
-    paddingVertical: 8,
+    minHeight: 44,
+    flexShrink: 1,
     borderRadius: 12,
     borderWidth: 1,
     borderColor: Colors.border,
@@ -3624,29 +3756,23 @@ const styles = StyleSheet.create({
   mapSelectBtnText: {
     fontSize: 13,
     fontWeight: '700',
-    color: Colors.hero,
-  },
-  mapReadOnlyBadge: {
-    backgroundColor: Colors.surfaceMuted,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: Colors.border,
+    flexShrink: 1,
+    color: Colors.primaryDark,
   },
   mapReadOnlyText: {
-    fontSize: 12,
+    fontSize: 13,
     fontWeight: '600',
     color: Colors.textSecondary,
+    flexShrink: 1,
+    textAlign: 'right',
   },
   routeCard: {
-    backgroundColor: Colors.surfaceMuted,
-    borderRadius: 16,
+    backgroundColor: '#F6F9FB',
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: Colors.border,
-    padding: 14,
-    gap: 10,
-    marginVertical: 4,
+    borderColor: '#E2EAF0',
+    padding: 10,
+    gap: 4,
   },
   routeLeg: {
     flexDirection: 'row',
@@ -3666,7 +3792,7 @@ const styles = StyleSheet.create({
     width: 28,
     height: 28,
     borderRadius: 14,
-    backgroundColor: '#2563EB',
+    backgroundColor: Colors.tealDark,
     alignItems: 'center',
     justifyContent: 'center',
     marginTop: 2,
@@ -3677,16 +3803,17 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
   },
   routeLegLabel: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: Colors.textSecondary,
-    letterSpacing: 0.5,
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#526478',
+    marginBottom: 3,
   },
   routeSelectBox: {
     minHeight: 44,
-    justifyContent: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
-  routeSelectBoxInteractive: {},
   routeRoomName: {
     fontSize: 15,
     fontWeight: '700',
@@ -3697,38 +3824,12 @@ const styles = StyleSheet.create({
     color: Colors.textSecondary,
     marginTop: 2,
   },
-  routeEndpointPlaceholder: {
-    fontSize: 13,
-    color: '#A1A1AA',
-    fontStyle: 'italic',
-    marginTop: 2,
-  },
-  routeDividerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingLeft: 13,
-  },
+  routeEndpointPlaceholder: { color: Colors.primaryDark },
+  routeDividerRow: { paddingLeft: 13 },
   routeDottedLine: {
     width: 2,
-    height: 22,
-    backgroundColor: '#D4D4D8',
-  },
-  senderPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: '#FFFFFF',
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: BorderRadius.full,
-    borderWidth: 1,
-    borderColor: Colors.border,
-  },
-  senderPillText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: Colors.textSecondary,
+    height: 12,
+    backgroundColor: '#B7CDD9',
   },
   smallHelper: {
     fontSize: 12,
@@ -3764,55 +3865,42 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontWeight: '700',
   },
-  summaryCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 18,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    padding: 18,
+  optionsToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: 48,
     gap: 10,
-    ...Shadows.card,
   },
-  summaryTitle: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: Colors.textPrimary,
-    marginBottom: 2,
-  },
-  summaryRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+  optionsFields: {
+    borderTopWidth: 1,
+    borderTopColor: '#E6EDF2',
+    paddingTop: 8,
     gap: 8,
   },
-  summaryLabel: {
-    fontSize: 13,
-    color: Colors.textSecondary,
-    fontWeight: '500',
+  actionFooter: {
+    backgroundColor: Colors.surface,
+    borderTopWidth: 1,
+    borderTopColor: '#DDE6EC',
   },
-  summaryValue: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: Colors.textPrimary,
+  actionFooterContent: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    gap: 8,
+  },
+  formFeedbackRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    borderRadius: 9,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    backgroundColor: '#EEF5FA',
+  },
+  formFeedback: {
     flex: 1,
-    textAlign: 'right',
-  },
-  submitWarningBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: '#FFFBEB',
-    borderWidth: 1,
-    borderColor: '#FDE68A',
-    borderRadius: 12,
-    padding: 12,
-    marginTop: 4,
-  },
-  submitWarningText: {
+    color: '#334D64',
     fontSize: 12,
-    fontWeight: '600',
-    color: '#B45309',
-    flex: 1,
+    lineHeight: 17,
   },
   submitButton: {
     flexDirection: 'row',
@@ -3821,17 +3909,17 @@ const styles = StyleSheet.create({
     gap: 8,
     backgroundColor: Colors.actionSurface,
     minHeight: 54,
-    borderRadius: 16,
-    marginTop: 8,
-    ...Shadows.button,
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
-  submitButtonDisabled: {
-    opacity: 0.45,
-  },
+  submitButtonDisabled: { backgroundColor: '#58768B' },
   submitButtonText: {
+    flexShrink: 1,
+    textAlign: 'center',
     fontSize: 15,
     fontWeight: '700',
-    color: '#FFFFFF',
+    color: Colors.textInverse,
   },
   sheetContent: {
     gap: 10,
@@ -3849,9 +3937,8 @@ const styles = StyleSheet.create({
     minHeight: 64,
   },
   sheetRadioItemSelected: {
-    backgroundColor: Colors.surfaceMuted,
-    borderColor: Colors.hero,
-    borderWidth: 1.5,
+    backgroundColor: '#EAF4FA',
+    borderColor: Colors.actionSurface,
   },
   sheetRadioIconCircle: {
     width: 38,
@@ -3869,34 +3956,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: Colors.textSecondary,
     marginTop: 2,
-  },
-  sheetRadioUnchecked: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    borderWidth: 1.5,
-    borderColor: '#D4D4D8',
-  },
-  jobItemMethodBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 10,
-  },
-  jobItemMethodBadgeFace: {
-    backgroundColor: Colors.warningSurface,
-  },
-  jobItemMethodBadgeQr: {
-    backgroundColor: Colors.primaryLight,
-  },
-  jobItemMethodBadgeText: {
-    fontSize: 10,
-    fontWeight: '700',
-  },
-  jobItemMethodBadgeTextFace: {
-    color: '#B45309',
-  },
-  jobItemMethodBadgeTextQr: {
-    color: '#0369A1',
   },
   faceRuntimeCard: {
     backgroundColor: '#F0F9FF',
@@ -3938,10 +3997,12 @@ const styles = StyleSheet.create({
   },
   faceRuntimeActions: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: 8,
     marginTop: 4,
   },
+  faceRuntimePrimary: { flexGrow: 1, flexBasis: 178 },
   faceReadinessPanel: {
     backgroundColor: Colors.surfaceMuted,
     borderRadius: 14,
@@ -3956,6 +4017,13 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 8,
   },
+  faceRefreshButton: { minWidth: 44, minHeight: 44, justifyContent: 'center' },
+  faceReadinessMessage: {
+    fontSize: 13,
+    lineHeight: 19,
+    color: Colors.warningText,
+  },
+  faceReadinessMessageReady: { color: Colors.successText },
   faceReadinessHeading: {
     fontSize: 13,
     fontWeight: '700',
@@ -3964,45 +4032,6 @@ const styles = StyleSheet.create({
   faceReadinessSub: {
     fontSize: 11,
     color: Colors.textSecondary,
-    marginTop: 2,
-  },
-  faceParticipantRow: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    padding: 10,
-    gap: 4,
-  },
-  faceParticipantTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  faceParticipantRole: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: Colors.textPrimary,
-  },
-  faceStatusPill: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-  },
-  faceStatusPillReady: { backgroundColor: Colors.successSurface },
-  faceStatusPillWarn: { backgroundColor: Colors.warningSurface },
-  faceStatusPillMuted: { backgroundColor: Colors.surfaceMuted },
-  faceStatusPillText: { fontSize: 10, fontWeight: '700' },
-  faceStatusPillTextReady: { color: Colors.successText },
-  faceStatusPillTextWarn: { color: '#B45309' },
-  faceStatusPillTextMuted: { color: Colors.textSecondary },
-  faceParticipantGuidance: {
-    fontSize: 11,
-    color: Colors.textSecondary,
-    lineHeight: 16,
-  },
-  faceReadinessBanner: {
     marginTop: 2,
   },
 });

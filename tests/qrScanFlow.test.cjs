@@ -187,3 +187,45 @@ test('QRScannerModal and MissionScreen wire green tick, chime sound, and redirec
   assert.match(missionSrc, /Xác nhận đã lấy \/ giao hàng/);
   assert.match(missionSrc, /Đã đóng nắp — Đóng khóa Servo/);
 });
+
+test('QR and Face scanners wire native expo-audio chime, silent-mode playback, WAV asset, and WebView fallback', () => {
+  const wavBuf = fs.readFileSync(
+    path.resolve(__dirname, '../assets/sounds/qr-success-chime.wav')
+  );
+  assert.ok(wavBuf.length > 44, 'WAV chime file should have header and PCM payload');
+  assert.strictEqual(wavBuf.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.strictEqual(wavBuf.subarray(8, 12).toString('ascii'), 'WAVE');
+
+  let maxSample = 0;
+  for (let offset = 44; offset + 1 < wavBuf.length; offset += 2) {
+    const absSample = Math.abs(wavBuf.readInt16LE(offset));
+    if (absSample > maxSample) {
+      maxSample = absSample;
+    }
+  }
+  assert.ok(maxSample > 10000, 'WAV chime should contain audible 16-bit PCM samples');
+
+  const soundSrc = fs.readFileSync(
+    path.resolve(__dirname, '../src/components/scanning/qrSuccessSound.ts'),
+    'utf8'
+  );
+  assert.match(soundSrc, /sharedCtx\.state\s*===\s*'suspended'/);
+  assert.match(soundSrc, /sharedCtx\.resume\(\)\.then\(scheduleNotes\)/);
+
+  const nativeChimeSrc = fs.readFileSync(
+    path.resolve(__dirname, '../src/components/scanning/nativeSuccessChime.ts'),
+    'utf8'
+  );
+  assert.match(nativeChimeSrc, /playsInSilentMode:\s*true/);
+  assert.match(nativeChimeSrc, /assets\/sounds\/qr-success-chime\.wav/);
+
+  for (const relPath of [
+    '../src/components/scanning/QRScannerModal.tsx',
+    '../src/components/scanning/FaceScanModal.tsx',
+  ]) {
+    const src = fs.readFileSync(path.resolve(__dirname, relPath), 'utf8');
+    assert.match(src, /preloadNativeSuccessChime/, `${relPath} should preload native chime`);
+    assert.match(src, /playNativeSuccessChime/, `${relPath} should play native chime`);
+    assert.match(src, /ignoreSilentHardwareSwitch/, `${relPath} WebView fallback should ignore silent switch`);
+  }
+});

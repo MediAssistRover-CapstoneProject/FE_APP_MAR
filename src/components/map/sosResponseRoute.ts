@@ -186,17 +186,24 @@ export function defaultReasonForRouteStatus(status: string): string {
     case 'FALL_VIEWPOINT_UNAVAILABLE':
       return 'Chưa có tọa độ RGB-D của người bệnh hoặc vị trí robot hợp lệ tại lúc phát hiện.';
     case 'SOS_POSITION_MISSING':
+      return 'Robot chưa gửi tọa độ vị trí lúc báo SOS (xM/yM bị trống), nên chưa thể vẽ tuyến đi bộ trên bản đồ.';
     case 'NO_COORDINATES':
     case 'MISSING_COORDINATES':
       return 'Sự cố chưa có tọa độ vị trí hoặc phòng trực hợp lệ.';
     case 'MAP_MISMATCH':
       return 'Tọa độ sự cố thuộc phiên bản bản đồ khác với bản đồ hiện tại.';
     case 'MAP_DATA_UNAVAILABLE':
+    case 'MAP_GRID_UNAVAILABLE':
       return 'Bản đồ chưa có dữ liệu lưới đường đi để tính tuyến SOS.';
     case 'DIFFERENT_FLOOR':
-      return 'Phòng trực SOS và vị trí sự cố đang nằm ở hai tầng khác nhau.';
+    case 'FLOOR_INACTIVE':
+      return 'Phòng trực SOS và vị trí sự cố thuộc hai tầng/bản đồ khác nhau nên chưa hỗ trợ vẽ tuyến đi bộ liên tầng.';
+    case 'DIFFERENT_HOSPITAL':
+      return 'Phòng trực SOS và bản đồ sự cố không thuộc cùng bệnh viện.';
     case 'ORIGIN_ENDPOINT_MISSING_ON_MAP':
-      return 'Phòng trực SOS chưa có điểm dừng (endpoint) trên bản đồ hiện tại.';
+    case 'NO_ENDPOINT_ON_INCIDENT_MAP':
+    case 'NO_ENDPOINT_ON_ACTIVE_MAP':
+      return 'Phòng trực SOS của ca hiện tại chưa có điểm xuất phát (Endpoint) hoạt động trên bản đồ của sự cố này (hoặc phòng trực thuộc bản đồ khác).';
     case 'ORIGIN_POSITION_NOT_FREE':
       return 'Điểm xuất phát của phòng trực SOS đang bị vật cản che chắn trên bản đồ.';
     case 'PATIENT_POSITION_OUTSIDE_MAP':
@@ -204,17 +211,22 @@ export function defaultReasonForRouteStatus(status: string): string {
       return 'Tọa độ ghi nhận nằm ngoài phạm vi bản đồ hiện tại.';
     case 'PATIENT_POSITION_NOT_FREE':
     case 'SOS_POSITION_NOT_FREE':
+    case 'DESTINATION_NOT_WALKABLE':
     case 'UNWALKABLE':
-      return 'Điểm đích nằm trên vùng vật cản hoặc không thể đi bộ.';
+      return 'Điểm đích nằm trên vùng vật cản hoặc ngoài vùng đi bộ hợp lệ trên bản đồ.';
     case 'UNREACHABLE':
     case 'NO_PATH':
       return 'Không tìm thấy đường đi bộ hợp lệ trên lưới bản đồ.';
     case 'MONITORING_ROOM_MISSING':
     case 'MONITORING_ROOM_INVALID':
     case 'NO_MONITORING_ROOM':
-      return 'Chưa cấu hình phòng trực SOS hợp lệ trên máy chủ.';
+    case 'ROOM_MISSING':
+    case 'ROOM_INACTIVE':
+      return 'Không tìm thấy phòng trực SOS hợp lệ trong ca trực hiện tại để làm điểm xuất phát.';
     case 'MONITORING_ROOM_UNAVAILABLE':
-      return 'Phòng trực SOS đang tạm ngừng hoạt động.';
+      return 'Phòng trực SOS đang tạm ngừng hoạt động hoặc chưa có endpoint hoạt động.';
+    case 'AWAITING_CONFIRMATION':
+      return 'Sự cố SOS chưa được xác nhận thật. Vui lòng xác nhận sự cố ở tab Cảnh báo để hiển thị đường đi từ phòng trực SOS.';
     default:
       return 'Máy chủ chưa cung cấp tuyến đi bộ cho sự cố này.';
   }

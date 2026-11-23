@@ -34,6 +34,7 @@ import {
   evaluateFaceAuthRuntimeState,
   isAuthStepCompleted,
 } from '../../screens/main/deliveryHandoff';
+import { playNativeSuccessChime, preloadNativeSuccessChime } from './nativeSuccessChime';
 import { playWebSuccessChime, QR_SUCCESS_AUDIO_HTML } from './qrSuccessSound';
 
 const FACE_VERIFIED_REDIRECT_DELAY_MS = 1200;
@@ -79,7 +80,10 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
   const mountedRef = useRef(true);
   const pollInFlightRef = useRef(false);
   const verifiedTriggeredRef = useRef(false);
+  const vibratedRef = useRef(false);
+  const chimeStartedRef = useRef(false);
   const audioPlayedRef = useRef(false);
+  const nativeChimeFailedRef = useRef(false);
   const audioWebViewLoadedRef = useRef(false);
   const redirectCompletedRef = useRef(false);
   const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -105,18 +109,8 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
     }
   }, [clearRedirectTimer, onFaceVerified, onClose]);
 
-  const playChimeOnce = useCallback(() => {
+  const injectWebViewChime = useCallback(() => {
     if (audioPlayedRef.current) return;
-    if (Platform.OS === 'web') {
-      audioPlayedRef.current = true;
-      playWebSuccessChime();
-      return;
-    }
-    try {
-      Vibration.vibrate([0, 70, 60, 110]);
-    } catch {
-      // Bỏ qua nếu thiết bị không hỗ trợ rung
-    }
     if (audioWebViewLoadedRef.current && audioWebViewRef.current) {
       audioPlayedRef.current = true;
       try {
@@ -128,6 +122,37 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
       }
     }
   }, []);
+
+  const playChimeOnce = useCallback(() => {
+    if (Platform.OS === 'web') {
+      if (chimeStartedRef.current) return;
+      chimeStartedRef.current = true;
+      audioPlayedRef.current = true;
+      playWebSuccessChime();
+      return;
+    }
+
+    if (!vibratedRef.current) {
+      vibratedRef.current = true;
+      try {
+        Vibration.vibrate([0, 70, 60, 110]);
+      } catch {
+        // Bỏ qua nếu thiết bị không hỗ trợ rung
+      }
+    }
+
+    if (chimeStartedRef.current) return;
+    chimeStartedRef.current = true;
+
+    void playNativeSuccessChime().then((played) => {
+      if (played) {
+        audioPlayedRef.current = true;
+        return;
+      }
+      nativeChimeFailedRef.current = true;
+      injectWebViewChime();
+    });
+  }, [injectWebViewChime]);
 
   const triggerVerificationSuccess = useCallback(() => {
     if (!mountedRef.current || verifiedTriggeredRef.current) return;
@@ -167,8 +192,12 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
       return;
     }
     verifiedTriggeredRef.current = false;
+    vibratedRef.current = false;
+    chimeStartedRef.current = false;
     audioPlayedRef.current = false;
+    nativeChimeFailedRef.current = false;
     redirectCompletedRef.current = false;
+    preloadNativeSuccessChime();
     setIsVerified(false);
     setPollError('');
     setNowMs(Date.now());
@@ -315,13 +344,24 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
           <View style={styles.hiddenAudioBox} pointerEvents="none">
             <WebView
               ref={audioWebViewRef}
-              source={{ html: QR_SUCCESS_AUDIO_HTML }}
+              source={{
+                html: QR_SUCCESS_AUDIO_HTML,
+                baseUrl: 'https://mediassistrover.duckdns.org',
+              }}
               originWhitelist={['*']}
               javaScriptEnabled
               mediaPlaybackRequiresUserAction={false}
               allowsInlineMediaPlayback
+              ignoreSilentHardwareSwitch
               onLoadEnd={() => {
                 audioWebViewLoadedRef.current = true;
+                if (
+                  verifiedTriggeredRef.current &&
+                  nativeChimeFailedRef.current &&
+                  !audioPlayedRef.current
+                ) {
+                  injectWebViewChime();
+                }
               }}
             />
           </View>
@@ -505,10 +545,12 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.navigationDock,
   },
   hiddenAudioBox: {
-    width: 1,
-    height: 1,
-    opacity: 0,
+    width: 2,
+    height: 2,
+    opacity: 0.01,
     position: 'absolute',
+    top: 0,
+    left: 0,
     overflow: 'hidden',
   },
   header: {

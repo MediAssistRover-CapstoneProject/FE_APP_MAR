@@ -29,6 +29,14 @@ function loadTsModule(relativePath, mocks = {}) {
 
 const sosDecision = loadTsModule('src/screens/main/sosDecision.ts');
 const sosRoute = loadTsModule('src/components/map/sosResponseRoute.ts');
+const pollingPolicy = loadTsModule('src/api/pollingPolicy.ts');
+const sosWatchdog = loadTsModule('src/screens/main/sosAlertWatchdog.ts', {
+  './sosDecision': sosDecision,
+});
+const sosContextStoreMod = loadTsModule('src/store/useSosContextStore.ts', {
+  zustand: require('zustand'),
+  '../screens/main/sosDecision': sosDecision,
+});
 
 function loadMediaCallModalModule() {
   const noop = () => null;
@@ -860,8 +868,22 @@ test('Auto Fall & Auto Gesture SOS full flow: MONITOR error/retry, explicit Kế
 
   // 2. Camera view-only session end reconciliation for AUTO_FALL & AUTO_GESTURE_SOS
   for (const kindCase of [
-    { incidentId: 'inc-fall-1', robotId: 'robot-fall', sessionId: 'sess-mon-fall', alertId: 'alt-fall' },
-    { incidentId: 'inc-gest-1', robotId: 'robot-gest', sessionId: 'sess-mon-gest', alertId: 'alt-gest' },
+    {
+      incidentId: 'inc-fall-1',
+      robotId: 'robot-fall',
+      sessionId: 'sess-mon-fall',
+      alertId: 'alt-fall',
+      alertKind: 'AUTO_FALL',
+      incidentType: 'AI_SUSPECTED_FALL',
+    },
+    {
+      incidentId: 'inc-gest-1',
+      robotId: 'robot-gest',
+      sessionId: 'sess-mon-gest',
+      alertId: 'alt-gest',
+      alertKind: 'AUTO_GESTURE_SOS',
+      incidentType: 'SOS',
+    },
   ]) {
     const handled = new Set();
     const ctx = {
@@ -895,7 +917,7 @@ test('Auto Fall & Auto Gesture SOS full flow: MONITOR error/retry, explicit Kế
       assert.equal(outcome.confirmCalled, false);
     }
 
-    // Explicit "Kết thúc xem" -> SESSION_ENDED (never auto-confirming) -> staff chooses /confirm -> IN_PROGRESS -> Map route
+    // Explicit "Kết thúc xem" -> SESSION_ENDED (never auto-confirming)
     const endOutcome = await sosDecision.reconcileMediaSessionEnd({
       event: {
         source: 'UI_END_BUTTON',
@@ -913,6 +935,41 @@ test('Auto Fall & Auto Gesture SOS full flow: MONITOR error/retry, explicit Kế
     assert.equal(endOutcome.record.incidentId, kindCase.incidentId);
     assert.equal(endOutcome.confirmCalled, false);
 
+    // BE contract: AUTO_FALL (AI_SUSPECTED_FALL) outside active MONITOR requires "Mở lại camera để xác nhận";
+    // reopening MONITOR switches action to CONFIRM_NOW -> POST /confirm -> IN_PROGRESS
+    const outsideCameraState = sosDecision.getFallConfirmationActionState({
+      alertKind: kindCase.alertKind,
+      incident: {
+        incidentId: kindCase.incidentId,
+        incidentType: kindCase.incidentType,
+        status: 'OPEN',
+      },
+      isViewingActiveMonitorForIncident: false,
+      hasCompletedCameraView: true,
+    });
+    if (kindCase.alertKind === 'AUTO_FALL') {
+      assert.equal(outsideCameraState.mode, 'REOPEN_CAMERA_TO_CONFIRM');
+      assert.equal(outsideCameraState.canSubmitConfirmDirectly, false);
+      assert.equal(outsideCameraState.requiresCameraReopen, true);
+      assert.equal(outsideCameraState.primaryActionLabel, 'Mở lại camera để xác nhận');
+    } else {
+      assert.equal(outsideCameraState.mode, 'CONFIRM_NOW');
+      assert.equal(outsideCameraState.canSubmitConfirmDirectly, true);
+    }
+
+    const insideActiveCameraState = sosDecision.getFallConfirmationActionState({
+      alertKind: kindCase.alertKind,
+      incident: {
+        incidentId: kindCase.incidentId,
+        incidentType: kindCase.incidentType,
+        status: 'OPEN',
+      },
+      isViewingActiveMonitorForIncident: true,
+      hasCompletedCameraView: true,
+    });
+    assert.equal(insideActiveCameraState.mode, 'CONFIRM_NOW');
+    assert.equal(insideActiveCameraState.canSubmitConfirmDirectly, true);
+
     // Assigned Staff calls /confirm -> IN_PROGRESS -> route fits map
     const inFlight = new Set();
     const confirmRes = await sosDecision.submitSosConfirmDecision({
@@ -920,6 +977,7 @@ test('Auto Fall & Auto Gesture SOS full flow: MONITOR error/retry, explicit Kế
       inFlightIncidentIds: inFlight,
       confirmIncident: async (id) => ({
         incidentId: id,
+        incidentType: kindCase.incidentType,
         status: 'IN_PROGRESS',
         sosResponderAccountId: 'staff-sos-1',
         confirmedByAccountId: 'staff-sos-1',
@@ -1330,4 +1388,367 @@ test('Fall /location PREVIEW, PATIENT_RGBD vs ROBOT_VIEWPOINT, cameraRangeM, rob
   });
   assert.equal(missingCoordsParsed.route ?? null, null);
   assert.equal(missingCoordsParsed.fallbackLocations ?? null, null);
+});
+
+test('MainNavigator keeps AlertScreen mounted lazily-false on Map tab and runs BACKGROUND_WATCHDOG immediately', () => {
+  const navSrc = readWorkspaceFile('src/navigation/MainNavigator.tsx');
+  assert.equal(navSrc.includes('detachInactiveScreens={false}'), true);
+  assert.equal(/name="Favorites"[\s\S]*?lazy:\s*false/.test(navSrc), true);
+
+  // Staff opens app on Map tab (Home) -> AlertScreen is unfocused while appState is active
+  const planOnMapTab = pollingPolicy.getAlertPollingPlan({ isFocused: false, appState: 'active' });
+  assert.equal(planOnMapTab.mode, 'BACKGROUND_WATCHDOG');
+  assert.equal(planOnMapTab.intervalMs, 6000);
+  assert.equal(planOnMapTab.pageSize, 20);
+
+  const planInBackground = pollingPolicy.getAlertPollingPlan({
+    isFocused: false,
+    appState: 'background',
+  });
+  assert.equal(planInBackground.mode, 'PAUSED');
+});
+
+test('SOS background watchdog picks newly arriving BUTTON_SOS even if older alerts exist, clears stale OPEN entries, and separates ASSIST vs MONITOR', () => {
+  const dismissedOldFallAlert = {
+    alertId: 'alert-old-fall',
+    incidentId: 'inc-old-fall',
+    notificationType: 'SOS',
+    severity: 'WARNING',
+    status: 'OPEN',
+    createdAt: '2026-11-19T10:43:16Z',
+    dataJson: {
+      source: 'CONTINUOUS_VISION_AI',
+      source_event_type: 'SUSPECTED_FALL',
+      robot_code: 'mar-v1',
+    },
+  };
+  const brandNewButtonSosAlert = {
+    alertId: 'alert-new-btn-sos',
+    incidentId: 'inc-new-btn-sos',
+    notificationType: 'SOS',
+    severity: 'CRITICAL',
+    status: 'OPEN',
+    createdAt: '2026-11-19T12:01:42Z',
+    dataJson: {
+      source_payload_hash: 'sha256-btn-sos',
+      robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f',
+      media_session_id: 'sess-assist-1',
+    },
+  };
+  const prevClosedAlert = {
+    alertId: 'alert-closed-prev',
+    incidentId: 'inc-closed-prev',
+    notificationType: 'SOS',
+    severity: 'CRITICAL',
+    status: 'CLOSED',
+    createdAt: '2026-11-19T09:00:00Z',
+    dataJson: { source_payload_hash: 'sha256-old' },
+  };
+  const resolvedElsewhereOpenAlert = {
+    alertId: 'alert-ack-elsewhere',
+    incidentId: 'inc-ack-elsewhere',
+    notificationType: 'SOS',
+    severity: 'CRITICAL',
+    status: 'OPEN',
+    createdAt: '2026-11-19T10:00:00Z',
+    dataJson: {},
+  };
+
+  // Merge background poll (`status=OPEN`): drops alerts no longer OPEN on BE, puts newest OPEN first, keeps non-OPEN history
+  const merged = sosWatchdog.mergeBackgroundOpenAlerts(
+    [resolvedElsewhereOpenAlert, prevClosedAlert],
+    [dismissedOldFallAlert, brandNewButtonSosAlert],
+    50
+  );
+  assert.deepEqual(
+    merged.map((a) => a.alertId),
+    ['alert-new-btn-sos', 'alert-old-fall', 'alert-closed-prev']
+  );
+
+  // Even though alert-old-fall was already prompted/dismissed, brandNewButtonSosAlert is selected
+  const promptedAlerts = new Set(['alert-old-fall']);
+  const picked = sosWatchdog.pickNextUrgentAlertToPrompt({
+    alerts: merged,
+    incidents: [
+      { incidentId: 'inc-old-fall', incidentType: 'AI_SUSPECTED_FALL', status: 'OPEN' },
+      { incidentId: 'inc-new-btn-sos', incidentType: 'SOS', status: 'OPEN' },
+    ],
+    promptedAlertIds: promptedAlerts,
+  });
+  assert.ok(picked);
+  assert.equal(picked.alert.alertId, 'alert-new-btn-sos');
+  assert.equal(picked.kind, 'BUTTON_SOS');
+  assert.equal(picked.needsIncidentLookup, false);
+
+  // Matching RINGING ASSIST session on same robot+incident triggers BUTTON_SOS, ignores wrong robot, deduplicates via Set
+  const promptedSessions = new Set();
+  const matched = sosWatchdog.findMatchingRingingAssistAlert({
+    sessions: [
+      {
+        sessionId: 'sess-wrong-robot',
+        incidentId: 'inc-new-btn-sos',
+        robotId: 'other-robot-id',
+        mode: 'ASSIST',
+        state: 'RINGING',
+      },
+      {
+        sessionId: 'sess-assist-1',
+        incidentId: 'inc-new-btn-sos',
+        robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f',
+        mode: 'ASSIST',
+        state: 'RINGING',
+      },
+    ],
+    alerts: merged,
+    incidents: [
+      { incidentId: 'inc-old-fall', incidentType: 'AI_SUSPECTED_FALL', status: 'OPEN' },
+      { incidentId: 'inc-new-btn-sos', incidentType: 'SOS', status: 'OPEN' },
+    ],
+    promptedSessionIds: promptedSessions,
+    resolveRobotId: (a) => a.dataJson?.robotId,
+  });
+  assert.ok(matched);
+  assert.equal(matched.session.sessionId, 'sess-assist-1');
+  assert.equal(matched.kind, 'BUTTON_SOS');
+
+  promptedSessions.add('sess-assist-1');
+  const dupMatched = sosWatchdog.findMatchingRingingAssistAlert({
+    sessions: [
+      {
+        sessionId: 'sess-assist-1',
+        incidentId: 'inc-new-btn-sos',
+        robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f',
+        mode: 'ASSIST',
+        state: 'RINGING',
+      },
+    ],
+    alerts: merged,
+    incidents: [{ incidentId: 'inc-new-btn-sos', incidentType: 'SOS', status: 'OPEN' }],
+    promptedSessionIds: promptedSessions,
+    resolveRobotId: (a) => a.dataJson?.robotId,
+  });
+  assert.equal(dupMatched, null);
+
+  // MONITOR fall alerts never get confused with BUTTON_SOS when unprompted fall arrives alone
+  const fallPicked = sosWatchdog.pickNextUrgentAlertToPrompt({
+    alerts: [dismissedOldFallAlert],
+    incidents: [{ incidentId: 'inc-old-fall', incidentType: 'AI_SUSPECTED_FALL', status: 'OPEN' }],
+    promptedAlertIds: new Set(),
+  });
+  assert.ok(fallPicked);
+  assert.equal(fallPicked.kind, 'AUTO_FALL');
+  assert.equal(sosDecision.getMediaViewerPolicyForAlertKind(fallPicked.kind).mode, 'MONITOR');
+  assert.equal(sosDecision.getMediaViewerPolicyForAlertKind(picked.kind).mode, 'ASSIST');
+});
+
+test('Acceptance Scenarios A-D: fall camera return unlock, direct Map tab route sync, endpoint selection by type/status, session mismatch guard, and UNAVAILABLE reasons', async () => {
+  const store = sosContextStoreMod.useSosContextStore;
+  store.getState().resetAll();
+
+  const serverUrl = 'https://mediassistrover.duckdns.org/api/v1';
+  const accountId = 'f84f0c42-ac98-4f1c-833a-d93b2e1a47fc';
+
+  // ─── Scenario A: Button SOS -> end ASSIST -> confirm -> tap Bản đồ tab directly -> route or server UNAVAILABLE -> complete -> cleared ───
+  const btnSosIncId = '63794c07-abca-4f1b-9dfe-8ea9864cb1a9';
+
+  // Before /confirm, Map API planner does NOT call /response-route prematurely
+  const beforeConfirmBtnPlan = sosDecision.selectSosMapIncidentApiPlan({
+    incidentId: btnSosIncId,
+    incident: { incidentId: btnSosIncId, incidentType: 'SOS', status: 'ACKNOWLEDGED' },
+    fallbackKind: 'BUTTON_SOS',
+  });
+  assert.equal(beforeConfirmBtnPlan.action, 'AWAITING_SOS_CONFIRMATION');
+
+  // After /confirm -> IN_PROGRESS, AlertScreen persists active incident in useSosContextStore
+  store.getState().setActiveSosIncident(
+    {
+      incidentId: btnSosIncId,
+      incidentType: 'SOS',
+      alertKind: 'BUTTON_SOS',
+      status: 'IN_PROGRESS',
+      mapId: 'f5448b68-db7c-4240-8215-d3de3c8d2934',
+      confirmedAt: 1795248000000,
+    },
+    serverUrl,
+    accountId
+  );
+
+  // Tapping Bản đồ bottom tab directly (without route.params.focusSosIncidentId) resolves the exact active incident
+  const directTabIncident = store.getState().getActiveSosIncident(serverUrl, accountId);
+  assert.ok(directTabIncident);
+  assert.equal(directTabIncident.incidentId, btnSosIncId);
+
+  const afterConfirmBtnPlan = sosDecision.selectSosMapIncidentApiPlan({
+    incidentId: directTabIncident.incidentId,
+    incident: { incidentId: btnSosIncId, incidentType: 'SOS', status: 'IN_PROGRESS' },
+  });
+  assert.equal(afterConfirmBtnPlan.action, 'FETCH_RESPONSE_ROUTE');
+
+  // Check FOUND route vs server UNAVAILABLE reasons (SOS_POSITION_MISSING & old room on other map ORIGIN_ENDPOINT_MISSING_ON_MAP)
+  const foundRouteEval = sosRoute.evaluateSosRouteAgainstMap({
+    incidentId: btnSosIncId,
+    response: {
+      status: 'FOUND',
+      mapId: 'f5448b68-db7c-4240-8215-d3de3c8d2934',
+      mapAssetHash: 'hash-truong-v1',
+      unit: 'cm',
+      origin: { xCm: -18, yCm: 76, label: 'Phòng sos (SOS_05)' },
+      destination: { xCm: 280, yCm: 140, label: 'Vị trí SOS bấm nút' },
+      points: [
+        { xCm: -18, yCm: 76 },
+        { xCm: 120, yCm: 76 },
+        { xCm: 280, yCm: 140 },
+      ],
+      distanceCm: 365,
+    },
+    activeMap: { mapId: 'f5448b68-db7c-4240-8215-d3de3c8d2934', assetHash: 'hash-truong-v1' },
+  });
+  assert.equal(foundRouteEval.kind, 'AVAILABLE');
+  assert.equal(foundRouteEval.route.points.length, 3);
+  assert.equal(foundRouteEval.route.origin.x, -0.18);
+  assert.equal(foundRouteEval.route.destination.x, 2.8);
+
+  const missingPosEval = sosRoute.evaluateSosRouteAgainstMap({
+    incidentId: btnSosIncId,
+    response: { status: 'UNAVAILABLE', reason: 'SOS_POSITION_MISSING', points: [] },
+    activeMap: { mapId: 'f5448b68-db7c-4240-8215-d3de3c8d2934', assetHash: 'hash-truong-v1' },
+  });
+  assert.equal(missingPosEval.kind, 'UNAVAILABLE');
+  assert.match(missingPosEval.reason, /tọa độ vị trí lúc báo SOS|xM\/yM/i);
+
+  const roomWrongMapEval = sosRoute.evaluateSosRouteAgainstMap({
+    incidentId: btnSosIncId,
+    response: { status: 'UNAVAILABLE', reason: 'NO_ENDPOINT_ON_INCIDENT_MAP', points: [] },
+    activeMap: { mapId: 'f5448b68-db7c-4240-8215-d3de3c8d2934', assetHash: 'hash-truong-v1' },
+  });
+  assert.equal(roomWrongMapEval.kind, 'UNAVAILABLE');
+  assert.match(roomWrongMapEval.reason, /Endpoint|bản đồ khác/i);
+
+  // Completing incident (/resolve -> /close) invalidates route AND removes active incident from direct Map tab
+  store.getState().invalidateRouteForIncident(btnSosIncId, serverUrl, accountId);
+  assert.equal(store.getState().getActiveSosIncident(serverUrl, accountId), null);
+
+  // ─── Scenario B & C: Fall camera -> end view -> Map preview (/location) -> return -> reopen camera -> confirm -> route -> complete ───
+  const fallIncId = '666c0c16-fd55-4815-9839-5f3958878f44';
+
+  // Before /confirm, Map uses /location ONLY (never /response-route -> 422 fallback)
+  const fallPreviewPlan = sosDecision.selectSosMapIncidentApiPlan({
+    incidentId: fallIncId,
+    incident: { incidentId: fallIncId, incidentType: 'AI_SUSPECTED_FALL', status: 'OPEN' },
+  });
+  assert.equal(fallPreviewPlan.action, 'FETCH_FALL_LOCATION_PREVIEW');
+
+  // After ending camera view and returning from Map tab to AlertScreen:
+  // UI offers "Mở lại camera để xác nhận" (no guarantee-to-422 direct confirm)
+  const returnActionState = sosDecision.getFallConfirmationActionState({
+    alertKind: 'AUTO_FALL',
+    incident: { incidentId: fallIncId, incidentType: 'AI_SUSPECTED_FALL', status: 'ACKNOWLEDGED' },
+    isViewingActiveMonitorForIncident: false,
+    hasCompletedCameraView: true,
+  });
+  assert.equal(returnActionState.mode, 'REOPEN_CAMERA_TO_CONFIRM');
+  assert.equal(returnActionState.primaryActionLabel, 'Mở lại camera để xác nhận');
+
+  // Confirming either after reopening camera OR directly while still viewing initial MONITOR transitions to IN_PROGRESS
+  store.getState().setActiveSosIncident(
+    {
+      incidentId: fallIncId,
+      incidentType: 'AI_SUSPECTED_FALL',
+      alertKind: 'AUTO_FALL',
+      status: 'IN_PROGRESS',
+      mapId: 'f5448b68-db7c-4240-8215-d3de3c8d2934',
+      confirmedAt: 1795248050000,
+    },
+    serverUrl,
+    accountId
+  );
+
+  // Tapping Map tab directly upgrades to FETCH_RESPONSE_ROUTE
+  const fallRoutePlan = sosDecision.selectSosMapIncidentApiPlan({
+    incidentId: fallIncId,
+    incident: { incidentId: fallIncId, incidentType: 'AI_SUSPECTED_FALL', status: 'IN_PROGRESS' },
+  });
+  assert.equal(fallRoutePlan.action, 'FETCH_RESPONSE_ROUTE');
+
+  // Marking FALSE_ALARM or RESOLVED/CLOSED clears route and active incident
+  const falseAlarmPlan = sosDecision.selectSosMapIncidentApiPlan({
+    incidentId: fallIncId,
+    incident: { incidentId: fallIncId, incidentType: 'AI_SUSPECTED_FALL', status: 'FALSE_ALARM' },
+  });
+  assert.equal(falseAlarmPlan.action, 'CLEAR_TERMINAL');
+  store.getState().setActiveSosIncident(
+    { incidentId: fallIncId, status: 'FALSE_ALARM' },
+    serverUrl,
+    accountId
+  );
+  assert.equal(store.getState().getActiveSosIncident(serverUrl, accountId), null);
+
+  // ─── Scenario D: Edge cases & races ───
+  // D1: Late Session A callback MUST NEVER close active Session B
+  const lateSessionAOutcome = await sosDecision.reconcileMediaSessionEnd({
+    event: {
+      source: 'WEBVIEW_STATUS',
+      sessionId: 'sess-A-old',
+      incidentId: 'inc-B-new',
+      robotId: 'robot-1',
+      uiStatus: 'ENDED',
+    },
+    activeContext: {
+      incidentId: 'inc-B-new',
+      robotId: 'robot-1',
+      sessionId: 'sess-B-active',
+      mode: 'MONITOR',
+    },
+    handledSessionIds: new Set(),
+  });
+  assert.equal(lateSessionAOutcome.kind, 'CONTEXT_MISMATCH');
+
+  // D2: Multiple incidents -> keeps exact confirmed incident (never defaults to index 0)
+  store.getState().setActiveSosIncident(
+    { incidentId: 'inc-first-open', incidentType: 'SOS', status: 'OPEN' },
+    serverUrl,
+    accountId
+  );
+  store.getState().setActiveSosIncident(
+    { incidentId: 'inc-second-confirmed', incidentType: 'SOS', status: 'IN_PROGRESS', confirmedAt: 1795248100000 },
+    serverUrl,
+    accountId
+  );
+  assert.equal(store.getState().getActiveSosIncident(serverUrl, accountId).incidentId, 'inc-second-confirmed');
+
+  // D3: Confirm network error unlocks inFlightIncidentIds and allows retry; double-tap blocked
+  const confirmInFlight = new Set();
+  const netErrConfirm = await sosDecision.submitSosConfirmDecision({
+    incidentId: 'inc-net-err',
+    inFlightIncidentIds: confirmInFlight,
+    confirmIncident: async () => {
+      throw new Error('Network timeout');
+    },
+    refreshIncident: async () => null,
+  });
+  assert.equal(netErrConfirm.ok, false);
+  assert.equal(confirmInFlight.has('inc-net-err'), false);
+
+  // D4: Late FOUND response after /resolve or /false-alarm rejected by SosRouteRequestGuard
+  const routeGuard = new sosRoute.SosRouteRequestGuard();
+  const scope = { serverUrl, accountId, incidentId: 'inc-second-confirmed' };
+  const tok = routeGuard.begin(scope);
+  routeGuard.invalidate();
+  assert.equal(routeGuard.isCurrent(tok, scope), false);
+
+  // D5: Source wiring assertions for UI modals, blur cleanup, session-id check, and direct Map tab routing
+  const alertSrc = readWorkspaceFile('src/screens/main/AlertScreen.tsx');
+  const mapSrc = readWorkspaceFile('src/screens/main/MapScreen.tsx');
+  const fallModalSrc = readWorkspaceFile('src/components/sos/FallDetectionModal.tsx');
+  const callModalSrc = readWorkspaceFile('src/components/media/MediaCallModal.tsx');
+
+  assert.equal(alertSrc.includes('inFlightAlertIdRef'), true);
+  assert.equal(alertSrc.includes("navigation.addListener('blur'"), true);
+  assert.equal(alertSrc.includes('getFallConfirmationActionState'), true);
+  assert.equal(alertSrc.includes('setActiveSosIncident'), true);
+  assert.equal(fallModalSrc.includes('getFallConfirmationActionState'), true);
+  assert.equal(fallModalSrc.includes('onRequestClose={onClose}'), true);
+  assert.equal(callModalSrc.includes('emittedEndKeysRef.current.clear()'), true);
+  assert.equal(mapSrc.includes('selectSosMapIncidentApiPlan'), true);
+  assert.equal(mapSrc.includes('activeIncidentByUserScope'), true);
 });

@@ -67,9 +67,14 @@ export interface MediaSessionEndPayload {
   backendSession?: MediaSessionResponse | null;
 }
 
+export interface MediaModalCloseMeta {
+  sessionId?: string;
+  incidentId?: string;
+}
+
 interface MediaCallModalProps {
   visible: boolean;
-  onClose: () => void;
+  onClose: (meta?: MediaModalCloseMeta) => void;
   /** Robot UUID để tạo phiên tự động */
   robotId?: string;
   /** Robot name hiển thị */
@@ -293,6 +298,7 @@ export function buildMediaCallHtml(params: {
   let statusPollTimer = null;
   let hasVideoFrame = false;
   let videoTimeoutTimer = null;
+  let attachedVideoTrack = null;
 
   function sendToApp(type, data) {
     try {
@@ -327,6 +333,38 @@ export function buildMediaCallHtml(params: {
       throw new Error(err.message || 'API error ' + res.status);
     }
     return res.json();
+  }
+
+  function generateViewerUuid() {
+    if (typeof window !== 'undefined' && window.crypto && typeof window.crypto.randomUUID === 'function') {
+      try {
+        return window.crypto.randomUUID();
+      } catch(e) {}
+    }
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
+      var r = (Math.random() * 16) | 0;
+      var v = c === 'x' ? r : (r & 0x3) | 0x8;
+      return v.toString(16);
+    });
+  }
+
+  async function requestObserverToken(targetSessionId) {
+    var viewerId = generateViewerUuid();
+    var deadline = Date.now() + 10000;
+    while (true) {
+      try {
+        return await apiCall('POST', '/media-sessions/' + encodeURIComponent(targetSessionId) + '/observer-token', {
+          viewerId: viewerId
+        });
+      } catch (err) {
+        var msg = String((err && err.message) || '').toUpperCase();
+        if (!msg.includes('MEDIA_CAMERA_CONNECTING') || Date.now() >= deadline) {
+          throw err;
+        }
+        setStatus('Đang chờ robot kết nối camera...', false);
+        await new Promise(function(resolve) { setTimeout(resolve, 400); });
+      }
+    }
   }
 
   function onFirstFrame() {
@@ -367,12 +405,21 @@ export function buildMediaCallHtml(params: {
 
         let session;
         if (EXISTING_SESSION) {
-          sendToApp('status', { status: 'ACCEPTING' });
-          setStatus('Đang nhận phiên khẩn cấp...', false);
-          try {
-            session = await apiCall('POST', '/media-sessions/' + EXISTING_SESSION + '/accept', {});
-          } catch(e) {
+          if (!IS_VIEW_ONLY) {
+            sendToApp('status', { status: 'ACCEPTING' });
+            setStatus('Đang nhận phiên khẩn cấp...', false);
+            try {
+              session = await apiCall('POST', '/media-sessions/' + EXISTING_SESSION + '/accept', {});
+            } catch(e) {
+              session = await apiCall('GET', '/media-sessions/' + EXISTING_SESSION);
+            }
+          } else {
             session = await apiCall('GET', '/media-sessions/' + EXISTING_SESSION);
+            if (!session.staffAccountId || session.state === 'RINGING') {
+              try {
+                session = await apiCall('POST', '/media-sessions/' + EXISTING_SESSION + '/accept', {});
+              } catch(e) {}
+            }
           }
         } else if (ROBOT_ID) {
           sendToApp('status', { status: 'CREATING_SESSION' });
@@ -380,7 +427,7 @@ export function buildMediaCallHtml(params: {
           const body = { robotId: ROBOT_ID, mode: IS_VIEW_ONLY ? 'MONITOR' : 'ASSIST' };
           if (INCIDENT_ID) body.incidentId = INCIDENT_ID;
           session = await apiCall('POST', '/media-sessions', body);
-          if (!IS_VIEW_ONLY && session.state === 'RINGING') {
+          if ((!IS_VIEW_ONLY || INCIDENT_ID || !session.staffAccountId) && session.state === 'RINGING') {
             sendToApp('status', { status: 'ACCEPTING' });
             session = await apiCall('POST', '/media-sessions/' + session.sessionId + '/accept', {});
           }
@@ -393,7 +440,9 @@ export function buildMediaCallHtml(params: {
 
         sendToApp('status', { status: 'CONNECTING' });
         setStatus('Đang kết nối LiveKit WebRTC...', false);
-        const join = await apiCall('POST', '/media-sessions/' + session.sessionId + '/join-token', {});
+        const join = IS_VIEW_ONLY
+          ? await requestObserverToken(session.sessionId)
+          : await apiCall('POST', '/media-sessions/' + session.sessionId + '/join-token', {});
         joinUrl = join.url;
         joinToken = join.token;
       } else {
@@ -423,6 +472,28 @@ export function buildMediaCallHtml(params: {
         return Boolean(pub && (pub.kind === LivekitClient.Track.Kind.Video || pub.kind === 'video'));
       }
 
+      function attachRobotVideoTrack(track) {
+        if (!track || typeof track.attach !== 'function') return;
+        if (attachedVideoTrack === track && videoEl && videoEl.srcObject) {
+          return;
+        }
+        attachedVideoTrack = track;
+        videoEl.muted = true;
+        track.attach(videoEl);
+        videoEl.play().then(function() { onFirstFrame(); }).catch(function() {});
+        setStatus('Đang tải khung hình camera...', false);
+        if (videoTimeoutTimer) clearTimeout(videoTimeoutTimer);
+        videoTimeoutTimer = setTimeout(function() {
+          if (!hasVideoFrame && room) {
+            sendToApp('status', {
+              status: 'TIMEOUT',
+              error: 'Chưa có khung hình từ camera robot. Kiểm tra thiết bị trên robot hoặc thử lại.'
+            });
+            setStatus('Chưa có hình từ camera robot · Kiểm tra thiết bị trên robot', false);
+          }
+        }, 15000);
+      }
+
       function enforceViewOnlyPublication(pub, participant) {
         if (!IS_VIEW_ONLY || !pub) return;
         if (!isTargetRobotParticipant(participant)) {
@@ -434,6 +505,10 @@ export function buildMediaCallHtml(params: {
         if (isVideoPublication(pub)) {
           if (!pub.isSubscribed && typeof pub.setSubscribed === 'function') {
             try { pub.setSubscribed(true); } catch(e) {}
+          }
+          const existingTrack = pub.track || pub.videoTrack;
+          if (existingTrack && !hasVideoFrame) {
+            attachRobotVideoTrack(existingTrack);
           }
         } else if (pub.isSubscribed && typeof pub.setSubscribed === 'function') {
           try { pub.setSubscribed(false); } catch(e) {}
@@ -471,20 +546,7 @@ export function buildMediaCallHtml(params: {
         }
 
         if (track.kind === LivekitClient.Track.Kind.Video) {
-          videoEl.muted = true;
-          track.attach(videoEl);
-          videoEl.play().then(function() { onFirstFrame(); }).catch(function() {});
-          setStatus('Đang tải khung hình camera...', false);
-          if (videoTimeoutTimer) clearTimeout(videoTimeoutTimer);
-          videoTimeoutTimer = setTimeout(function() {
-            if (!hasVideoFrame && room) {
-              sendToApp('status', {
-                status: 'TIMEOUT',
-                error: 'Chưa có khung hình từ camera robot. Kiểm tra thiết bị trên robot hoặc thử lại.'
-              });
-              setStatus('Chưa có hình từ camera robot · Kiểm tra thiết bị trên robot', false);
-            }
-          }, 15000);
+          attachRobotVideoTrack(track);
         } else if (track.kind === LivekitClient.Track.Kind.Audio) {
           // Chế độ MONITOR / chỉ xem camera tuyệt đối không đăng ký nhận hay phát audio từ robot
           if (IS_VIEW_ONLY) {
@@ -509,6 +571,7 @@ export function buildMediaCallHtml(params: {
         track.detach();
         if (track.kind === LivekitClient.Track.Kind.Video) {
           hasVideoFrame = false;
+          attachedVideoTrack = null;
           sendToApp('status', { status: 'CAMERA_LOST', error: 'Đã mất tín hiệu camera robot' });
           setStatus('Mất tín hiệu camera từ robot...', false);
           liveBadge.classList.remove('show');
@@ -517,6 +580,7 @@ export function buildMediaCallHtml(params: {
 
       room.on(LivekitClient.RoomEvent.Reconnecting, () => {
         hasVideoFrame = false;
+        attachedVideoTrack = null;
         setStatus('Đang kết nối lại camera robot...', false);
         liveBadge.classList.remove('show');
       });
@@ -626,9 +690,11 @@ export function buildMediaCallHtml(params: {
           room.localParticipant.setMicrophoneEnabled(isMicEnabled);
           sendToApp('mic', { enabled: isMicEnabled });
         }
+      } else if (msg.type === 'leaveRoom') {
+        cleanup();
       } else if (msg.type === 'endCall') {
         const reason = msg.reason || (IS_VIEW_ONLY ? 'STAFF_ENDED_VIEW' : 'STAFF_ENDED');
-        if (currentSessionId) {
+        if (currentSessionId && (!IS_VIEW_ONLY || INCIDENT_ID)) {
           apiCall('POST', '/media-sessions/' + currentSessionId + '/end', { reason })
             .catch(() => {});
         }
@@ -725,6 +791,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
   useEffect(() => {
     if (visible) {
       sessionGenerationRef.current += 1;
+      emittedEndKeysRef.current.clear();
       setCallStatus('INIT');
       setMicEnabled(false);
       setAudioMuted(false);
@@ -752,6 +819,10 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
   const handleMessage = useCallback((event: WebViewMessageEvent) => {
     try {
       const msg = JSON.parse(event.nativeEvent.data);
+      const currentKey = sessionId || existingSessionId;
+      if (msg.sessionId && currentKey && msg.sessionId !== currentKey) {
+        return;
+      }
       switch (msg.type) {
         case 'status': {
           const nextStatus = msg.status as CallStatus;
@@ -864,22 +935,30 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
     callStatus === 'FAILED';
 
   const handleDismissOnly = useCallback(() => {
+    const resolvedSid = (sessionId || existingSessionId) || undefined;
     if (!isEndingRef.current && callStatus !== 'ENDED') {
       onSessionEnd?.({
         source: 'MODAL_CLOSE',
-        sessionId: (sessionId || existingSessionId) || undefined,
+        sessionId: resolvedSid,
         incidentId,
         robotId,
         uiStatus: callStatus,
         error: externalError || errorMsg || undefined,
       });
     }
-    onClose();
+    onClose({ sessionId: resolvedSid, incidentId });
   }, [callStatus, sessionId, existingSessionId, incidentId, robotId, externalError, errorMsg, onSessionEnd, onClose]);
 
   const performEndCall = useCallback(async () => {
     if (isEndingRef.current) return;
     isEndingRef.current = true;
+
+    // MONITOR thủ công (không gắn incidentId): chỉ rời phòng LiveKit, không kết thúc phiên chung của người xem khác.
+    if (mode === 'MONITOR' && !incidentId) {
+      sendCommand({ type: 'leaveRoom' });
+      handleDismissOnly();
+      return;
+    }
 
     const targetSessionId = sessionId || existingSessionId;
     const endReason = mode === 'ASSIST' ? 'STAFF_ENDED' : 'STAFF_ENDED_VIEW';
@@ -931,7 +1010,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
         error: endErrorMessage || undefined,
         backendSession,
       });
-      onClose();
+      onClose({ sessionId: targetSessionId, incidentId });
       return;
     }
 
@@ -944,7 +1023,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
       endReason,
       backendSession: null,
     });
-    onClose();
+    onClose({ incidentId });
   }, [
     mode,
     sessionId,

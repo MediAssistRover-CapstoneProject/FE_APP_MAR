@@ -19,6 +19,8 @@ export interface VerifiedDeliveryNotification {
   expectedReceiverAccountId: string;
 }
 
+export const MAX_DELIVERY_SEEN_KEYS = 300;
+
 const TERMINAL_INACTIVE_JOB_STATUSES = new Set([
   'CANCELLED',
   'FAILED',
@@ -96,31 +98,51 @@ function resolveExpectedReceiverId(
   return { valid: true, accountId: resolved };
 }
 
-function resolveDeliveryRouteSummary(
+export function resolveDeliveryRouteSummary(
   job?: JobResponse,
   delivery?: DeliveryResponse,
-  roomsById?: Record<string, RoomDto>,
-  endpointsById?: Record<string, EndpointResponse>
+  roomsById?: Record<string, RoomDto | undefined>,
+  endpointsById?: Record<string, EndpointResponse | undefined>
 ): string {
   const input = (job?.inputJson || {}) as Record<string, unknown>;
   let fromText = 'Điểm lấy hàng';
-  if (delivery?.pickupRoomId && roomsById?.[delivery.pickupRoomId]) {
-    fromText = roomsById[delivery.pickupRoomId].roomName;
-  } else if (delivery?.pickupEndpointId && endpointsById?.[delivery.pickupEndpointId]) {
-    fromText = endpointsById[delivery.pickupEndpointId].endpointName;
-  } else if (typeof input.pickup_endpoint_id === 'string' && endpointsById?.[input.pickup_endpoint_id]) {
-    fromText = endpointsById[input.pickup_endpoint_id].endpointName;
+  const pickupRoom = delivery?.pickupRoomId ? findByIdNormalized(roomsById, delivery.pickupRoomId) : undefined;
+  const pickupEp = delivery?.pickupEndpointId
+    ? findByIdNormalized(endpointsById, delivery.pickupEndpointId)
+    : undefined;
+  const inputPickupEp =
+    typeof input.pickup_endpoint_id === 'string'
+      ? findByIdNormalized(endpointsById, input.pickup_endpoint_id)
+      : undefined;
+
+  if (pickupRoom) {
+    fromText = pickupRoom.roomName;
+  } else if (pickupEp) {
+    fromText = pickupEp.endpointName;
+  } else if (inputPickupEp) {
+    fromText = inputPickupEp.endpointName;
   }
 
   let toText = 'Điểm giao hàng';
-  if (delivery?.deliveryRoomId && roomsById?.[delivery.deliveryRoomId]) {
-    toText = roomsById[delivery.deliveryRoomId].roomName;
-  } else if (delivery?.deliveryEndpointId && endpointsById?.[delivery.deliveryEndpointId]) {
-    toText = endpointsById[delivery.deliveryEndpointId].endpointName;
+  const deliveryRoom = delivery?.deliveryRoomId
+    ? findByIdNormalized(roomsById, delivery.deliveryRoomId)
+    : undefined;
+  const deliveryEp = delivery?.deliveryEndpointId
+    ? findByIdNormalized(endpointsById, delivery.deliveryEndpointId)
+    : undefined;
+  const inputDeliveryEp =
+    typeof input.delivery_endpoint_id === 'string'
+      ? findByIdNormalized(endpointsById, input.delivery_endpoint_id)
+      : undefined;
+
+  if (deliveryRoom) {
+    toText = deliveryRoom.roomName;
+  } else if (deliveryEp) {
+    toText = deliveryEp.endpointName;
   } else if (delivery?.recipientName) {
     toText = delivery.recipientName;
-  } else if (typeof input.delivery_endpoint_id === 'string' && endpointsById?.[input.delivery_endpoint_id]) {
-    toText = endpointsById[input.delivery_endpoint_id].endpointName;
+  } else if (inputDeliveryEp) {
+    toText = inputDeliveryEp.endpointName;
   }
 
   return `${fromText} → ${toText}`;
@@ -230,4 +252,514 @@ export function verifyAndDedupeDeliveryAlerts(params: {
   });
 
   return verified;
+}
+
+export function buildDeliveryNotificationScopeKey(
+  baseUrl?: string | null,
+  accountId?: string | null
+): string {
+  const normalizedBaseUrl =
+    typeof baseUrl === 'string' ? baseUrl.trim().replace(/\/+$/, '').toLowerCase() : '';
+  const normalizedAccountId = normalizeId(accountId);
+  if (!normalizedBaseUrl || !UUID_PATTERN.test(normalizedAccountId)) {
+    return '';
+  }
+  return `${normalizedBaseUrl}::${normalizedAccountId}`;
+}
+
+export function buildDeliveryNotificationSeenKeys(
+  notif: Pick<VerifiedDeliveryNotification, 'alertId' | 'jobId'>
+): string[] {
+  const keys: string[] = [];
+  const alertKey = normalizeId(notif?.alertId);
+  if (alertKey) keys.push(`alert:${alertKey}`);
+  const jobKey = normalizeId(notif?.jobId);
+  if (jobKey) keys.push(`job:${jobKey}`);
+  return keys;
+}
+
+export function enrichDeliveryNotificationsWithCatalog(params: {
+  notifications: VerifiedDeliveryNotification[];
+  jobsById?: Record<string, JobResponse | undefined>;
+  deliveriesByRequestId?: Record<string, DeliveryResponse | undefined>;
+  roomsById?: Record<string, RoomDto | undefined>;
+  endpointsById?: Record<string, EndpointResponse | undefined>;
+}): VerifiedDeliveryNotification[] {
+  const { notifications, jobsById, deliveriesByRequestId, roomsById, endpointsById } = params;
+  const hasCatalog =
+    (roomsById && Object.keys(roomsById).length > 0) ||
+    (endpointsById && Object.keys(endpointsById).length > 0);
+  if (!hasCatalog || notifications.length === 0) {
+    return notifications;
+  }
+
+  return notifications.map((notif) => {
+    const job = findByIdNormalized(jobsById, notif.jobId);
+    const reqId = notif.serviceRequestId || job?.serviceRequestId;
+    const delivery = findByIdNormalized(deliveriesByRequestId, reqId);
+    if (!job && !delivery) return notif;
+    const routeSummary = resolveDeliveryRouteSummary(job, delivery, roomsById, endpointsById);
+    if (routeSummary === notif.routeSummary) return notif;
+    return {
+      ...notif,
+      routeSummary,
+    };
+  });
+}
+
+export interface EvaluateDeliverySignalResult {
+  shouldSignal: boolean;
+  newlyArrived: VerifiedDeliveryNotification[];
+  nextSeenKeys: string[];
+  seenKeysChanged: boolean;
+  nextBaselineHydrated: true;
+}
+
+export function evaluateDeliveryNotificationSignal(input: {
+  verifiedNotifications: VerifiedDeliveryNotification[];
+  seenKeys: ReadonlySet<string>;
+  baselineHydrated: boolean;
+  maxSeenKeys?: number;
+}): EvaluateDeliverySignalResult {
+  const maxSeenKeys =
+    typeof input.maxSeenKeys === 'number' && input.maxSeenKeys > 0
+      ? Math.floor(input.maxSeenKeys)
+      : MAX_DELIVERY_SEEN_KEYS;
+
+  const orderedUniqueSeen: string[] = [];
+  const seenSet = new Set<string>();
+  const recordKey = (key: string) => {
+    if (!key || seenSet.has(key)) return;
+    seenSet.add(key);
+    orderedUniqueSeen.push(key);
+  };
+
+  for (const key of input.seenKeys) {
+    if (typeof key === 'string' && key.trim()) {
+      recordKey(key.trim());
+    }
+  }
+
+  const activeKeysSet = new Set<string>();
+  for (const notif of input.verifiedNotifications) {
+    for (const k of buildDeliveryNotificationSeenKeys(notif)) {
+      activeKeysSet.add(k);
+    }
+  }
+
+  const newlyArrived: VerifiedDeliveryNotification[] = [];
+  if (!input.baselineHydrated) {
+    for (const key of activeKeysSet) {
+      recordKey(key);
+    }
+  } else {
+    for (const notif of input.verifiedNotifications) {
+      const keys = buildDeliveryNotificationSeenKeys(notif);
+      if (keys.length === 0) continue;
+      const alreadySeen = keys.some((k) => seenSet.has(k));
+      if (!alreadySeen) {
+        newlyArrived.push(notif);
+      }
+      for (const k of keys) {
+        recordKey(k);
+      }
+    }
+  }
+
+  const activeKeys = orderedUniqueSeen.filter((k) => activeKeysSet.has(k));
+  const inactiveKeys = orderedUniqueSeen.filter((k) => !activeKeysSet.has(k));
+  let nextSeenKeys: string[];
+  if (activeKeys.length >= maxSeenKeys) {
+    nextSeenKeys = activeKeys.slice(-maxSeenKeys);
+  } else {
+    const remainingCapacity = maxSeenKeys - activeKeys.length;
+    nextSeenKeys = [...inactiveKeys.slice(-remainingCapacity), ...activeKeys];
+  }
+
+  const nextSet = new Set(nextSeenKeys);
+  const seenKeysChanged =
+    nextSet.size !== input.seenKeys.size ||
+    nextSeenKeys.some((k) => !input.seenKeys.has(k));
+
+  return {
+    shouldSignal: Boolean(input.baselineHydrated && newlyArrived.length > 0),
+    newlyArrived,
+    nextSeenKeys,
+    seenKeysChanged,
+    nextBaselineHydrated: true,
+  };
+}
+
+export interface DeliveryNotificationControllerState {
+  scopeKey: string;
+  notifications: VerifiedDeliveryNotification[];
+  jobsById: Record<string, JobResponse>;
+  deliveriesByRequestId: Record<string, DeliveryResponse>;
+  missingJobIds: Record<string, true>;
+  missingDeliveryRequestIds: Record<string, true>;
+  isSyncing: boolean;
+  baselineHydrated: boolean;
+  lastSyncedAt: number;
+  lastSignaledAt: number;
+  lastSignaledAlertIds: string[];
+}
+
+export function isNotFoundApiError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { status?: unknown; response?: { status?: unknown } };
+  const status = Number(candidate.status ?? candidate.response?.status);
+  return status === 404;
+}
+
+export interface DeliveryNotificationControllerDeps {
+  getBaseUrl: () => string;
+  getAccountId: () => string | null | undefined;
+  isAuthenticated: () => boolean;
+  isForeground?: () => boolean;
+  fetchDeliveryCreatedAlerts: (size?: number) => Promise<AlertResponse[]>;
+  fetchJobDetail: (jobId: string) => Promise<JobResponse>;
+  fetchDeliveryById: (requestId: string) => Promise<DeliveryResponse>;
+  loadSeenKeys: (scopeKey: string) => Promise<string[]>;
+  saveSeenKeys: (scopeKey: string, keys: string[]) => Promise<void>;
+  onSignal: (newlyArrived: VerifiedDeliveryNotification[]) => void;
+  onStateChange: (state: DeliveryNotificationControllerState) => void;
+  now?: () => number;
+}
+
+export interface DeliveryNotificationController {
+  syncNow: () => Promise<VerifiedDeliveryNotification[]>;
+  reset: () => void;
+  getState: () => DeliveryNotificationControllerState;
+}
+
+function createInitialControllerState(scopeKey = ''): DeliveryNotificationControllerState {
+  return {
+    scopeKey,
+    notifications: [],
+    jobsById: {},
+    deliveriesByRequestId: {},
+    missingJobIds: {},
+    missingDeliveryRequestIds: {},
+    isSyncing: false,
+    baselineHydrated: false,
+    lastSyncedAt: 0,
+    lastSignaledAt: 0,
+    lastSignaledAlertIds: [],
+  };
+}
+
+export function createDeliveryNotificationController(
+  deps: DeliveryNotificationControllerDeps
+): DeliveryNotificationController {
+  const isForeground = deps.isForeground ?? (() => true);
+  const nowFn = deps.now ?? (() => Date.now());
+
+  let state: DeliveryNotificationControllerState = createInitialControllerState();
+  let activeScope = '';
+  let persistedLoaded = false;
+  let seenKeys = new Set<string>();
+  let missingJobIds = new Set<string>();
+  let missingDeliveryReqIds = new Set<string>();
+  let syncSeq = 0;
+  let inFlightToken = 0;
+  let inFlightPromise: Promise<VerifiedDeliveryNotification[]> | null = null;
+  let inFlightScope = '';
+
+  const emitState = () => {
+    deps.onStateChange(state);
+  };
+
+  const reset = () => {
+    syncSeq += 1;
+    inFlightToken += 1;
+    activeScope = '';
+    persistedLoaded = false;
+    seenKeys = new Set<string>();
+    missingJobIds = new Set<string>();
+    missingDeliveryReqIds = new Set<string>();
+    inFlightPromise = null;
+    inFlightScope = '';
+    state = createInitialControllerState();
+    emitState();
+  };
+
+  const syncNow = (): Promise<VerifiedDeliveryNotification[]> => {
+    const authenticated = deps.isAuthenticated();
+    const rawAccountId = deps.getAccountId();
+    const actorId = normalizeId(rawAccountId);
+    const scope = authenticated
+      ? buildDeliveryNotificationScopeKey(deps.getBaseUrl(), actorId)
+      : '';
+
+    if (!scope) {
+      if (
+        activeScope ||
+        state.scopeKey ||
+        state.notifications.length > 0 ||
+        state.baselineHydrated ||
+        state.isSyncing
+      ) {
+        reset();
+      }
+      return Promise.resolve([]);
+    }
+
+    if (scope !== activeScope) {
+      syncSeq += 1;
+      inFlightToken += 1;
+      activeScope = scope;
+      persistedLoaded = false;
+      seenKeys = new Set<string>();
+      missingJobIds = new Set<string>();
+      missingDeliveryReqIds = new Set<string>();
+      inFlightPromise = null;
+      inFlightScope = '';
+      state = createInitialControllerState(scope);
+      emitState();
+    }
+
+    if (inFlightPromise && inFlightScope === scope) {
+      return inFlightPromise;
+    }
+
+    const seq = syncSeq;
+    const runToken = (inFlightToken += 1);
+    const isStillCurrent = () => {
+      const curAuth = deps.isAuthenticated();
+      const curScope = curAuth
+        ? buildDeliveryNotificationScopeKey(deps.getBaseUrl(), deps.getAccountId())
+        : '';
+      return syncSeq === seq && activeScope === scope && curScope === scope;
+    };
+
+    const runPromise = (async (): Promise<VerifiedDeliveryNotification[]> => {
+      state = { ...state, isSyncing: true };
+      emitState();
+
+      try {
+        if (!persistedLoaded) {
+          const storedKeys = await Promise.resolve(deps.loadSeenKeys(scope)).catch(() => [] as string[]);
+          if (!isStillCurrent()) return [];
+          const mergedSet = new Set(seenKeys);
+          for (const k of storedKeys || []) {
+            if (typeof k === 'string' && k.trim()) {
+              mergedSet.add(k.trim());
+            }
+          }
+          seenKeys = mergedSet;
+          persistedLoaded = true;
+        }
+
+        const rawAlerts = await deps.fetchDeliveryCreatedAlerts(30);
+        if (!isStillCurrent()) return [];
+
+        const candidateAlerts = (rawAlerts || []).filter(
+          (alert) =>
+            String(alert.notificationType || '').toUpperCase().trim() === 'DELIVERY_CREATED' &&
+            String(alert.status || '').toUpperCase().trim() !== 'CLOSED' &&
+            alertRecipientsIncludesAccount(alert, actorId)
+        );
+
+        if (candidateAlerts.length === 0) {
+          if (!isForeground()) {
+            return state.notifications;
+          }
+          const evalEmpty = evaluateDeliveryNotificationSignal({
+            verifiedNotifications: [],
+            seenKeys,
+            baselineHydrated: state.baselineHydrated,
+          });
+          seenKeys = new Set(evalEmpty.nextSeenKeys);
+          state = {
+            ...state,
+            scopeKey: scope,
+            notifications: [],
+            baselineHydrated: evalEmpty.nextBaselineHydrated,
+            isSyncing: false,
+            lastSyncedAt: nowFn(),
+          };
+          emitState();
+          if (evalEmpty.seenKeysChanged) {
+            await Promise.resolve(deps.saveSeenKeys(scope, evalEmpty.nextSeenKeys)).catch(() => {});
+          }
+          return [];
+        }
+
+        const candidateJobIds = Array.from(
+          new Set(
+            candidateAlerts
+              .map((a) => extractJobIdFromAlert(a))
+              .filter(
+                (id): id is string =>
+                  typeof id === 'string' && id.length > 0 && !missingJobIds.has(id.toLowerCase())
+              )
+          )
+        );
+
+        const nextJobsById: Record<string, JobResponse> = { ...state.jobsById };
+        if (candidateJobIds.length > 0) {
+          const jobResults = await Promise.allSettled(
+            candidateJobIds.map((id) => deps.fetchJobDetail(id))
+          );
+          if (!isStillCurrent()) return [];
+          jobResults.forEach((res, idx) => {
+            const jId = candidateJobIds[idx].toLowerCase();
+            if (res.status === 'fulfilled' && res.value) {
+              nextJobsById[jId] = res.value;
+            } else {
+              if (res.status === 'rejected' && isNotFoundApiError(res.reason)) {
+                missingJobIds.add(jId);
+              }
+              // Fail-closed: nếu BE từ chối / không đọc được job mới nhất thì loại khỏi cache xác minh
+              delete nextJobsById[jId];
+            }
+          });
+        }
+
+        const nextDeliveriesByRequestId: Record<string, DeliveryResponse> = {
+          ...state.deliveriesByRequestId,
+        };
+        const reqIdToJob = new Map<string, JobResponse>();
+        for (const alert of candidateAlerts) {
+          const jobId = extractJobIdFromAlert(alert);
+          if (jobId && missingJobIds.has(jobId.toLowerCase())) continue;
+          const job = jobId ? findByIdNormalized(nextJobsById, jobId) : undefined;
+          const reqId = (job?.serviceRequestId || alert.serviceRequestId || '').trim();
+          if (reqId && job) {
+            reqIdToJob.set(normalizeId(reqId), job);
+          }
+        }
+
+        const neededReqIds = Array.from(
+          new Set(
+            candidateAlerts
+              .map((alert) => {
+                const jobId = extractJobIdFromAlert(alert);
+                if (jobId && missingJobIds.has(jobId.toLowerCase())) return '';
+                const job = jobId ? findByIdNormalized(nextJobsById, jobId) : undefined;
+                return (job?.serviceRequestId || alert.serviceRequestId || '').trim();
+              })
+              .filter((reqId) => {
+                if (reqId.length === 0) return false;
+                if (missingDeliveryReqIds.has(reqId.toLowerCase())) return false;
+                const cached = findByIdNormalized(nextDeliveriesByRequestId, reqId);
+                if (!cached?.request?.status) return true;
+                const cachedStatus = String(cached.request.status).toUpperCase().trim();
+                if (cachedStatus !== 'COMPLETED') {
+                  const linkedJobStatus = String(reqIdToJob.get(normalizeId(reqId))?.status || '')
+                    .toUpperCase()
+                    .trim();
+                  if (linkedJobStatus === 'SUCCEEDED') return true;
+                }
+                return INACTIVE_SERVICE_REQUEST_STATUSES.has(cachedStatus) && cachedStatus !== 'COMPLETED';
+              })
+          )
+        );
+
+        const evalDeliveries: Record<string, DeliveryResponse> = {
+          ...nextDeliveriesByRequestId,
+        };
+        if (neededReqIds.length > 0) {
+          const delivResults = await Promise.allSettled(
+            neededReqIds.map((reqId) => deps.fetchDeliveryById(reqId))
+          );
+          if (!isStillCurrent()) return [];
+          delivResults.forEach((res, idx) => {
+            const reqId = neededReqIds[idx];
+            if (res.status === 'fulfilled' && res.value) {
+              evalDeliveries[reqId] = res.value;
+              // Luôn giữ bản ghi mới nhất (kể cả khi đã chuyển sang COMPLETED / đã nhận hàng)
+              nextDeliveriesByRequestId[reqId] = res.value;
+            } else if (res.status === 'rejected' && isNotFoundApiError(res.reason)) {
+              missingDeliveryReqIds.add(reqId.toLowerCase());
+            }
+          });
+        }
+
+        const verified = verifyAndDedupeDeliveryAlerts({
+          alerts: candidateAlerts,
+          currentAccountId: actorId,
+          jobsById: nextJobsById,
+          deliveriesByRequestId: evalDeliveries,
+        });
+
+        if (!isStillCurrent()) return [];
+        if (!isForeground()) {
+          return state.notifications;
+        }
+
+        const evalResult = evaluateDeliveryNotificationSignal({
+          verifiedNotifications: verified,
+          seenKeys,
+          baselineHydrated: state.baselineHydrated,
+        });
+
+        seenKeys = new Set(evalResult.nextSeenKeys);
+        const ts = nowFn();
+        const missingJobIdsRecord: Record<string, true> = {};
+        missingJobIds.forEach((id) => {
+          missingJobIdsRecord[id] = true;
+        });
+        const missingDeliveryReqIdsRecord: Record<string, true> = {};
+        missingDeliveryReqIds.forEach((id) => {
+          missingDeliveryReqIdsRecord[id] = true;
+        });
+        state = {
+          ...state,
+          scopeKey: scope,
+          notifications: verified,
+          jobsById: nextJobsById,
+          deliveriesByRequestId: nextDeliveriesByRequestId,
+          missingJobIds: missingJobIdsRecord,
+          missingDeliveryRequestIds: missingDeliveryReqIdsRecord,
+          baselineHydrated: evalResult.nextBaselineHydrated,
+          isSyncing: false,
+          lastSyncedAt: ts,
+          ...(evalResult.shouldSignal
+            ? {
+                lastSignaledAt: ts,
+                lastSignaledAlertIds: evalResult.newlyArrived.map((n) => n.alertId),
+              }
+            : {}),
+        };
+        emitState();
+
+        if (evalResult.shouldSignal) {
+          try {
+            deps.onSignal(evalResult.newlyArrived);
+          } catch {
+            // Đảm bảo lỗi rung/âm thanh thiết bị không làm gãy chu kỳ đồng bộ
+          }
+        }
+
+        if (evalResult.seenKeysChanged) {
+          await Promise.resolve(deps.saveSeenKeys(scope, evalResult.nextSeenKeys)).catch(() => {});
+        }
+
+        return verified;
+      } catch {
+        // Giữ nguyên baselineHydrated, seenKeys và danh sách hiện có khi lỗi mạng tạm thời
+        return isStillCurrent() ? state.notifications : [];
+      } finally {
+        if (inFlightToken === runToken) {
+          inFlightPromise = null;
+          inFlightScope = '';
+        }
+        if (isStillCurrent() && state.isSyncing) {
+          state = { ...state, isSyncing: false };
+          emitState();
+        }
+      }
+    })();
+
+    inFlightPromise = runPromise;
+    inFlightScope = scope;
+    return runPromise;
+  };
+
+  return {
+    syncNow,
+    reset,
+    getState: () => state,
+  };
 }

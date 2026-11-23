@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   View,
   Text,
+  Image,
   StyleSheet,
   TextInput,
   TouchableOpacity,
@@ -46,6 +47,12 @@ const QUICK_STAFF_ACCOUNTS = [
     password: '12345678',
     label: 'staff2 · Nhận hàng',
     desc: 'Nhân viên nhận hàng & quét QR mở Servo (Điểm B)',
+  },
+  {
+    username: 'staff_sos',
+    password: '12345678',
+    label: 'staff_sos · SOS',
+    desc: 'Nhân viên trực SOS',
   },
 ];
 
@@ -236,7 +243,12 @@ export const LoginScreen: React.FC = () => {
         {/* Logo & Tiêu đề hệ thống */}
         <View style={styles.logoSection}>
           <View style={styles.iconWrapper}>
-            <ShieldCheck size={32} color="#FFFFFF" strokeWidth={2.2} />
+            <Image
+              source={require('../../../assets/icon.png')}
+              style={styles.brandLogoImage}
+              resizeMode="contain"
+              accessibilityLabel="Logo MediAssistRover"
+            />
           </View>
           <Text style={styles.brandTitle}>MediAssist</Text>
           <Text style={styles.brandSubtitle}>HỆ THỐNG ROBOT HỖ TRỢ Y TẾ</Text>
@@ -269,11 +281,13 @@ export const LoginScreen: React.FC = () => {
                   }}
                   activeOpacity={0.75}
                 >
-                  <Text style={[styles.quickAccountLabel, active && styles.quickAccountLabelActive]}>
+                  <Text
+                    style={[styles.quickAccountLabel, active && styles.quickAccountLabelActive]}
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.8}
+                  >
                     {acc.label}
-                  </Text>
-                  <Text style={styles.quickAccountDesc} numberOfLines={1}>
-                    {acc.desc}
                   </Text>
                 </TouchableOpacity>
               );
@@ -413,23 +427,6 @@ export const LoginScreen: React.FC = () => {
             </Text>
           </TouchableOpacity>
         </View>
-
-        {/* Thông tin kết nối Backend thực tế (Chạm vào để đổi IP máy chủ) */}
-        <TouchableOpacity
-          style={styles.connectionBadge}
-          onPress={() => {
-            setServerUrlInput(currentBaseUrl);
-            setTestResult(null);
-            setShowServerModal(true);
-          }}
-          activeOpacity={0.75}
-        >
-          <View style={styles.connectionDot} />
-          <Text style={styles.connectionText}>
-            Máy chủ: <Text style={styles.connectionHost}>{currentBaseUrl}</Text>
-          </Text>
-          <Settings size={13} color={Colors.textSecondary} style={{ marginLeft: 4 }} />
-        </TouchableOpacity>
 
         {/* Footer */}
         <Text style={styles.footerText}>
@@ -645,14 +642,21 @@ const styles = StyleSheet.create({
     marginBottom: Spacing.lg,
   },
   iconWrapper: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    backgroundColor: Colors.actionSurface,
+    width: 84,
+    height: 84,
+    borderRadius: 22,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: Colors.border,
+    padding: 6,
     alignItems: 'center',
     justifyContent: 'center',
     marginBottom: Spacing.sm,
-    ...Shadows.hero,
+    ...Shadows.card,
+  },
+  brandLogoImage: {
+    width: '100%',
+    height: '100%',
   },
   brandTitle: {
     fontSize: 24,
@@ -707,17 +711,19 @@ const styles = StyleSheet.create({
   },
   quickAccountsRow: {
     flexDirection: 'row',
-    gap: 10,
+    gap: 6,
     marginBottom: Spacing.md,
   },
   quickAccountChip: {
     flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
     backgroundColor: Colors.surfaceMuted,
     borderWidth: 1,
     borderColor: Colors.border,
-    borderRadius: 14,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    borderRadius: 10,
+    paddingHorizontal: 6,
+    paddingVertical: 6,
   },
   quickAccountChipActive: {
     backgroundColor: '#FFFFFF',
@@ -725,7 +731,7 @@ const styles = StyleSheet.create({
     borderWidth: 1.5,
   },
   quickAccountLabel: {
-    fontSize: 13,
+    fontSize: 11,
     fontWeight: '700',
     color: Colors.textPrimary,
   },

@@ -22,6 +22,7 @@ export interface MediaConfigurationResponse {
   videoFps?: number;
   recordingEnabled?: boolean;
   internalTls?: boolean;
+  monitorMaxViewers?: number;
 }
 
 /** Khớp record MediaSessionService.View trên BE */
@@ -76,6 +77,40 @@ export interface CameraViewerAuth {
 const OPEN_STATES = new Set<string>(['RINGING', 'CONNECTING', 'ACTIVE', 'RECONNECTING']);
 const UUID_REGEX = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
+export interface ObserverTokenWaitOptions {
+  viewerId?: string;
+  customToken?: string;
+  timeoutMs?: number;
+  retryDelayMs?: number;
+  signal?: AbortSignal;
+  onConnecting?: (attempt: number) => void;
+}
+
+export function generateViewerUuid(): string {
+  const cryptoObj = typeof globalThis !== 'undefined' ? (globalThis as { crypto?: { randomUUID?: () => string } }).crypto : undefined;
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    try {
+      return cryptoObj.randomUUID();
+    } catch {
+      // Fallback below
+    }
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+export function isMediaCameraConnectingError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return String(err || '').toUpperCase().includes('MEDIA_CAMERA_CONNECTING');
+  }
+  const candidate = err as { code?: unknown; message?: unknown };
+  const combined = `${String(candidate.code || '')} ${String(candidate.message || '')}`.toUpperCase();
+  return combined.includes('MEDIA_CAMERA_CONNECTING');
+}
+
 export const isOpenCameraSession = (
   session?: MediaSessionResponse | null,
   now = Date.now()
@@ -84,6 +119,21 @@ export const isOpenCameraSession = (
   if (!OPEN_STATES.has(session.state)) return false;
   if (!session.expiresAt) return true;
   return Date.parse(session.expiresAt) > now;
+};
+
+export const isSharedManualMonitorSession = (
+  session: MediaSessionResponse | null | undefined,
+  robotId: string,
+  now = Date.now()
+): boolean => {
+  return Boolean(
+    session &&
+      robotId &&
+      session.robotId === robotId &&
+      session.mode === 'MONITOR' &&
+      !session.incidentId &&
+      isOpenCameraSession(session, now)
+  );
 };
 
 export const isOwnMonitorSession = (
@@ -109,6 +159,7 @@ const MEDIA_ENDPOINTS = {
   DETAIL: (id: string) => `/media-sessions/${encodeURIComponent(id)}`,
   ACCEPT: (id: string) => `/media-sessions/${encodeURIComponent(id)}/accept`,
   JOIN_TOKEN: (id: string) => `/media-sessions/${encodeURIComponent(id)}/join-token`,
+  OBSERVER_TOKEN: (id: string) => `/media-sessions/${encodeURIComponent(id)}/observer-token`,
   END: (id: string) => `/media-sessions/${encodeURIComponent(id)}/end`,
   JOB_CAMERA_PREVIEW: (jobId: string) => `/jobs/${encodeURIComponent(jobId)}/camera-preview.jpg`,
   JOB_MAPPING_PREVIEW: (jobId: string) => `/jobs/${encodeURIComponent(jobId)}/mapping-preview.png`,
@@ -131,6 +182,36 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
     result += i + 2 < len ? chars[b3 & 63] : '=';
   }
   return result;
+}
+
+function createAbortError(): Error & { code: string } {
+  const err = new Error('ABORTED') as Error & { code: string };
+  err.name = 'AbortError';
+  err.code = 'ABORTED';
+  return err;
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+  await new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onAbort = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener?.('abort', onAbort);
+      reject(createAbortError());
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+    timer = setTimeout(() => {
+      timer = null;
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+  });
 }
 
 function buildAuthHeader(customToken?: string): Record<string, string> | undefined {
@@ -228,7 +309,7 @@ export const mediaSessionApi = {
   },
 
   /**
-   * 6. Lấy LiveKit join token (POST /api/v1/media-sessions/{sessionId}/join-token)
+   * 6. Lấy LiveKit join token cho phiên đàm thoại 2 chiều ASSIST (POST /api/v1/media-sessions/{sessionId}/join-token)
    */
   async getJoinToken(sessionId: string, customToken?: string): Promise<MediaSessionJoinToken> {
     return apiClient.post<MediaSessionJoinToken>(
@@ -236,6 +317,72 @@ export const mediaSessionApi = {
       {},
       buildAuthHeader(customToken)
     );
+  },
+
+  /**
+   * 6b. Lấy LiveKit observer token cho phiên chỉ xem MONITOR (POST /api/v1/media-sessions/{sessionId}/observer-token)
+   */
+  async getObserverToken(
+    sessionId: string,
+    viewerId?: string,
+    customToken?: string
+  ): Promise<MediaSessionJoinToken> {
+    const resolvedViewerId =
+      viewerId && UUID_REGEX.test(viewerId) ? viewerId : generateViewerUuid();
+    return apiClient.post<MediaSessionJoinToken>(
+      MEDIA_ENDPOINTS.OBSERVER_TOKEN(sessionId),
+      { viewerId: resolvedViewerId },
+      buildAuthHeader(customToken)
+    );
+  },
+
+  /**
+   * 6c. Chờ robot kích hoạt luồng MONITOR (MEDIA_CAMERA_CONNECTING -> retry mỗi 400ms tối đa 12s)
+   */
+  async waitForObserverToken(
+    sessionId: string,
+    options?: ObserverTokenWaitOptions
+  ): Promise<MediaSessionJoinToken> {
+    const viewerId =
+      options?.viewerId && UUID_REGEX.test(options.viewerId)
+        ? options.viewerId
+        : generateViewerUuid();
+    const timeoutMs = Math.max(0, options?.timeoutMs ?? 12_000);
+    const retryDelayMs = Math.max(10, options?.retryDelayMs ?? 400);
+    const deadline = Date.now() + timeoutMs;
+    let attempt = 0;
+
+    while (true) {
+      if (options?.signal?.aborted) {
+        throw createAbortError();
+      }
+      attempt += 1;
+      try {
+        const creds = await mediaSessionApi.getObserverToken(
+          sessionId,
+          viewerId,
+          options?.customToken
+        );
+        if (options?.signal?.aborted) {
+          throw createAbortError();
+        }
+        return creds;
+      } catch (err) {
+        if (options?.signal?.aborted) {
+          throw createAbortError();
+        }
+        if (isMediaCameraConnectingError(err)) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            throw err;
+          }
+          options?.onConnecting?.(attempt);
+          await sleepWithAbort(Math.min(retryDelayMs, remaining), options?.signal);
+          continue;
+        }
+        throw err;
+      }
+    }
   },
 
   /**

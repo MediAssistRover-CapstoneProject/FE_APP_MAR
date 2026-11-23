@@ -349,14 +349,30 @@ test('D3: DELIVERY_CREATED notification shows only to assigned expectedReceiverA
     0
   );
 
-  // Verify MissionScreen wiring uses exact UI copy, focus/AppState refresh, alertApi.getDeliveryCreatedAlerts, and followJob(notif.jobId)
+  // Verify MissionScreen shares app-level useDeliveryNotificationStore without duplicate alert polling, and MainNavigator mounts DeliveryNotificationMonitor
   const missionSrc = fs.readFileSync(path.resolve(__dirname, '../src/screens/main/MissionScreen.tsx'), 'utf8');
   assert.match(missionSrc, /Bạn có đơn giao hàng cần theo dõi/);
-  assert.match(missionSrc, /getDeliveryCreatedAlerts/);
-  assert.match(missionSrc, /alertRecipientsIncludesAccount/);
-  assert.match(missionSrc, /verifyAndDedupeDeliveryAlerts/);
+  assert.match(missionSrc, /useDeliveryNotificationStore/);
+  assert.doesNotMatch(missionSrc, /getDeliveryCreatedAlerts/);
   assert.match(missionSrc, /followJob\(notif\.jobId\)/);
-  assert.match(missionSrc, /getDeliveryNotificationPollingPlan/);
+
+  const navSrc = fs.readFileSync(path.resolve(__dirname, '../src/navigation/MainNavigator.tsx'), 'utf8');
+  assert.match(navSrc, /DeliveryNotificationMonitor/);
+
+  const monitorSrc = fs.readFileSync(
+    path.resolve(__dirname, '../src/components/delivery/DeliveryNotificationMonitor.tsx'),
+    'utf8'
+  );
+  assert.match(monitorSrc, /getDeliveryNotificationPollingPlan/);
+  assert.match(monitorSrc, /useDeliveryNotificationStore/);
+
+  const storeSrc = fs.readFileSync(
+    path.resolve(__dirname, '../src/store/useDeliveryNotificationStore.ts'),
+    'utf8'
+  );
+  assert.match(storeSrc, /getDeliveryCreatedAlerts/);
+  assert.match(storeSrc, /createDeliveryNotificationController/);
+  assert.match(storeSrc, /triggerNewDeliverySignal/);
 });
 
 function loadApiWithClientMock(relPath, clientMock) {
@@ -1711,4 +1727,514 @@ test('A6: Native FormData attaches non-enumerable bytes() for Expo SDK 58 expo/f
   const headerSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/common/StaffHeader.tsx'), 'utf8');
   assert.equal(headerSrc.includes('readNativeFileBytes(pickedFile.uri, pickedFile)'), true);
   assert.equal(headerSrc.includes('readNativeFileBytes(photo.uri)'), true);
+});
+
+test('D4: App-level DELIVERY_CREATED signal vibrates once for receiver across tabs, dedupes by server/account/alertId/jobId, ignores sender/coworker/approaching/arrived/old data, and avoids duplicate polling', async () => {
+  const notifMod = load('deliveryNotifications', { './deliveryHandoff': h });
+
+  const senderA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const receiverB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const coworkerC = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+
+  const makeJob = (jId, rId, rcvId = receiverB) => ({
+    jobId: jId,
+    serviceRequestId: rId,
+    status: 'QUEUED',
+    inputJson: { expected_receiver_account_id: rcvId },
+  });
+  const makeDelivery = (rId, rcvId = receiverB, itemName = 'Mẫu xét nghiệm') => ({
+    request: { serviceRequestId: rId, requestType: 'DELIVERY', status: 'QUEUED' },
+    pickupRoomId: 'room-a',
+    deliveryRoomId: 'room-b',
+    expectedSenderAccountId: senderA,
+    expectedReceiverAccountId: rcvId,
+    items: [{ itemName }],
+  });
+  const makeAlert = ({
+    aId,
+    jId,
+    rId,
+    type = 'DELIVERY_CREATED',
+    recipients = [{ accountId: receiverB, channel: 'WEB', deliveryStatus: 'DELIVERED' }],
+    createdAt = '2026-11-20T10:00:00Z',
+  }) => ({
+    alertId: aId,
+    serviceRequestId: rId,
+    notificationType: type,
+    status: 'OPEN',
+    message: 'Có đơn giao hàng mới dành cho bạn.',
+    dataJson: { jobId: jId },
+    createdAt,
+    recipients,
+  });
+
+  const oldAlertId = '90000000-0000-4000-8000-000000000000';
+  const oldJobId = '10000000-0000-4000-8000-000000000000';
+  const oldReqId = '20000000-0000-4000-8000-000000000000';
+
+  const alert1Id = '90000000-0000-4000-8000-000000000001';
+  const alert1DupJobId = '90000000-0000-4000-8000-000000000011';
+  const job1Id = '10000000-0000-4000-8000-000000000001';
+  const req1Id = '20000000-0000-4000-8000-000000000001';
+
+  const alert2Id = '90000000-0000-4000-8000-000000000002';
+  const job2Id = '10000000-0000-4000-8000-000000000002';
+  const req2Id = '20000000-0000-4000-8000-000000000002';
+
+  const alert3Id = '90000000-0000-4000-8000-000000000003';
+  const job3Id = '10000000-0000-4000-8000-000000000003';
+  const req3Id = '20000000-0000-4000-8000-000000000003';
+
+  const alert4Id = '90000000-0000-4000-8000-000000000004';
+  const job4Id = '10000000-0000-4000-8000-000000000004';
+  const req4Id = '20000000-0000-4000-8000-000000000004';
+
+  const persistedMap = new Map();
+  let currentBaseUrl = 'https://server-a.example/api/v1/';
+  let currentAccountId = receiverB;
+  let authenticated = true;
+  let foreground = true;
+  let failAlertsFetch = false;
+  let fetchAlertsCalls = 0;
+
+  let serverAlerts = [
+    makeAlert({ aId: oldAlertId, jId: oldJobId, rId: oldReqId, createdAt: '2026-11-20T09:00:00Z' }),
+  ];
+  const jobsRepo = {
+    [oldJobId]: makeJob(oldJobId, oldReqId, receiverB),
+    [job1Id]: makeJob(job1Id, req1Id, receiverB),
+    [job2Id]: makeJob(job2Id, req2Id, receiverB),
+    [job3Id]: makeJob(job3Id, req3Id, receiverB),
+    [job4Id]: makeJob(job4Id, req4Id, receiverB),
+  };
+  const deliveriesRepo = {
+    [oldReqId]: makeDelivery(oldReqId, receiverB, 'Đơn cũ trước đăng nhập'),
+    [req1Id]: makeDelivery(req1Id, receiverB, 'Đơn mới 1'),
+    [req2Id]: makeDelivery(req2Id, receiverB, 'Đơn mới 2'),
+    [req3Id]: makeDelivery(req3Id, receiverB, 'Đơn mới 3'),
+    [req4Id]: makeDelivery(req4Id, receiverB, 'Đơn mới 4'),
+  };
+
+  let signals = [];
+  let latestState = null;
+
+  const createCtrl = () =>
+    notifMod.createDeliveryNotificationController({
+      getBaseUrl: () => currentBaseUrl,
+      getAccountId: () => currentAccountId,
+      isAuthenticated: () => authenticated,
+      isForeground: () => foreground,
+      fetchDeliveryCreatedAlerts: async () => {
+        fetchAlertsCalls += 1;
+        if (failAlertsFetch) throw new Error('Network disconnected');
+        return serverAlerts;
+      },
+      fetchJobDetail: async (id) => {
+        const j = jobsRepo[id.toLowerCase()];
+        if (!j) throw new Error('Not found');
+        return j;
+      },
+      fetchDeliveryById: async (id) => {
+        const d = deliveriesRepo[id.toLowerCase()];
+        if (!d) throw new Error('Not found');
+        return d;
+      },
+      loadSeenKeys: async (scopeKey) => persistedMap.get(scopeKey) || [],
+      saveSeenKeys: async (scopeKey, keys) => {
+        persistedMap.set(scopeKey, [...keys]);
+      },
+      onSignal: (newlyArrived) => {
+        signals.push(newlyArrived.map((n) => n.alertId));
+      },
+      onStateChange: (s) => {
+        latestState = s;
+      },
+    });
+
+  const ctrlB = createCtrl();
+
+  // 1. Baseline hydration with pre-existing old order -> populates notifications, 0 signals
+  await ctrlB.syncNow();
+  assert.equal(latestState.baselineHydrated, true);
+  assert.equal(latestState.notifications.length, 1);
+  assert.equal(latestState.notifications[0].alertId, oldAlertId);
+  assert.equal(signals.length, 0);
+
+  // 2. Order #1 created for B while B is on Map tab -> next poll signals ONCE
+  serverAlerts = [
+    ...serverAlerts,
+    makeAlert({ aId: alert1Id, jId: job1Id, rId: req1Id, createdAt: '2026-11-20T10:05:00Z' }),
+  ];
+  await ctrlB.syncNow();
+  assert.equal(signals.length, 1);
+  assert.deepEqual(signals[0], [alert1Id]);
+  assert.deepEqual(latestState.lastSignaledAlertIds, [alert1Id]);
+  assert.equal(latestState.notifications.length, 2);
+
+  // 3. Subsequent poll + Mission tab refresh + network disconnect/reconnect -> 0 additional signals
+  await ctrlB.syncNow();
+  failAlertsFetch = true;
+  await ctrlB.syncNow();
+  assert.equal(latestState.notifications.length, 2); // retained during transient error
+  failAlertsFetch = false;
+  await ctrlB.syncNow();
+  assert.equal(signals.length, 1);
+
+  // 4. Screen reload / fresh controller instance with persisted keys -> 0 signals for already-notified Order #1
+  const reloadedCtrlB = createCtrl();
+  await reloadedCtrlB.syncNow();
+  assert.equal(signals.length, 1);
+  assert.equal(reloadedCtrlB.getState().notifications.length, 2);
+
+  // 5. Second alert with different alertId pointing to same job1Id -> deduped by jobId, 0 additional signals
+  serverAlerts = [
+    ...serverAlerts,
+    makeAlert({ aId: alert1DupJobId, jId: job1Id, rId: req1Id, createdAt: '2026-11-20T10:05:05Z' }),
+  ];
+  await reloadedCtrlB.syncNow();
+  assert.equal(signals.length, 1);
+
+  // 6. DELIVERY_APPROACHING, DELIVERY_ARRIVED, and SOS alerts -> ignored, 0 signals
+  serverAlerts = [
+    ...serverAlerts,
+    makeAlert({
+      aId: '90000000-0000-4000-8000-000000000091',
+      jId: job1Id,
+      rId: req1Id,
+      type: 'DELIVERY_APPROACHING',
+      createdAt: '2026-11-20T10:06:00Z',
+    }),
+    makeAlert({
+      aId: '90000000-0000-4000-8000-000000000092',
+      jId: job1Id,
+      rId: req1Id,
+      type: 'DELIVERY_ARRIVED',
+      createdAt: '2026-11-20T10:06:10Z',
+    }),
+    makeAlert({
+      aId: '90000000-0000-4000-8000-000000000093',
+      jId: job1Id,
+      rId: req1Id,
+      type: 'SOS',
+      createdAt: '2026-11-20T10:06:20Z',
+    }),
+  ];
+  await reloadedCtrlB.syncNow();
+  assert.equal(signals.length, 1);
+  assert.equal(reloadedCtrlB.getState().notifications.some((n) => n.alertId.endsWith('0091') || n.alertId.endsWith('0092') || n.alertId.endsWith('0093')), false);
+
+  // 7. Sender A and coworker C (same room, even if mistakenly in recipients) -> 0 signals for A and C
+  let signalsA = 0;
+  currentAccountId = senderA;
+  const ctrlA = notifMod.createDeliveryNotificationController({
+    getBaseUrl: () => currentBaseUrl,
+    getAccountId: () => currentAccountId,
+    isAuthenticated: () => authenticated,
+    fetchDeliveryCreatedAlerts: async () => serverAlerts.map((a) => ({ ...a, recipients: [] })),
+    fetchJobDetail: async (id) => jobsRepo[id.toLowerCase()],
+    fetchDeliveryById: async (id) => deliveriesRepo[id.toLowerCase()],
+    loadSeenKeys: async (k) => persistedMap.get(k) || [],
+    saveSeenKeys: async (k, keys) => persistedMap.set(k, [...keys]),
+    onSignal: () => { signalsA += 1; },
+    onStateChange: () => {},
+  });
+  await ctrlA.syncNow(); // empty baseline
+  await ctrlA.syncNow(); // subsequent poll with alerts for B
+  assert.equal(signalsA, 0);
+  assert.equal(ctrlA.getState().notifications.length, 0);
+
+  let signalsC = 0;
+  currentAccountId = coworkerC;
+  const ctrlC = notifMod.createDeliveryNotificationController({
+    getBaseUrl: () => currentBaseUrl,
+    getAccountId: () => currentAccountId,
+    isAuthenticated: () => authenticated,
+    fetchDeliveryCreatedAlerts: async () =>
+      serverAlerts.map((a) => ({ ...a, recipients: [{ accountId: coworkerC }] })),
+    fetchJobDetail: async (id) => jobsRepo[id.toLowerCase()],
+    fetchDeliveryById: async (id) => deliveriesRepo[id.toLowerCase()],
+    loadSeenKeys: async (k) => persistedMap.get(k) || [],
+    saveSeenKeys: async (k, keys) => persistedMap.set(k, [...keys]),
+    onSignal: () => { signalsC += 1; },
+    onStateChange: () => {},
+  });
+  await ctrlC.syncNow();
+  await ctrlC.syncNow();
+  assert.equal(signalsC, 0);
+  assert.equal(ctrlC.getState().notifications.length, 0);
+
+  // Switch back to receiver B
+  currentAccountId = receiverB;
+
+  // 8. Order #2 arrives for B -> signals ONCE again
+  serverAlerts = [
+    ...serverAlerts,
+    makeAlert({ aId: alert2Id, jId: job2Id, rId: req2Id, createdAt: '2026-11-20T10:10:00Z' }),
+  ];
+  await reloadedCtrlB.syncNow();
+  assert.equal(signals.length, 2);
+  assert.deepEqual(signals[1], [alert2Id]);
+
+  // 9. Two new orders (#3, #4) arriving in same tick -> signals ONCE (containing both), no duplicate ticks
+  serverAlerts = [
+    ...serverAlerts,
+    makeAlert({ aId: alert3Id, jId: job3Id, rId: req3Id, createdAt: '2026-11-20T10:15:00Z' }),
+    makeAlert({ aId: alert4Id, jId: job4Id, rId: req4Id, createdAt: '2026-11-20T10:15:01Z' }),
+  ];
+  await reloadedCtrlB.syncNow();
+  assert.equal(signals.length, 3);
+  assert.equal(signals[2].length, 2);
+  await reloadedCtrlB.syncNow();
+  assert.equal(signals.length, 3);
+
+  // 10. Concurrent syncNow() calls (monitor + Mission tab simultaneously) -> coalesced to ONE fetchDeliveryCreatedAlerts call
+  const callsBeforeConcurrent = fetchAlertsCalls;
+  await Promise.all([reloadedCtrlB.syncNow(), reloadedCtrlB.syncNow()]);
+  assert.equal(fetchAlertsCalls - callsBeforeConcurrent, 1);
+
+  // 11. Mid-flight logout / account switch discards stale response (0 signals); different server URLs have independent dedupe scopes
+  let releaseMidFlight;
+  let onMidFlightStarted;
+  const midFlightStarted = new Promise((r) => {
+    onMidFlightStarted = r;
+  });
+  const pausedCtrl = notifMod.createDeliveryNotificationController({
+    getBaseUrl: () => currentBaseUrl,
+    getAccountId: () => currentAccountId,
+    isAuthenticated: () => authenticated,
+    fetchDeliveryCreatedAlerts: () => {
+      onMidFlightStarted();
+      return new Promise((resolve) => {
+        releaseMidFlight = () => resolve(serverAlerts);
+      });
+    },
+    fetchJobDetail: async (id) => jobsRepo[id.toLowerCase()],
+    fetchDeliveryById: async (id) => deliveriesRepo[id.toLowerCase()],
+    loadSeenKeys: async (k) => persistedMap.get(k) || [],
+    saveSeenKeys: async (k, keys) => persistedMap.set(k, [...keys]),
+    onSignal: () => { signals.push(['STALE']); },
+    onStateChange: () => {},
+  });
+  const stalePending = pausedCtrl.syncNow();
+  await midFlightStarted;
+  authenticated = false;
+  releaseMidFlight();
+  const staleRes = await stalePending;
+  assert.deepEqual(staleRes, []);
+  assert.equal(signals.length, 3);
+
+  // Restore auth & verify independent scope for Server B
+  authenticated = true;
+  assert.notEqual(
+    notifMod.buildDeliveryNotificationScopeKey('https://server-a.example/api/v1/', receiverB),
+    notifMod.buildDeliveryNotificationScopeKey('https://server-b.example/api/v1', receiverB)
+  );
+
+  // 12. Mid-flight app backgrounding does not swallow or signal behind background; next foreground sync signals once
+  const alert5Id = '90000000-0000-4000-8000-000000000005';
+  const job5Id = '10000000-0000-4000-8000-000000000005';
+  const req5Id = '20000000-0000-4000-8000-000000000005';
+  jobsRepo[job5Id] = makeJob(job5Id, req5Id, receiverB);
+  deliveriesRepo[req5Id] = makeDelivery(req5Id, receiverB, 'Đơn sau foreground');
+  let releaseBg;
+  let onBgStarted = () => {};
+  const waitBgFetch = () => new Promise((r) => {
+    onBgStarted = r;
+  });
+  const fgCtrl = notifMod.createDeliveryNotificationController({
+    getBaseUrl: () => 'https://server-fg.example/api/v1',
+    getAccountId: () => receiverB,
+    isAuthenticated: () => true,
+    isForeground: () => foreground,
+    fetchDeliveryCreatedAlerts: () => {
+      onBgStarted();
+      return new Promise((resolve) => {
+        releaseBg = () => resolve(serverAlerts);
+      });
+    },
+    fetchJobDetail: async (id) => jobsRepo[id.toLowerCase()],
+    fetchDeliveryById: async (id) => deliveriesRepo[id.toLowerCase()],
+    loadSeenKeys: async (k) => persistedMap.get(k) || [],
+    saveSeenKeys: async (k, keys) => persistedMap.set(k, [...keys]),
+    onSignal: (arrived) => { signals.push(arrived.map((n) => n.alertId)); },
+    onStateChange: () => {},
+  });
+  // First establish foreground baseline cleanly
+  const bgWait1 = waitBgFetch();
+  const baseP = fgCtrl.syncNow();
+  await bgWait1;
+  releaseBg();
+  await baseP;
+  assert.equal(signals.length, 3);
+
+  // New order arrives while poll transitions to background mid-flight
+  serverAlerts = [
+    ...serverAlerts,
+    makeAlert({ aId: alert5Id, jId: job5Id, rId: req5Id, createdAt: '2026-11-20T10:20:00Z' }),
+  ];
+  const bgWait2 = waitBgFetch();
+  const bgPoll = fgCtrl.syncNow();
+  await bgWait2;
+  foreground = false;
+  releaseBg();
+  await bgPoll;
+  assert.equal(signals.length, 3); // did NOT signal or swallow while backgrounded
+
+  // Foreground returns -> sync signals ONCE for order #5
+  foreground = true;
+  const bgWait3 = waitBgFetch();
+  const resumePoll = fgCtrl.syncNow();
+  await bgWait3;
+  releaseBg();
+  await resumePoll;
+  assert.equal(signals.length, 4);
+  assert.deepEqual(signals[3], [alert5Id]);
+
+  // 13. deliverySignal.ts checks: Android scalar 180ms once, iOS scalar 180ms once (never array), Web short ting
+  const signalMod = loadSrc('src/screens/main/deliverySignal.ts', {
+    'react-native': { Platform: { OS: 'android' }, Vibration: { vibrate: () => {} } },
+  });
+  const androidCalls = [];
+  assert.equal(
+    signalMod.triggerNewDeliverySignal({
+      platformOS: 'android',
+      vibrate: (p) => androidCalls.push(p),
+    }),
+    'vibration'
+  );
+  assert.deepEqual(androidCalls, [180]);
+
+  const iosCalls = [];
+  assert.equal(
+    signalMod.triggerNewDeliverySignal({
+      platformOS: 'ios',
+      vibrate: (p) => iosCalls.push(p),
+    }),
+    'vibration'
+  );
+  assert.deepEqual(iosCalls, [180]);
+  assert.equal(Array.isArray(iosCalls[0]), false);
+
+  let webChimed = 0;
+  const webOutcome = signalMod.triggerNewDeliverySignal({
+    platformOS: 'web',
+    playWebChime: () => {
+      webChimed += 1;
+      return true;
+    },
+    navigatorVibrate: () => false,
+  });
+  assert.equal(webOutcome, 'web_chime');
+  assert.equal(webChimed, 1);
+
+  // Signal module stays completely independent from SOS modules and QR chime
+  const signalSrc = fs.readFileSync(path.resolve(__dirname, '../src/screens/main/deliverySignal.ts'), 'utf8');
+  assert.doesNotMatch(signalSrc, /AlertScreen|SOSCallModal|useSosContextStore|qrSuccessSound/);
+});
+
+test('D5: Archived/deleted 404 delivery jobs are cached per scope to stop repeated 404 polling, while transient 502 errors still retry', async () => {
+  const notifMod = load('deliveryNotifications', { './deliveryHandoff': h });
+
+  assert.equal(notifMod.isNotFoundApiError({ status: 404, message: 'Job not found' }), true);
+  assert.equal(notifMod.isNotFoundApiError({ response: { status: 404 } }), true);
+  assert.equal(notifMod.isNotFoundApiError({ status: 502 }), false);
+  assert.equal(notifMod.isNotFoundApiError({ status: 500 }), false);
+  assert.equal(notifMod.isNotFoundApiError({ status: 408 }), false);
+  assert.equal(notifMod.isNotFoundApiError({ status: 0 }), false);
+  assert.equal(notifMod.isNotFoundApiError(null), false);
+
+  const receiverB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const deadJobId = 'ecd8d473-783a-4872-afb7-00478e220a80';
+  const deadReqId = '11111111-dead-4000-8000-111111111111';
+  const flakyJobId = '22222222-1111-4111-8111-222222222222';
+  const flakyReqId = '33333333-1111-4111-8111-333333333333';
+
+  const jobFetchCounts = {};
+  const delivFetchCounts = {};
+  let flakyRecovered = false;
+  let latestState = null;
+
+  const ctrl = notifMod.createDeliveryNotificationController({
+    getBaseUrl: () => 'https://mediassistrover.duckdns.org/api/v1',
+    getAccountId: () => receiverB,
+    isAuthenticated: () => true,
+    fetchDeliveryCreatedAlerts: async () => [
+      {
+        alertId: 'aaaa1111-0000-4000-8000-000000000001',
+        notificationType: 'DELIVERY_CREATED',
+        status: 'OPEN',
+        serviceRequestId: deadReqId,
+        dataJson: { jobId: deadJobId },
+        recipients: [{ accountId: receiverB }],
+      },
+      {
+        alertId: 'aaaa2222-0000-4000-8000-000000000002',
+        notificationType: 'DELIVERY_CREATED',
+        status: 'OPEN',
+        serviceRequestId: flakyReqId,
+        dataJson: { jobId: flakyJobId },
+        recipients: [{ accountId: receiverB }],
+      },
+    ],
+    fetchJobDetail: async (jobId) => {
+      jobFetchCounts[jobId] = (jobFetchCounts[jobId] || 0) + 1;
+      if (jobId === deadJobId) {
+        throw { status: 404, message: `Job not found: ${jobId}` };
+      }
+      if (jobId === flakyJobId && !flakyRecovered) {
+        throw { status: 502, message: 'Bad Gateway' };
+      }
+      return {
+        jobId,
+        serviceRequestId: flakyReqId,
+        status: 'RUNNING',
+        inputJson: { expected_receiver_account_id: receiverB },
+      };
+    },
+    fetchDeliveryById: async (reqId) => {
+      delivFetchCounts[reqId] = (delivFetchCounts[reqId] || 0) + 1;
+      return {
+        request: { serviceRequestId: reqId, requestType: 'DELIVERY', status: 'RUNNING' },
+        expectedReceiverAccountId: receiverB,
+        items: [{ itemName: 'Vật tư y tế' }],
+      };
+    },
+    loadSeenKeys: async () => [],
+    saveSeenKeys: async () => {},
+    onSignal: () => {},
+    onStateChange: (next) => {
+      latestState = next;
+    },
+  });
+
+  // Poll 1: deadJob -> 404 (cached), flakyJob -> 502 (NOT cached)
+  await ctrl.syncNow();
+  assert.equal(jobFetchCounts[deadJobId], 1);
+  assert.equal(jobFetchCounts[flakyJobId], 1);
+  assert.equal(delivFetchCounts[deadReqId] || 0, 0);
+  assert.equal(Boolean(latestState.missingJobIds[deadJobId]), true);
+  assert.equal(Boolean(latestState.missingJobIds[flakyJobId]), false);
+
+  // Poll 2: deadJob skipped completely, flakyJob retried & recovers
+  flakyRecovered = true;
+  const res2 = await ctrl.syncNow();
+  assert.equal(jobFetchCounts[deadJobId], 1);
+  assert.equal(jobFetchCounts[flakyJobId], 2);
+  assert.equal(delivFetchCounts[deadReqId] || 0, 0);
+  assert.equal(res2.length, 1);
+  assert.equal(res2[0].jobId, flakyJobId);
+
+  // Poll 3: deadJob still skipped
+  await ctrl.syncNow();
+  assert.equal(jobFetchCounts[deadJobId], 1);
+
+  // Reset clears missingJobIds
+  ctrl.reset();
+  assert.deepEqual(ctrl.getState().missingJobIds, {});
+
+  // AlertScreen also wires 404 skipping & shared storeState.missingJobIds
+  const alertSrc = fs.readFileSync(path.resolve(__dirname, '../src/screens/main/AlertScreen.tsx'), 'utf8');
+  assert.match(alertSrc, /isNotFoundApiError/);
+  assert.match(alertSrc, /missingAlertJobIdsRef/);
+  assert.match(alertSrc, /storeState\.missingJobIds/);
 });

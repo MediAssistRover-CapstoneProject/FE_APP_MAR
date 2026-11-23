@@ -168,19 +168,32 @@ test('All screens/modals implement focus gating, JPEG tab gating, and shared sta
   const missionSrc = read('src/screens/main/MissionScreen.tsx');
   assert.match(missionSrc, /deliveriesMapRef/);
   assert.match(missionSrc, /getMissionPollingPlan/);
-  assert.match(missionSrc, /getDeliveryNotificationPollingPlan/);
+  assert.doesNotMatch(missionSrc, /getDeliveryNotificationPollingPlan/);
+  assert.doesNotMatch(missionSrc, /getDeliveryCreatedAlerts/);
+  assert.match(missionSrc, /useDeliveryNotificationStore/);
   assert.match(missionSrc, /useStaffProfileStore/);
 
+  const deliveryMonitorSrc = read('src/components/delivery/DeliveryNotificationMonitor.tsx');
+  assert.match(deliveryMonitorSrc, /getDeliveryNotificationPollingPlan/);
+  assert.match(deliveryMonitorSrc, /useDeliveryNotificationStore/);
+
+  const navSrc = read('src/navigation/MainNavigator.tsx');
+  assert.match(navSrc, /DeliveryNotificationMonitor/);
+
   assert.deepEqual(
-    policy.getDeliveryNotificationPollingPlan({ isFocused: false, appState: 'active' }),
+    policy.getDeliveryNotificationPollingPlan({ isAuthenticated: false, appState: 'active' }),
     { active: false, intervalMs: 0 }
   );
   assert.deepEqual(
-    policy.getDeliveryNotificationPollingPlan({ isFocused: true, appState: 'background' }),
+    policy.getDeliveryNotificationPollingPlan({ isAuthenticated: true, appState: 'background' }),
     { active: false, intervalMs: 0 }
   );
   assert.equal(
-    policy.getDeliveryNotificationPollingPlan({ isFocused: true, appState: 'active' }).active,
+    policy.getDeliveryNotificationPollingPlan({ isAuthenticated: true, isFocused: false, appState: 'active' }).active,
+    true
+  );
+  assert.equal(
+    policy.getDeliveryNotificationPollingPlan({ isAuthenticated: true, isFocused: true, appState: 'active' }).active,
     true
   );
 

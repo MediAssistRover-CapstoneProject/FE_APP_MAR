@@ -153,15 +153,21 @@ export function getMissionPollingPlan(input: {
   };
 }
 
-/**
- * Chu kỳ kiểm tra thông báo đơn giao hàng (DELIVERY_CREATED) trong tab Nhiệm vụ:
- * - Chỉ poll nhẹ khi đang mở tab Nhiệm vụ và app ở foreground.
- */
-export function getDeliveryNotificationPollingPlan(input: {
-  isFocused: boolean;
+export interface DeliveryNotificationPollingInput {
+  isAuthenticated?: boolean;
   appState: AppLifecycleState;
-}): MissionPollingPlan {
-  if (input.appState !== 'active' || !input.isFocused) {
+  isFocused?: boolean;
+}
+
+/**
+ * Chu kỳ kiểm tra thông báo đơn giao hàng (DELIVERY_CREATED) ở cấp toàn app sau đăng nhập:
+ * - Chạy khi đã đăng nhập và app đang ở foreground (`active`) bất kể người dùng đang xem Bản đồ hay tab nào.
+ * - Tạm dừng khi app xuống nền hoặc chưa đăng nhập / đã đăng xuất.
+ */
+export function getDeliveryNotificationPollingPlan(
+  input: DeliveryNotificationPollingInput
+): MissionPollingPlan {
+  if (input.isAuthenticated === false || input.appState !== 'active') {
     return { active: false, intervalMs: 0 };
   }
   return {

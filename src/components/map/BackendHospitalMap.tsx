@@ -18,9 +18,15 @@ import Svg, {
   Rect,
   Text as SvgText,
 } from 'react-native-svg';
-import { Layers, Lock } from 'lucide-react-native';
+import { Layers } from 'lucide-react-native';
 import { API_CONFIG } from '../../api/config';
-import { EndpointResponse, MapPresentationPublishedResponse, MapResponse, ZoneDto } from '../../api/types';
+import {
+  EndpointResponse,
+  MapPresentationFeature,
+  MapPresentationPublishedResponse,
+  MapResponse,
+  ZoneDto,
+} from '../../api/types';
 import { normalizeRobotPose } from './robotPose';
 import { SosRenderableRoute } from './sosResponseRoute';
 import {
@@ -28,6 +34,12 @@ import {
   decodePngGrayscale,
   SlamAutoAlignResult,
 } from './slamMapAutoAlign';
+import {
+  computePresentationWallRotationDeg,
+  layoutPresentationRoomLabels,
+  rectifyPresentationFeatures,
+  RoomLabelLayout,
+} from './mapPresentationLayout';
 
 export interface MapRobotPose {
   robotId?: string;
@@ -327,12 +339,20 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
 
     // Góc xoay chuẩn từ bản vẽ presentation (nếu có) hoặc từ bộ nhận diện viền tường SLAM
     const docRotation = presentation?.document?.rotationDegrees;
-    const rotationDeg =
-      hasPresentation && typeof docRotation === 'number' && Number.isFinite(docRotation)
+    const baseDocRotation =
+      typeof docRotation === 'number' && Number.isFinite(docRotation)
         ? docRotation
-        : autoAlign
-        ? autoAlign.rotationDeg
-        : -20;
+        : autoAlign?.rotationDeg;
+    const rotationDeg = hasPresentation
+      ? computePresentationWallRotationDeg({
+          features: presentationFeatures,
+          resolution,
+          pixelHeight,
+          baseRotationDeg: baseDocRotation,
+        })
+      : autoAlign
+      ? autoAlign.rotationDeg
+      : -20;
     const rotationRad = (rotationDeg * Math.PI) / 180;
     const cosR = Math.cos(rotationRad);
     const sinR = Math.sin(rotationRad);
@@ -364,6 +384,13 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
       return uvToRotatedCenter(u, v);
     };
 
+    const rectifiedFeatures: MapPresentationFeature[] = hasPresentation
+      ? rectifyPresentationFeatures(presentationFeatures, (pt) => {
+          const { rx, ry } = presentationToRotatedCenter(pt);
+          return { x: rx, y: ry };
+        })
+      : [];
+
     // Khung bao từ bản vẽ presentation hoặc từ thuật toán nhận diện viền tường SLAM
     let xMin = hasPresentation ? Infinity : autoAlign ? autoAlign.xMin : -pixelWidth * 0.45;
     let xMax = hasPresentation ? -Infinity : autoAlign ? autoAlign.xMax : pixelWidth * 0.45;
@@ -378,10 +405,9 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
     };
 
     if (hasPresentation) {
-      presentationFeatures.forEach((f) => {
+      rectifiedFeatures.forEach((f) => {
         f.points?.forEach((pt) => {
-          const { rx, ry } = presentationToRotatedCenter(pt);
-          expandRotated(rx, ry, 10);
+          expandRotated(pt.x, pt.y, 10);
         });
       });
     }
@@ -459,8 +485,32 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
       yMax = pixelHeight * 0.42;
     }
 
+    if (hasPresentation) {
+      const spanX = Math.max(10, xMax - xMin);
+      const spanY = Math.max(10, yMax - yMin);
+      const padX = Math.max(12, spanX * 0.045);
+      const padY = Math.max(12, spanY * 0.055);
+      xMin -= padX;
+      xMax += padX;
+      yMin -= padY;
+      yMax += padY;
+    }
+
     const viewWidth = Math.max(10, xMax - xMin);
     const viewHeight = Math.max(10, yMax - yMin);
+
+    const viewFeatures: MapPresentationFeature[] = hasPresentation
+      ? rectifiedFeatures.map((feature) => ({
+          ...feature,
+          points: (feature.points || []).map((pt) => ({
+            x: pt.x - xMin,
+            y: pt.y - yMin,
+          })),
+        }))
+      : [];
+    const roomLabels: RoomLabelLayout[] = hasPresentation
+      ? layoutPresentationRoomLabels(viewFeatures, viewWidth, viewHeight)
+      : [];
 
     const toViewPixel = (point: MapPoint) => {
       const { rx, ry, rawU, rawV } = worldToRotatedCenter(point);
@@ -500,6 +550,8 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
       yMax,
       viewWidth,
       viewHeight,
+      viewFeatures,
+      roomLabels,
       toViewPixel,
       presentationToViewPixel,
       toViewHeadingRad,
@@ -549,12 +601,12 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
               filterMode === 'otto_dark'
                 ? '#0F172A'
                 : hasPresentation
-                ? presentation?.document?.backgroundColor || '#F8FAFC'
+                ? '#F1F5F9'
                 : '#CDCDCD',
           },
         ]}
       >
-        <View style={styles.gridBackground} />
+        {!hasPresentation && filterMode === 'raw' && <View style={styles.gridBackground} />}
 
         {!hasPresentation && !imageFailed && (
           <Image
@@ -601,7 +653,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
           width="100%"
           height="100%"
           viewBox={`0 0 ${viewWidth} ${viewHeight}`}
-          preserveAspectRatio="none"
+          preserveAspectRatio="xMidYMid meet"
           style={styles.fullSize}
         >
           <Defs>
@@ -689,131 +741,194 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
           )}
 
           {/* 0.5. Lớp bản đồ vector chuẩn kiến trúc từ GET /maps/{mapId}/presentation/published */}
-          {hasPresentation &&
-            presentationFeatures
-              .slice()
-              .sort((a, b) => {
-                const order: Record<string, number> = {
-                  CORRIDOR: 0,
-                  ROOM: 1,
-                  WALL: 2,
-                  DOOR: 3,
-                  LANDMARK: 4,
-                  LABEL: 5,
-                };
-                return (order[a.type] ?? 9) - (order[b.type] ?? 9);
-              })
-              .map((feature) => {
-                const pts = (feature.points || []).map(geometry.presentationToViewPixel);
-                if (pts.length === 0) return null;
-                const strokePx = Math.max(
-                  1.2,
-                  (Number(feature.lineWidthM) || 0.04) / geometry.resolution
-                );
-                const fontPx = Math.max(
-                  4.5,
-                  Math.min(11, (Number(feature.fontSizeM) || 0.11) / geometry.resolution)
-                );
-                const ptsStr = pts.map((p) => `${p.x},${p.y}`).join(' ');
-                const featureColor = feature.color || '#334155';
-                const isDark = filterMode === 'otto_dark';
+          {hasPresentation && (() => {
+            const isDark = filterMode === 'otto_dark';
+            const findFeatureEndpoint = (feature: MapPresentationFeature) =>
+              (feature.endpointId
+                ? visibleEndpoints.find((ep) => ep.endpointId === feature.endpointId)
+                : undefined) ||
+              (feature.roomId
+                ? visibleEndpoints.find((ep) => ep.roomId === feature.roomId)
+                : undefined);
 
-                if (feature.type === 'ROOM' || feature.type === 'CORRIDOR') {
-                  const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
-                  const cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
-                  const labelText = feature.label || feature.roomName || '';
-                  const fillColor =
-                    feature.type === 'CORRIDOR'
-                      ? isDark
-                        ? 'rgba(148, 163, 184, 0.16)'
-                        : 'rgba(226, 232, 240, 0.55)'
-                      : `${featureColor}${isDark ? '38' : '26'}`;
+            const areaFeatures = geometry.viewFeatures
+              .filter((f) => f.type === 'CORRIDOR' || f.type === 'ROOM')
+              .sort((a, b) => (a.type === 'CORRIDOR' ? 0 : 1) - (b.type === 'CORRIDOR' ? 0 : 1));
+            const structureFeatures = geometry.viewFeatures.filter(
+              (f) => f.type === 'WALL' || f.type === 'DOOR'
+            );
+            const markerFeatures = geometry.viewFeatures.filter(
+              (f) => f.type === 'LANDMARK' || f.type === 'LABEL'
+            );
+
+            return (
+              <G>
+                {/* Layer 1: Sàn hành lang (CORRIDOR) & các phòng (ROOM) */}
+                {areaFeatures.map((feature) => {
+                  const pts = feature.points || [];
+                  if (pts.length === 0) return null;
+                  const ptsStr = pts.map((p) => `${p.x},${p.y}`).join(' ');
+                  const strokePx = Math.max(
+                    1.1,
+                    (Number(feature.lineWidthM) || 0.04) / geometry.resolution
+                  );
+                  const featureColor = feature.color || '#334155';
+                  const isCorridor = feature.type === 'CORRIDOR';
+                  const fillColor = isCorridor
+                    ? isDark
+                      ? 'rgba(30, 41, 59, 0.72)'
+                      : '#F8FAFC'
+                    : `${featureColor}${isDark ? '38' : '24'}`;
+                  const strokeColor = isCorridor
+                    ? isDark
+                      ? 'rgba(148, 163, 184, 0.28)'
+                      : '#CBD5E1'
+                    : featureColor;
+                  const matchingEndpoint =
+                    feature.type === 'ROOM' ? findFeatureEndpoint(feature) : undefined;
+                  const isSelected =
+                    Boolean(selectedEndpointId) &&
+                    matchingEndpoint?.endpointId === selectedEndpointId;
+
                   return (
-                    <G key={feature.id}>
+                    <G
+                      key={`area-${feature.id}`}
+                      onPress={matchingEndpoint ? () => onSelectEndpoint(matchingEndpoint) : undefined}
+                    >
                       {pts.length >= 3 ? (
                         <Polygon
                           points={ptsStr}
                           fill={fillColor}
-                          stroke={featureColor}
-                          strokeWidth={Math.max(0.9, strokePx * 0.75)}
+                          stroke={isSelected ? '#2563EB' : strokeColor}
+                          strokeWidth={
+                            isSelected
+                              ? Math.max(1.8, strokePx * 1.15)
+                              : isCorridor
+                              ? Math.max(0.8, strokePx * 0.65)
+                              : Math.max(0.95, strokePx * 0.75)
+                          }
                           strokeLinejoin="round"
                         />
                       ) : (
                         <Polyline
                           points={ptsStr}
                           fill="none"
-                          stroke={featureColor}
+                          stroke={strokeColor}
                           strokeWidth={strokePx}
                           strokeLinecap="round"
                         />
                       )}
-                      {!!labelText && (
-                        <>
-                          <SvgText
-                            x={cx}
-                            y={cy + fontPx * 0.35}
-                            fontSize={fontPx}
-                            fontWeight="700"
-                            fill="none"
-                            stroke={isDark ? 'rgba(15, 23, 42, 0.9)' : 'rgba(255, 255, 255, 0.92)'}
-                            strokeWidth={1.6}
-                            textAnchor="middle"
-                          >
-                            {labelText}
-                          </SvgText>
-                          <SvgText
-                            x={cx}
-                            y={cy + fontPx * 0.35}
-                            fontSize={fontPx}
-                            fontWeight="700"
-                            fill={isDark ? '#F8FAFC' : '#0F172A'}
-                            textAnchor="middle"
-                          >
-                            {labelText}
-                          </SvgText>
-                        </>
-                      )}
                     </G>
                   );
-                }
+                })}
 
-                if (feature.type === 'WALL' || feature.type === 'DOOR') {
+                {/* Layer 2: Tường kiến trúc (WALL) & cửa (DOOR) */}
+                {structureFeatures.map((feature) => {
+                  const pts = feature.points || [];
+                  if (pts.length < 2) return null;
+                  const ptsStr = pts.map((p) => `${p.x},${p.y}`).join(' ');
+                  const strokePx = Math.max(
+                    1.2,
+                    (Number(feature.lineWidthM) || 0.04) / geometry.resolution
+                  );
+                  const isDoor = feature.type === 'DOOR';
+                  const wallStroke = isDark ? '#CBD5E1' : '#1E293B';
+                  const doorStroke = feature.color || '#0284C7';
                   return (
                     <Polyline
-                      key={feature.id}
+                      key={`struct-${feature.id}`}
                       points={ptsStr}
                       fill="none"
-                      stroke={isDark && featureColor === '#334155' ? '#CBD5E1' : featureColor}
-                      strokeWidth={feature.type === 'DOOR' ? strokePx * 1.15 : strokePx}
-                      strokeDasharray={feature.type === 'DOOR' ? '3,2' : undefined}
+                      stroke={isDoor ? doorStroke : wallStroke}
+                      strokeWidth={isDoor ? strokePx * 1.15 : strokePx}
+                      strokeDasharray={isDoor ? '3,2' : undefined}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                     />
                   );
-                }
+                })}
 
-                const pt0 = pts[0];
-                const labelText = feature.label || feature.endpointName || '';
-                return (
-                  <G key={feature.id}>
-                    {feature.type === 'LANDMARK' && (
-                      <Circle cx={pt0.x} cy={pt0.y} r={2.5} fill={featureColor} />
-                    )}
-                    {!!labelText && (
-                      <SvgText
-                        x={pt0.x}
-                        y={pt0.y - 3.5}
-                        fontSize={fontPx}
-                        fontWeight="600"
-                        fill={isDark ? '#E2E8F0' : featureColor}
-                        textAnchor="middle"
-                      >
-                        {labelText}
-                      </SvgText>
-                    )}
-                  </G>
-                );
-              })}
+                {/* Layer 3: Điểm mốc (LANDMARK) & nhãn độc lập (LABEL) */}
+                {markerFeatures.map((feature) => {
+                  const pts = feature.points || [];
+                  if (pts.length === 0) return null;
+                  const pt0 = pts[0];
+                  const fontPx = Math.max(
+                    4.2,
+                    Math.min(10, (Number(feature.fontSizeM) || 0.11) / geometry.resolution)
+                  );
+                  const featureColor = feature.color || '#334155';
+                  const labelText = feature.label || feature.endpointName || '';
+                  return (
+                    <G key={`marker-${feature.id}`}>
+                      {feature.type === 'LANDMARK' && (
+                        <Circle cx={pt0.x} cy={pt0.y} r={2.5} fill={featureColor} />
+                      )}
+                      {!!labelText && (
+                        <SvgText
+                          x={pt0.x}
+                          y={pt0.y - 3.5}
+                          fontSize={fontPx}
+                          fontWeight="600"
+                          fill={isDark ? '#E2E8F0' : featureColor}
+                          textAnchor="middle"
+                        >
+                          {labelText}
+                        </SvgText>
+                      )}
+                    </G>
+                  );
+                })}
+
+                {/* Layer 4: Nhãn tên phòng chuyên dụng nằm trên cùng, chia dòng & tránh đè */}
+                {geometry.roomLabels.map((label) => {
+                  const matchingEndpoint =
+                    (label.endpointId
+                      ? visibleEndpoints.find((ep) => ep.endpointId === label.endpointId)
+                      : undefined) ||
+                    (label.roomId
+                      ? visibleEndpoints.find((ep) => ep.roomId === label.roomId)
+                      : undefined);
+                  const firstLineCenterY =
+                    label.cy - ((label.lines.length - 1) * label.lineHeight) * 0.5;
+                  const cornerRadius = Math.min(3.2, label.plateHeight * 0.28);
+
+                  return (
+                    <G
+                      key={`room-label-${label.featureId}`}
+                      onPress={matchingEndpoint ? () => onSelectEndpoint(matchingEndpoint) : undefined}
+                    >
+                      <Rect
+                        x={label.plateX}
+                        y={label.plateY}
+                        width={label.plateWidth}
+                        height={label.plateHeight}
+                        rx={cornerRadius}
+                        fill={isDark ? 'rgba(15, 23, 42, 0.84)' : 'rgba(255, 255, 255, 0.88)'}
+                        stroke={
+                          isDark ? 'rgba(148, 163, 184, 0.35)' : 'rgba(15, 23, 42, 0.12)'
+                        }
+                        strokeWidth={0.45}
+                      />
+                      {label.lines.map((lineText, idx) => (
+                        <SvgText
+                          key={`${label.featureId}-line-${idx}`}
+                          x={label.cx}
+                          y={firstLineCenterY + idx * label.lineHeight + label.fontSize * 0.34}
+                          fontSize={label.fontSize}
+                          fontWeight="700"
+                          fill={isDark ? '#F8FAFC' : '#0F172A'}
+                          textAnchor="middle"
+                        >
+                          {lineText}
+                        </SvgText>
+                      ))}
+                    </G>
+                  );
+                })}
+              </G>
+            );
+          })()}
 
           {/* 1. Vẽ các phân khu Traffic Control (Zones) theo chuẩn OTTO Fleet Manager */}
           {visibleZones.map(({ zone, points }) => {
@@ -1312,40 +1427,6 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
           })()}
         </Svg>
 
-        {/* HUD 1 (Góc dưới trái): Hệ trục tọa độ 0°/90° & Tọa độ mét chuẩn OTTO Fleet Manager */}
-        <View style={styles.ottoAxisHud} pointerEvents="none">
-          <Svg width={28} height={28} viewBox="0 0 28 28">
-            <Line x1="14" y1="23" x2="14" y2="5" stroke="#94A3B8" strokeWidth="1.2" />
-            <Polygon points="14,3 11.8,7 16.2,7" fill="#E2E8F0" />
-            <Line x1="5" y1="14" x2="23" y2="14" stroke="#94A3B8" strokeWidth="1.2" />
-            <Polygon points="25,14 21,11.8 21,16.2" fill="#E2E8F0" />
-            <Circle cx="14" cy="14" r="1.8" fill="#38BDF8" />
-            <SvgText x="14" y="2.8" fontSize="4.2" fill="#CBD5E1" textAnchor="middle">
-              0°
-            </SvgText>
-          </Svg>
-          <View style={styles.ottoAxisTextCol}>
-            <Text style={styles.ottoAxisCoordText}>
-              x: {validRobotPose ? `${validRobotPose.xM.toFixed(2)} m` : '-- m'}
-            </Text>
-            <Text style={styles.ottoAxisCoordText}>
-              y: {validRobotPose ? `${validRobotPose.yM.toFixed(2)} m` : '-- m'}
-            </Text>
-          </View>
-        </View>
-
-        {/* HUD 2 (Chính giữa dưới): Nhãn khóa phiên bản Live Map chuẩn OTTO Fleet Manager */}
-        <View style={styles.ottoLivePillWrap} pointerEvents="none">
-          <View style={styles.ottoLivePill}>
-            <View style={styles.ottoLiveLockIcon}>
-              <Lock size={9} color="#052E16" strokeWidth={2.8} />
-            </View>
-            <Text style={styles.ottoLivePillText} numberOfLines={1}>
-              Live {'>'} v{map.versionNo || 1}: {map.mapName || 'final_o_truong'}
-            </Text>
-          </View>
-        </View>
-
         {/* HUD 3 (Góc trên phải): Nút chuyển chế độ Filter lớp bản đồ */}
         <TouchableOpacity
           style={styles.ottoFilterBtn}
@@ -1378,69 +1459,45 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
         )}
       </View>
 
-      {/* Thanh chú thích Traffic Control chuẩn OTTO Fleet Manager */}
-      <View style={styles.legendBar}>
-        <View style={styles.legendRow}>
-          <View style={styles.legendItem}>
-            <View style={[styles.legendDot, { backgroundColor: '#0284C7' }]} />
-            <Text style={styles.legendLabel}>Speed Limit Zone</Text>
-          </View>
-          <View style={styles.legendItem}>
-            <View style={[styles.legendDot, { backgroundColor: '#EF4444' }]} />
-            <Text style={styles.legendLabel}>Exclusion Zone</Text>
-          </View>
-          {validSosRoute && (
-            <>
-              {validSosRoute.points.length >= 2 && (
-                <View style={styles.legendItem}>
-                  <View style={[styles.legendDot, { backgroundColor: '#EA580C' }]} />
-                  <Text style={styles.legendLabel}>Tuyến đi bộ SOS</Text>
-                </View>
-              )}
-              {!validSosRoute.isPreviewOnly && validSosRoute.origin && (
-                <View style={styles.legendItem}>
-                  <View style={[styles.legendDot, { backgroundColor: '#059669' }]} />
-                  <Text style={styles.legendLabel}>Phòng trực SOS</Text>
-                </View>
-              )}
-              {validSosRoute.robotObservationLocation && (
-                <View style={styles.legendItem}>
-                  <View style={[styles.legendDot, { backgroundColor: '#D97706' }]} />
-                  <Text style={styles.legendLabel}>Robot lúc quan sát</Text>
-                </View>
-              )}
-              {(validSosRoute.patientLocation ||
-                String(validSosRoute.destinationBasis || '').toUpperCase() !== 'ROBOT_VIEWPOINT') && (
-                <View style={styles.legendItem}>
-                  <View style={[styles.legendDot, { backgroundColor: '#DC2626' }]} />
-                  <Text style={styles.legendLabel}>
-                    {validSosRoute.patientLocation ? 'Vị trí người té ngã' : 'Vị trí SOS'}
-                  </Text>
-                </View>
-              )}
-            </>
-          )}
-          <View style={styles.legendItem}>
-            <View
-              style={[
-                styles.legendDot,
-                {
-                  backgroundColor: validRobotPose
-                    ? isPoseLive
-                      ? '#10B981'
-                      : '#64748B'
-                    : '#94A3B8',
-                },
-              ]}
-            />
-            <Text style={styles.legendLabel}>
-              {validRobotPose
-                ? `AMR (${validRobotPose.xM.toFixed(2)}m, ${validRobotPose.yM.toFixed(2)}m · ${Math.round((validRobotPose.yawRad * 180) / Math.PI)}°)`
-                : 'AMR: Chờ định vị AMCL'}
-            </Text>
+      {/* Thanh chú thích tuyến SOS (chỉ hiện khi có tuyến SOS hợp lệ) */}
+      {validSosRoute &&
+        (validSosRoute.points.length >= 2 ||
+          (!validSosRoute.isPreviewOnly && validSosRoute.origin) ||
+          Boolean(validSosRoute.robotObservationLocation) ||
+          Boolean(validSosRoute.patientLocation) ||
+          String(validSosRoute.destinationBasis || '').toUpperCase() !== 'ROBOT_VIEWPOINT') && (
+        <View style={styles.legendBar}>
+          <View style={styles.legendRow}>
+            {validSosRoute.points.length >= 2 && (
+              <View style={styles.legendItem}>
+                <View style={[styles.legendDot, { backgroundColor: '#EA580C' }]} />
+                <Text style={styles.legendLabel}>Tuyến đi bộ SOS</Text>
+              </View>
+            )}
+            {!validSosRoute.isPreviewOnly && validSosRoute.origin && (
+              <View style={styles.legendItem}>
+                <View style={[styles.legendDot, { backgroundColor: '#059669' }]} />
+                <Text style={styles.legendLabel}>Phòng trực SOS</Text>
+              </View>
+            )}
+            {validSosRoute.robotObservationLocation && (
+              <View style={styles.legendItem}>
+                <View style={[styles.legendDot, { backgroundColor: '#D97706' }]} />
+                <Text style={styles.legendLabel}>Robot lúc quan sát</Text>
+              </View>
+            )}
+            {(validSosRoute.patientLocation ||
+              String(validSosRoute.destinationBasis || '').toUpperCase() !== 'ROBOT_VIEWPOINT') && (
+              <View style={styles.legendItem}>
+                <View style={[styles.legendDot, { backgroundColor: '#DC2626' }]} />
+                <Text style={styles.legendLabel}>
+                  {validSosRoute.patientLocation ? 'Vị trí người té ngã' : 'Vị trí SOS'}
+                </Text>
+              </View>
+            )}
           </View>
         </View>
-      </View>
+      )}
     </View>
   );
 };
@@ -1483,60 +1540,6 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     backgroundColor: '#CDCDCD',
-  },
-  ottoAxisHud: {
-    position: 'absolute',
-    left: 8,
-    bottom: 8,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 7,
-    paddingVertical: 5,
-    borderRadius: 6,
-    backgroundColor: 'rgba(15, 23, 42, 0.88)',
-    borderWidth: 1,
-    borderColor: 'rgba(148, 163, 184, 0.28)',
-  },
-  ottoAxisTextCol: {
-    justifyContent: 'center',
-  },
-  ottoAxisCoordText: {
-    color: '#E2E8F0',
-    fontSize: 9,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
-  },
-  ottoLivePillWrap: {
-    position: 'absolute',
-    bottom: 8,
-    left: 0,
-    right: 0,
-    alignItems: 'center',
-  },
-  ottoLivePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 999,
-    backgroundColor: 'rgba(15, 23, 42, 0.90)',
-    borderWidth: 1.2,
-    borderColor: '#10B981',
-  },
-  ottoLiveLockIcon: {
-    width: 15,
-    height: 15,
-    borderRadius: 7.5,
-    backgroundColor: '#10B981',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  ottoLivePillText: {
-    color: '#F8FAFC',
-    fontSize: 9.5,
-    fontWeight: '700',
   },
   ottoFilterBtn: {
     position: 'absolute',

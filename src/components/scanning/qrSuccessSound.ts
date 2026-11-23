@@ -94,27 +94,33 @@ export const QR_SUCCESS_AUDIO_HTML = `<!doctype html>
         try {
           if (!AudioCtx) return false;
           sharedCtx = sharedCtx || new AudioCtx();
+          var scheduleNotes = function () {
+            try {
+              var now = sharedCtx.currentTime;
+              var notes = [
+                { freq: 880, start: 0, dur: 0.16, peak: 0.28 },
+                { freq: 1318.5, start: 0.095, dur: 0.34, peak: 0.36 }
+              ];
+              for (var i = 0; i < notes.length; i += 1) {
+                var n = notes[i];
+                var osc = sharedCtx.createOscillator();
+                var gain = sharedCtx.createGain();
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(n.freq, now + n.start);
+                gain.gain.setValueAtTime(0.0001, now + n.start);
+                gain.gain.exponentialRampToValueAtTime(n.peak, now + n.start + 0.006);
+                gain.gain.exponentialRampToValueAtTime(0.0001, now + n.start + n.dur);
+                osc.connect(gain);
+                gain.connect(sharedCtx.destination);
+                osc.start(now + n.start);
+                osc.stop(now + n.start + n.dur + 0.02);
+              }
+            } catch (e) {}
+          };
           if (sharedCtx.state === 'suspended' && typeof sharedCtx.resume === 'function') {
-            sharedCtx.resume().catch(function () {});
-          }
-          var now = sharedCtx.currentTime;
-          var notes = [
-            { freq: 880, start: 0, dur: 0.16, peak: 0.28 },
-            { freq: 1318.5, start: 0.095, dur: 0.34, peak: 0.36 }
-          ];
-          for (var i = 0; i < notes.length; i += 1) {
-            var n = notes[i];
-            var osc = sharedCtx.createOscillator();
-            var gain = sharedCtx.createGain();
-            osc.type = 'sine';
-            osc.frequency.setValueAtTime(n.freq, now + n.start);
-            gain.gain.setValueAtTime(0.0001, now + n.start);
-            gain.gain.exponentialRampToValueAtTime(n.peak, now + n.start + 0.006);
-            gain.gain.exponentialRampToValueAtTime(0.0001, now + n.start + n.dur);
-            osc.connect(gain);
-            gain.connect(sharedCtx.destination);
-            osc.start(now + n.start);
-            osc.stop(now + n.start + n.dur + 0.02);
+            sharedCtx.resume().then(scheduleNotes).catch(scheduleNotes);
+          } else {
+            scheduleNotes();
           }
           return true;
         } catch (e) {
@@ -125,6 +131,8 @@ export const QR_SUCCESS_AUDIO_HTML = `<!doctype html>
       window.playQrSuccessChime = function () {
         try {
           if (audioEl && typeof audioEl.play === 'function') {
+            audioEl.volume = 1;
+            audioEl.muted = false;
             audioEl.currentTime = 0;
             var p = audioEl.play();
             if (p && typeof p.catch === 'function') {

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Platform } from 'react-native';
 import {
   createBottomTabNavigator,
@@ -11,6 +11,11 @@ import { MissionScreen } from '../screens/main/MissionScreen';
 import { AlertScreen } from '../screens/main/AlertScreen';
 import { IncidentScreen } from '../screens/main/IncidentScreen';
 import { ShiftScreen } from '../screens/main/ShiftScreen';
+import { DeliveryNotificationMonitor } from '../components/delivery/DeliveryNotificationMonitor';
+import { useAuthStore } from '../store/useAuthStore';
+import { useStaffProfileStore } from '../store/useStaffProfileStore';
+import { useSosDutyStore } from '../store/useSosDutyStore';
+import { evaluateStaffSosDutyAccess } from '../screens/main/staffSosDuty';
 import { Colors, Shadows, BorderRadius, Spacing } from '../constants/theme';
 import {
   Map as MapIcon,
@@ -121,13 +126,33 @@ function ModernPillTabBar({ state, descriptors, navigation }: BottomTabBarProps)
 }
 
 export function MainNavigator() {
+  const token = useAuthStore((s) => s.token);
+  const user = useAuthStore((s) => s.user);
+  const staffMe = useStaffProfileStore((s) => s.staffMe);
+  const shifts = useStaffProfileStore((s) => s.shifts);
+  const rooms = useSosDutyStore((s) => s.rooms);
+
+  useEffect(() => {
+    if (!token) return;
+    void useStaffProfileStore.getState().ensureLoaded(false);
+    void useSosDutyStore.getState().ensureRoomsLoaded(false);
+  }, [token, user?.accountId]);
+
+  const sosDuty = useMemo(
+    () => evaluateStaffSosDutyAccess({ user, staffMe, shifts, rooms }),
+    [user, staffMe, shifts, rooms]
+  );
+
   return (
-    <Tab.Navigator
-      tabBar={(props) => <ModernPillTabBar {...props} />}
-      screenOptions={{
-        headerShown: false,
-      }}
-    >
+    <>
+      <DeliveryNotificationMonitor />
+      <Tab.Navigator
+        detachInactiveScreens={false}
+        tabBar={(props) => <ModernPillTabBar {...props} />}
+        screenOptions={{
+          headerShown: false,
+        }}
+      >
       <Tab.Screen
         name="Home"
         component={MapScreen}
@@ -146,8 +171,9 @@ export function MainNavigator() {
         name="Favorites"
         component={AlertScreen}
         options={{
-          tabBarLabel: 'Cảnh báo',
-          // Bỏ hardcode tabBarBadge: 2 không có thật
+          tabBarLabel: sosDuty.isSosDuty ? 'Cảnh báo' : 'Thông báo',
+          // Luôn mount AlertScreen ngay khi vào MainTabs (tab Bản đồ) để watchdog SOS chạy tức thì khi là Staff SOS
+          lazy: false,
         }}
       />
       <Tab.Screen
@@ -165,6 +191,7 @@ export function MainNavigator() {
         }}
       />
     </Tab.Navigator>
+    </>
   );
 }
 

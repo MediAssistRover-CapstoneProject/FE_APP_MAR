@@ -59,7 +59,11 @@ import {
   SosRouteRequestGuard,
   SosRouteViewState,
 } from '../../components/map/sosResponseRoute';
-import { buildSosScopeKey } from './sosDecision';
+import {
+  buildSosScopeKey,
+  buildSosUserScopeKey,
+  selectSosMapIncidentApiPlan,
+} from './sosDecision';
 import { MainTabParamList } from '../../types/navigation';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useSosContextStore } from '../../store/useSosContextStore';
@@ -270,6 +274,15 @@ export const MapScreen: React.FC = () => {
   const sosRouteInvalidationCounter = useSosContextStore((state) =>
     focusedSosScopeKey ? state.routeInvalidationCounterByScope[focusedSosScopeKey] || 0 : 0
   );
+  const activeUserScopeKey = buildSosUserScopeKey({
+    serverUrl: currentServerUrl,
+    accountId: currentAccountKey,
+  });
+  const activeSosIncident = useSosContextStore(
+    (state) => state.activeIncidentByUserScope[activeUserScopeKey] || null
+  );
+  const setActiveSosIncident = useSosContextStore((state) => state.setActiveSosIncident);
+  const clearActiveSosIncident = useSosContextStore((state) => state.clearActiveSosIncident);
 
   const handleSelectBackendEndpoint = useCallback((endpoint: EndpointResponse) => {
     setSelectedEndpointId(endpoint.endpointId);
@@ -621,16 +634,62 @@ export const MapScreen: React.FC = () => {
     setSosRouteState({ kind: 'LOADING', incidentId });
 
     try {
-      let response;
-      try {
-        response = await incidentApi.getSosResponseRoute(incidentId);
-      } catch (routeErr: any) {
-        if (routeErr?.status === 422) {
-          response = await incidentApi.getIncidentLocation(incidentId);
-        } else {
-          throw routeErr;
-        }
+      const liveIncident = await incidentApi.getIncidentDetail(incidentId).catch(() => null);
+      if (!isStillValid()) return;
+
+      if (liveIncident) {
+        setActiveSosIncident(
+          {
+            incidentId: liveIncident.incidentId,
+            incidentType: liveIncident.incidentType,
+            status: liveIncident.status,
+            mapId: liveIncident.mapId,
+          },
+          serverAtStart,
+          accountAtStart
+        );
       }
+
+      const storedActive = useSosContextStore
+        .getState()
+        .getActiveSosIncident(serverAtStart, accountAtStart);
+      const apiPlan = selectSosMapIncidentApiPlan({
+        incidentId,
+        incident:
+          liveIncident ||
+          (storedActive?.incidentId === incidentId
+            ? {
+                incidentId,
+                incidentType: storedActive.incidentType || undefined,
+                status: (storedActive.status as any) || undefined,
+              }
+            : null),
+        fallbackKind: storedActive?.incidentId === incidentId ? storedActive.alertKind : null,
+      });
+
+      if (apiPlan.action === 'CLEAR_TERMINAL') {
+        clearActiveSosIncident(incidentId, serverAtStart, accountAtStart);
+        setFocusedSosIncidentId((cur) => (cur === incidentId ? null : cur));
+        setSosRouteState({ kind: 'IDLE' });
+        return;
+      }
+
+      if (apiPlan.action === 'AWAITING_SOS_CONFIRMATION') {
+        setSosRouteState({
+          kind: 'UNAVAILABLE',
+          incidentId,
+          rawStatus: 'AWAITING_CONFIRMATION',
+          reason: apiPlan.reason,
+          mapId: liveIncident?.mapId ?? null,
+          fallbackLocations: null,
+        });
+        return;
+      }
+
+      const response =
+        apiPlan.action === 'FETCH_FALL_LOCATION_PREVIEW'
+          ? await incidentApi.getIncidentLocation(incidentId)
+          : await incidentApi.getSosResponseRoute(incidentId);
       if (!isStillValid()) return;
 
       const parsed = parseSosResponseRoute(incidentId, response);
@@ -763,7 +822,7 @@ export const MapScreen: React.FC = () => {
         message: err?.message || 'Không thể tải tuyến đường đến SOS từ máy chủ.',
       });
     }
-  }, []);
+  }, [setActiveSosIncident, clearActiveSosIncident]);
 
   // Xóa tuyến & hủy request cũ khi đổi tài khoản hoặc server
   const lastAuthScopeRef = useRef<string>(`${currentServerUrl}::${currentAccountKey || ''}`);
@@ -777,7 +836,7 @@ export const MapScreen: React.FC = () => {
     }
   }, [currentServerUrl, currentAccountKey]);
 
-  // Xóa tuyến ngay nếu sự cố bị đánh dấu Báo nhầm (FALSE_ALARM)
+  // Xóa tuyến ngay nếu sự cố bị đánh dấu Báo nhầm (FALSE_ALARM) hoặc đã kết thúc
   useEffect(() => {
     if (sosRouteInvalidationCounter > 0 && focusedSosIncidentId) {
       sosRequestGuardRef.current.invalidate();
@@ -786,7 +845,7 @@ export const MapScreen: React.FC = () => {
     }
   }, [sosRouteInvalidationCounter, focusedSosIncidentId]);
 
-  // Nhận điều hướng từ nút "Xem đường đến SOS" bên AlertScreen
+  // Nhận điều hướng từ nút "Xem đường đến SOS" / "Xem vị trí trên bản đồ" bên AlertScreen
   useEffect(() => {
     const incId = route.params?.focusSosIncidentId;
     if (incId) {
@@ -795,6 +854,41 @@ export const MapScreen: React.FC = () => {
     }
   }, [route.params?.focusSosIncidentId, route.params?.sosRequestNonce]);
 
+  // Khi Staff bấm trực tiếp tab Bản đồ sau khi đã xác nhận SOS/Té ngã ở AlertScreen,
+  // tự đồng bộ sự cố đang xử lý của chính Staff đó và tải tuyến/ghim tương ứng.
+  const prevMapFocusedRef = useRef<boolean>(false);
+  const lastActiveSyncSigRef = useRef<string>('');
+  useEffect(() => {
+    const justFocused = isFocused && !prevMapFocusedRef.current;
+    prevMapFocusedRef.current = isFocused;
+
+    const activeId = activeSosIncident?.incidentId || '';
+    const activeSig = activeId
+      ? `${activeId}::${activeSosIncident?.status || ''}::${activeSosIncident?.confirmedAt || 0}`
+      : '';
+
+    if (isFocused && activeId) {
+      if (focusedSosIncidentId !== activeId) {
+        setFocusedSosIncidentId(activeId);
+      }
+      if (justFocused || lastActiveSyncSigRef.current !== activeSig) {
+        lastActiveSyncSigRef.current = activeSig;
+        setSosRouteReloadTick((t) => t + 1);
+      }
+    } else if (!activeId) {
+      lastActiveSyncSigRef.current = '';
+      if (justFocused && focusedSosIncidentId) {
+        setSosRouteReloadTick((t) => t + 1);
+      }
+    }
+  }, [
+    isFocused,
+    activeSosIncident?.incidentId,
+    activeSosIncident?.status,
+    activeSosIncident?.confirmedAt,
+    focusedSosIncidentId,
+  ]);
+
   useEffect(() => {
     if (!focusedSosIncidentId) return;
     void loadSosRouteForIncident(focusedSosIncidentId);
@@ -802,9 +896,12 @@ export const MapScreen: React.FC = () => {
 
   const handleCloseSosRoute = useCallback(() => {
     sosRequestGuardRef.current.invalidate();
+    if (focusedSosIncidentId) {
+      clearActiveSosIncident(focusedSosIncidentId, currentServerUrl, currentAccountKey);
+    }
     setFocusedSosIncidentId(null);
     setSosRouteState({ kind: 'IDLE' });
-  }, []);
+  }, [focusedSosIncidentId, clearActiveSosIncident, currentServerUrl, currentAccountKey]);
 
   const fetchDeliveryQueue = useCallback(async () => {
     setIsLoadingQueue(true);

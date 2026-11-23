@@ -152,6 +152,16 @@ export function normalizeScopePart(value?: string | null): string {
   return (value || '').trim();
 }
 
+export function buildSosUserScopeKey(params: {
+  serverUrl?: string | null;
+  accountId?: string | null;
+}): string {
+  return [
+    normalizeScopePart(params.serverUrl) || 'default-server',
+    normalizeScopePart(params.accountId) || 'anonymous',
+  ].join('::');
+}
+
 export function buildSosScopeKey(params: {
   serverUrl?: string | null;
   accountId?: string | null;
@@ -371,6 +381,15 @@ export function classifyCameraMonitorOpenError(
     return 'Robot đang có phiên media khác đang mở (409 ROBOT_MEDIA_SESSION_ALREADY_OPEN). Vui lòng thử lại sau.';
   }
 
+  if (upper.includes('MEDIA_CAMERA_CONNECTING')) {
+    return 'Robot đang kết nối camera trực tiếp với máy chủ. Vui lòng bấm Thử lại sau vài giây.';
+  }
+  if (upper.includes('MEDIA_WAITING_FOR_STAFF')) {
+    return 'Phiên xem camera cần được xác nhận tiếp nhận trước khi cấp vé xem. Vui lòng bấm Thử lại.';
+  }
+  if (upper.includes('MEDIA_OBSERVERS_REQUIRE_MONITOR')) {
+    return 'Phiên hiện tại đang ở chế độ đàm thoại ASSIST, không thể mở ở chế độ chỉ xem camera.';
+  }
   if (upper.includes('MEDIA_DEVICE_NOT_CONNECTED')) {
     return 'Robot chưa kết nối kênh truyền media (SSE) với máy chủ. Kiểm tra kết nối Pi/Robot rồi bấm Thử lại.';
   }
@@ -419,7 +438,9 @@ export async function reconcileMediaSessionEnd(params: {
     };
   }
 
-  const targetSessionId = (event.sessionId || activeContext.sessionId || '').trim();
+  const eventSessionId = normalizeScopePart(event.sessionId || event.backendSession?.sessionId);
+  const activeSessionId = normalizeScopePart(activeContext.sessionId);
+  const targetSessionId = eventSessionId || activeSessionId;
   if (!targetSessionId) {
     return {
       kind: 'CONTEXT_MISMATCH',
@@ -428,10 +449,10 @@ export async function reconcileMediaSessionEnd(params: {
     };
   }
 
-  if (activeContext.sessionId && event.sessionId && activeContext.sessionId !== event.sessionId) {
+  if (activeSessionId && eventSessionId && activeSessionId !== eventSessionId) {
     return {
       kind: 'CONTEXT_MISMATCH',
-      message: 'Sự kiện kết thúc không khớp phiên đàm thoại hiện tại.',
+      message: `Phiên media kết thúc (${eventSessionId}) không khớp với phiên đang mở (${activeSessionId}).`,
       confirmCalled: false,
     };
   }
@@ -1582,4 +1603,181 @@ export async function submitSosCompleteDecision(params: {
   } finally {
     inFlightIncidentIds.delete(incidentId);
   }
+}
+
+export type FallConfirmationActionMode =
+  | 'CONFIRM_NOW'
+  | 'OPEN_CAMERA_TO_CONFIRM'
+  | 'REOPEN_CAMERA_TO_CONFIRM'
+  | 'ALREADY_CONFIRMED'
+  | 'TERMINAL'
+  | 'FORBIDDEN';
+
+export interface FallConfirmationActionState {
+  mode: FallConfirmationActionMode;
+  canSubmitConfirmDirectly: boolean;
+  requiresCameraReopen: boolean;
+  primaryActionLabel: string;
+  helperMessage: string | null;
+}
+
+/**
+ * Xác định chính xác thao tác xác nhận khả dụng cho Staff theo đúng hợp đồng BE:
+ * - AI_SUSPECTED_FALL ở OPEN/ACKNOWLEDGED: lần xác nhận đầu tiên BẮT BUỘC phải có phiên MONITOR ACTIVE.
+ *   Nếu Staff đang xem camera -> cho bấm "Xác nhận sự cố" trực tiếp.
+ *   Nếu Staff đã kết thúc xem (để mở bản đồ v.v.) -> phải cho "Mở lại camera để xác nhận".
+ * - BUTTON_SOS / GESTURE_SOS: cho xác nhận thật trực tiếp sau cuộc gọi/xem camera.
+ */
+export function getFallConfirmationActionState(params: {
+  alertKind: EmergencyAlertKind;
+  incident?: Pick<IncidentResponse, 'incidentId' | 'incidentType' | 'status'> | null;
+  isViewingActiveMonitorForIncident: boolean;
+  hasCompletedCameraView: boolean;
+  decisionPermission?: SosDecisionPermission | null;
+}): FallConfirmationActionState {
+  const statusUpper = normalizeScopePart(params.incident?.status).toUpperCase();
+  const typeUpper = normalizeScopePart(params.incident?.incidentType).toUpperCase();
+
+  if (isTerminalIncidentStatus(statusUpper)) {
+    return {
+      mode: 'TERMINAL',
+      canSubmitConfirmDirectly: false,
+      requiresCameraReopen: false,
+      primaryActionLabel: 'Sự cố đã kết thúc',
+      helperMessage: null,
+    };
+  }
+
+  if (statusUpper === 'IN_PROGRESS') {
+    return {
+      mode: 'ALREADY_CONFIRMED',
+      canSubmitConfirmDirectly: false,
+      requiresCameraReopen: false,
+      primaryActionLabel: 'Đã xác nhận sự cố',
+      helperMessage: null,
+    };
+  }
+
+  if (params.decisionPermission && !params.decisionPermission.allowed) {
+    return {
+      mode: 'FORBIDDEN',
+      canSubmitConfirmDirectly: false,
+      requiresCameraReopen: false,
+      primaryActionLabel: 'Không có quyền xác nhận',
+      helperMessage: params.decisionPermission.reason || null,
+    };
+  }
+
+  const isFall = typeUpper === 'AI_SUSPECTED_FALL' || (!typeUpper && params.alertKind === 'AUTO_FALL') || params.alertKind === 'AUTO_FALL';
+  if (isFall) {
+    if (params.isViewingActiveMonitorForIncident) {
+      return {
+        mode: 'CONFIRM_NOW',
+        canSubmitConfirmDirectly: true,
+        requiresCameraReopen: false,
+        primaryActionLabel: 'Xác nhận sự cố',
+        helperMessage: null,
+      };
+    }
+
+    if (params.hasCompletedCameraView) {
+      return {
+        mode: 'REOPEN_CAMERA_TO_CONFIRM',
+        canSubmitConfirmDirectly: false,
+        requiresCameraReopen: true,
+        primaryActionLabel: 'Mở lại camera để xác nhận',
+        helperMessage:
+          'Bạn đã kết thúc xem camera trước đó. Để xác nhận sự cố té ngã là thật lần đầu, hệ thống yêu cầu phiên camera trực tiếp đang mở — hãy bấm "Mở lại camera để xác nhận" hoặc chọn "Báo nhầm".',
+      };
+    }
+
+    return {
+      mode: 'OPEN_CAMERA_TO_CONFIRM',
+      canSubmitConfirmDirectly: false,
+      requiresCameraReopen: true,
+      primaryActionLabel: 'Xem camera để xác nhận',
+      helperMessage:
+        'Bấm "Xem camera robot" (chỉ nhận hình ảnh, không âm thanh) rồi bấm "Xác nhận sự cố" hoặc "Báo nhầm" ngay khi đang xem camera.',
+    };
+  }
+
+  return {
+    mode: 'CONFIRM_NOW',
+    canSubmitConfirmDirectly: true,
+    requiresCameraReopen: false,
+    primaryActionLabel: params.alertKind === 'BUTTON_SOS' ? 'Xác nhận SOS thật' : 'Xác nhận sự cố',
+    helperMessage: null,
+  };
+}
+
+export type SosMapIncidentApiPlan =
+  | { action: 'CLEAR_TERMINAL'; incidentId: string; status: string; reason: string }
+  | { action: 'FETCH_RESPONSE_ROUTE'; incidentId: string }
+  | { action: 'FETCH_FALL_LOCATION_PREVIEW'; incidentId: string }
+  | { action: 'AWAITING_SOS_CONFIRMATION'; incidentId: string; status: string; reason: string };
+
+/**
+ * Chọn endpoint Bản đồ theo đúng loại sự cố và trạng thái trên máy chủ:
+ * - Terminal (RESOLVED, CLOSED, FALSE_ALARM): gỡ tuyến & ghim ngay.
+ * - IN_PROGRESS: luôn gọi GET /response-route (tuyệt đối không fallback sang /location khi lỗi).
+ * - OPEN / ACKNOWLEDGED + AI_SUSPECTED_FALL: gọi GET /location (PREVIEW ghim té ngã, không vẽ tuyến).
+ * - OPEN / ACKNOWLEDGED + SOS bấm nút / GESTURE_SOS: chưa gọi /response-route, báo Staff xác nhận thật trước.
+ */
+export function selectSosMapIncidentApiPlan(params: {
+  incidentId: string;
+  incident?: Pick<IncidentResponse, 'incidentId' | 'incidentType' | 'status'> | null;
+  fallbackKind?: EmergencyAlertKind | null;
+}): SosMapIncidentApiPlan {
+  const incidentId = normalizeScopePart(params.incidentId);
+  const status = normalizeScopePart(params.incident?.status).toUpperCase();
+  const incidentType = normalizeScopePart(params.incident?.incidentType).toUpperCase();
+
+  if (isTerminalIncidentStatus(status)) {
+    return {
+      action: 'CLEAR_TERMINAL',
+      incidentId,
+      status,
+      reason: `Sự cố đã chuyển sang trạng thái ${status}.`,
+    };
+  }
+
+  if (status === 'IN_PROGRESS') {
+    return {
+      action: 'FETCH_RESPONSE_ROUTE',
+      incidentId,
+    };
+  }
+
+  const isFall =
+    incidentType === 'AI_SUSPECTED_FALL' ||
+    incidentType.includes('FALL') ||
+    (!incidentType && params.fallbackKind === 'AUTO_FALL');
+
+  if (status === 'OPEN' || status === 'ACKNOWLEDGED') {
+    if (isFall) {
+      return {
+        action: 'FETCH_FALL_LOCATION_PREVIEW',
+        incidentId,
+      };
+    }
+    return {
+      action: 'AWAITING_SOS_CONFIRMATION',
+      incidentId,
+      status,
+      reason:
+        'Sự cố SOS chưa được xác nhận thật. Vui lòng quay lại tab Cảnh báo và bấm "Xác nhận SOS thật" để tính tuyến đi bộ từ phòng trực SOS.',
+    };
+  }
+
+  if (!params.incident && params.fallbackKind === 'AUTO_FALL') {
+    return {
+      action: 'FETCH_FALL_LOCATION_PREVIEW',
+      incidentId,
+    };
+  }
+
+  return {
+    action: 'FETCH_RESPONSE_ROUTE',
+    incidentId,
+  };
 }

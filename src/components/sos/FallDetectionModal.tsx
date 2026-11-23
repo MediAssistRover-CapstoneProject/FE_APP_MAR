@@ -25,6 +25,7 @@ import { useAuthStore } from '../../store/useAuthStore';
 import {
   classifyEmergencyAlertKind,
   EmergencyAlertKind,
+  getFallConfirmationActionState,
   SosCompletedCallRecord,
   SosCompletionPermission,
   SosDecisionPermission,
@@ -179,9 +180,16 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
   const isClosedOrFalseAlarm =
     incidentStatus === 'CLOSED' || incidentStatus === 'FALSE_ALARM';
   const isResolvedPendingClose = incidentStatus === 'RESOLVED';
+  const fallActionState = getFallConfirmationActionState({
+    alertKind: resolvedKind,
+    incident,
+    isViewingActiveMonitorForIncident: false,
+    hasCompletedCameraView: Boolean(completedCameraView),
+    decisionPermission,
+  });
 
   return (
-    <Modal visible={visible} animationType="slide" transparent={false}>
+    <Modal visible={visible} animationType="slide" transparent={false} onRequestClose={onClose}>
       <View style={styles.container}>
         {/* ===== TOP BAR ===== */}
         <View style={styles.header}>
@@ -428,7 +436,13 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
                   <View style={styles.subActionRow}>
                     <TouchableOpacity
                       style={[styles.acknowledgeBtn, { flex: 1.25 }]}
-                      onPress={() => onConfirmIncident?.()}
+                      onPress={() => {
+                        if (fallActionState.requiresCameraReopen) {
+                          handleTriggerCameraView();
+                        } else {
+                          onConfirmIncident?.();
+                        }
+                      }}
                       disabled={isSubmittingDecision}
                       activeOpacity={0.85}
                     >
@@ -436,8 +450,14 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
                         <ActivityIndicator size="small" color="#FFFFFF" />
                       ) : (
                         <>
-                          <CheckCircle2 size={16} color="#FFFFFF" />
-                          <Text style={styles.acknowledgeBtnText}>Xác nhận sự cố</Text>
+                          {fallActionState.requiresCameraReopen ? (
+                            <Video size={16} color="#FFFFFF" />
+                          ) : (
+                            <CheckCircle2 size={16} color="#FFFFFF" />
+                          )}
+                          <Text style={styles.acknowledgeBtnText}>
+                            {fallActionState.primaryActionLabel}
+                          </Text>
                         </>
                       )}
                     </TouchableOpacity>
@@ -462,10 +482,10 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
                   </Text>
                 )}
 
-                {!completedCameraView && (
+                {fallActionState.helperMessage && (
                   <View style={{ backgroundColor: '#EFF6FF', borderRadius: 12, padding: 12, borderWidth: 1, borderColor: '#BFDBFE' }}>
                     <Text style={{ fontSize: 12, color: '#1E3A8A', fontWeight: '600', lineHeight: 18 }}>
-                      Bấm &quot;Xem camera robot&quot; (chỉ nhận hình ảnh, không âm thanh) rồi bấm &quot;Xác nhận sự cố&quot; hoặc &quot;Báo nhầm&quot; ngay khi đang xem camera.
+                      {fallActionState.helperMessage}
                     </Text>
                   </View>
                 )}

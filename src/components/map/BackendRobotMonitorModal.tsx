@@ -45,8 +45,7 @@ import { RobotCameraStreamView } from '../camera/RobotCameraStreamView';
 import { apiClient } from '../../api/client';
 import { BATTERY_REFRESH_INTERVAL_MS, MQTT_PREVIEW_POLL_MS } from '../../api/pollingPolicy';
 import {
-  isOpenCameraSession,
-  isOwnMonitorSession,
+  isSharedManualMonitorSession,
   mediaSessionApi,
   MediaSessionMode,
 } from '../../api/modules/mediaSession.api';
@@ -73,8 +72,15 @@ interface Props {
 type CameraSourceTab = 'webrtc' | 'mqtt_preview' | 'pi_lan';
 
 function translateCameraError(error: any): string {
-  const code = error?.code || error?.message || '';
+  const rawCode = String(error?.code || error?.message || '').trim();
+  const upper = rawCode.toUpperCase();
   const map: Record<string, string> = {
+    MEDIA_CAMERA_CONNECTING:
+      'Robot đang kết nối luồng camera trực tiếp. Hệ thống sẽ tự thử lại sau vài giây.',
+    MEDIA_WAITING_FOR_STAFF:
+      'Phiên camera đang chờ nhân viên tiếp nhận trên máy chủ.',
+    MEDIA_OBSERVERS_REQUIRE_MONITOR:
+      'Robot đang bận phiên đàm thoại SOS khẩn cấp.',
     MEDIA_DISABLED: 'Máy chủ chưa bật dịch vụ camera trực tiếp.',
     MEDIA_DEVICE_NOT_CONNECTED:
       'Robot hiện chưa kết nối dịch vụ camera trực tiếp (WebRTC) hoặc đang ngoại tuyến.',
@@ -84,8 +90,9 @@ function translateCameraError(error: any): string {
     MEDIA_CONFIGURATION_INVALID: 'Cấu hình dịch vụ camera trên máy chủ chưa đầy đủ.',
     MEDIA_EXTERNAL_WSS_ORIGIN_REQUIRED: 'Máy chủ chưa cấu hình địa chỉ WSS camera bảo mật.',
   };
-  if (map[code]) return map[code];
-  if (error?.message && map[error.message]) return map[error.message];
+  for (const [key, msg] of Object.entries(map)) {
+    if (upper === key || upper.includes(key)) return msg;
+  }
   return error?.message || 'Chưa kết nối được camera. Hệ thống sẽ tự thử lại.';
 }
 
@@ -108,7 +115,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
   const [keyReload, setKeyReload] = useState(0);
   const [polledBattery, setPolledBattery] = useState<RobotBatteryResponse | null>(null);
 
-  // WebRTC LiveKit credentials (từ POST /api/v1/media-sessions/{id}/join-token)
+  // WebRTC LiveKit credentials (từ POST /api/v1/media-sessions/{id}/observer-token)
   const [sessionCredentials, setSessionCredentials] = useState<{
     url: string;
     token: string;
@@ -130,8 +137,6 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
     'Đang chờ khung hình camera từ phiên quét / nhiệm vụ của robot...'
   );
 
-  // Quản lý đóng phiên MONITOR khi thoát modal (khớp robotCamera.js trên FE_WEB_MAR)
-  const ownedSessionRef = useRef<{ sessionId: string; viewerToken: string } | null>(null);
   const viewerTokenRef = useRef<string | null>(null);
 
   // Live dot animation
@@ -150,20 +155,9 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
     }
   }, [callStatus, mqttPreviewFrame?.dataUri, pulseAnim]);
 
-  const closeOwnedMonitorSession = useCallback(async () => {
-    const owned = ownedSessionRef.current;
-    ownedSessionRef.current = null;
-    if (owned?.sessionId) {
-      await mediaSessionApi
-        .endSession(owned.sessionId, 'MONITOR_VIEW_CLOSED', owned.viewerToken)
-        .catch(() => {});
-    }
-  }, []);
-
-  // 1. Luồng chính: Kết nối WebRTC LiveKit (Khớp FE_WEB_MAR src/features/media/robotCamera.js)
+  // 1. Luồng chính: Kết nối WebRTC LiveKit (MONITOR observer nhiều người xem, rời camera không gọi /end)
   useEffect(() => {
     if (!visible) {
-      void closeOwnedMonitorSession();
       setCallStatus('INIT');
       setSessionMode('MONITOR');
       setMicEnabled(false);
@@ -177,6 +171,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
 
     let isMounted = true;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
 
     const initWebRtcCamera = async () => {
       if (!robot?.robotId) {
@@ -190,12 +185,12 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
       setErrorMsg(null);
 
       try {
-        // Lấy token có quyền mở phiên MONITOR & đọc camera-preview.jpg (tự động cấp quyền Admin viewer nếu cần)
+        // Lấy token có quyền mở phiên MONITOR & đọc camera-preview.jpg
         const viewerAuth = await mediaSessionApi.acquireCameraViewerAuth();
         if (!isMounted) return;
         viewerTokenRef.current = viewerAuth.token;
 
-        // Bước 1: GET /api/v1/media/configuration (Khớp robotCamera.js line 60)
+        // Bước 1: GET /api/v1/media/configuration
         const config = await mediaSessionApi.getConfiguration(viewerAuth.token);
         if (!isMounted) return;
         if (config?.enabled !== true) {
@@ -205,52 +200,38 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
           return;
         }
 
-        // Bước 2: GET /api/v1/media-sessions
+        // Bước 2: GET /api/v1/media-sessions — chia sẻ mọi phiên MONITOR thủ công đang mở (tối đa monitorMaxViewers người xem)
         const existingSessions = await mediaSessionApi
           .getSessions(viewerAuth.token)
           .catch(() => []);
         if (!isMounted) return;
 
-        // Chỉ tái sử dụng phiên MONITOR do chính tài khoản này mở và còn hiệu lực
-        let activeSession = existingSessions.find(
-          (s) =>
-            s.robotId === robot.robotId &&
-            s.mode === 'MONITOR' &&
-            s.staffAccountId === viewerAuth.accountId &&
-            isOpenCameraSession(s)
+        let activeSession = existingSessions.find((s) =>
+          isSharedManualMonitorSession(s, robot.robotId)
         );
+        const reusedExistingSession = Boolean(activeSession?.sessionId);
 
-        // Xem camera đơn thuần không gọi accept cho cuộc SOS, không nâng ASSIST, không hủy job
-        // và không kết thúc phiên của Staff khác.
+        const requestObserverCredentials = (sessionId: string) =>
+          mediaSessionApi.waitForObserverToken(sessionId, {
+            customToken: viewerAuth.token,
+            signal: abortCtrl?.signal,
+            onConnecting: () => {
+              if (isMounted) {
+                setCallStatus('CONNECTING');
+              }
+            },
+          });
 
-        // Bước 3: POST /api/v1/media-sessions với mode MONITOR
-        if (!activeSession) {
+        const createOrJoinManualMonitorSession = async () => {
           try {
-            const created = await mediaSessionApi.createSession(
+            return await mediaSessionApi.createSession(
               {
                 robotId: robot.robotId,
                 mode: 'MONITOR',
               },
               viewerAuth.token
             );
-            if (!isMounted) {
-              // Nếu modal đã đóng trong lúc request đang gửi, hủy phiên vừa tạo ngay lập tức
-              if (created?.sessionId) {
-                void mediaSessionApi
-                  .endSession(created.sessionId, 'MONITOR_VIEW_CLOSED', viewerAuth.token)
-                  .catch(() => {});
-              }
-              return;
-            }
-            activeSession = created;
-            if (activeSession?.sessionId) {
-              ownedSessionRef.current = {
-                sessionId: activeSession.sessionId,
-                viewerToken: viewerAuth.token,
-              };
-            }
           } catch (createErr: any) {
-            // Nếu xung đột ROBOT_MEDIA_SESSION_ALREADY_OPEN (409), báo bận và cho thử lại
             if (
               createErr?.status === 409 ||
               String(createErr?.message || '').includes('ROBOT_MEDIA_SESSION_ALREADY_OPEN')
@@ -258,43 +239,73 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
               setCallStatus('ERROR');
               setErrorMsg('Robot đang bận truyền media (phiên khác đang diễn ra). Vui lòng thử lại sau.');
               setIsNegotiating(false);
-              return;
+              return null;
             }
             throw createErr;
           }
+        };
+
+        let creds: Awaited<ReturnType<typeof requestObserverCredentials>> | null = null;
+
+        if (activeSession?.sessionId) {
+          try {
+            creds = await requestObserverCredentials(activeSession.sessionId);
+          } catch (existingErr: any) {
+            if (!isMounted || existingErr?.name === 'AbortError' || existingErr?.code === 'ABORTED') {
+              return;
+            }
+            const errUpper = String(existingErr?.code || existingErr?.message || '').toUpperCase();
+            if (
+              existingErr?.status === 401 ||
+              existingErr?.status === 403 ||
+              errUpper.includes('MEDIA_CAMERA_CONNECTING') ||
+              errUpper.includes('MEDIA_OBSERVERS_REQUIRE_MONITOR')
+            ) {
+              throw existingErr;
+            }
+            // Phiên cũ vừa đóng trước khi cấp observer-token -> tạo/lấy lại phiên mới
+            activeSession = undefined;
+          }
         }
 
-        if (!activeSession?.sessionId) {
-          throw new Error('Không mở được phiên xem camera cho Robot này.');
+        // Bước 3: POST /api/v1/media-sessions với mode MONITOR nếu chưa có phiên mở
+        if (!creds) {
+          if (!activeSession || reusedExistingSession) {
+            const created = await createOrJoinManualMonitorSession();
+            if (!isMounted) return;
+            if (!created) return;
+            activeSession = created;
+          }
+
+          if (!activeSession?.sessionId) {
+            throw new Error('Không mở được phiên xem camera cho Robot này.');
+          }
+
+          // Bước 4: POST /api/v1/media-sessions/{sessionId}/observer-token (retry MEDIA_CAMERA_CONNECTING)
+          creds = await requestObserverCredentials(activeSession.sessionId);
         }
 
-        // Bước 4: POST /api/v1/media-sessions/{sessionId}/join-token (Khớp robotCamera.js line 89)
-        const creds = await mediaSessionApi.getJoinToken(
-          activeSession.sessionId,
-          viewerAuth.token
-        );
-        if (!creds?.url || !creds?.token) {
+        if (!isMounted) return;
+        if (!creds?.url || !creds?.token || !activeSession?.sessionId) {
           throw new Error('Máy chủ không cấp được vé kết nối WebRTC LiveKit.');
         }
 
-        if (isMounted) {
-          setSessionCredentials({
-            url: creds.url,
-            token: creds.token,
-            sessionId: activeSession.sessionId,
-            mode: activeSession.mode || sessionMode,
-          });
-          setCallStatus('CONNECTING');
-          setIsNegotiating(false);
-        }
+        setSessionCredentials({
+          url: creds.url,
+          token: creds.token,
+          sessionId: activeSession.sessionId,
+          mode: activeSession.mode || sessionMode,
+        });
+        setCallStatus('CONNECTING');
+        setIsNegotiating(false);
       } catch (err: any) {
-        if (!isMounted) return;
+        if (!isMounted || err?.name === 'AbortError' || err?.code === 'ABORTED') return;
         const friendlyMsg = translateCameraError(err);
         setCallStatus('ERROR');
         setErrorMsg(friendlyMsg);
         setIsNegotiating(false);
 
-        // Tự động thử kết nối lại sau 8 giây giống robotCamera.js nếu robot chưa kịp kết nối
+        // Tự động thử kết nối lại sau 8 giây nếu robot chưa kịp kết nối
         if (err?.status !== 401 && err?.status !== 403) {
           retryTimer = setTimeout(() => {
             if (isMounted) {
@@ -309,9 +320,10 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
 
     return () => {
       isMounted = false;
+      abortCtrl?.abort();
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [visible, robot?.robotId, sessionMode, keyReload, closeOwnedMonitorSession]);
+  }, [visible, robot?.robotId, sessionMode, keyReload]);
 
   // 2. Luồng dự phòng & song song: chỉ polling GET /api/v1/jobs/{jobId}/camera-preview.jpg
   // khi Staff thật sự chọn tab Ảnh MQTT (tránh kéo JPEG ngầm mỗi 1.8s lúc đang xem WebRTC)
@@ -430,9 +442,9 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
   }, []);
 
   const handleModalClose = useCallback(() => {
-    void closeOwnedMonitorSession();
+    sendCommand({ type: 'leaveRoom' });
     onClose();
-  }, [closeOwnedMonitorSession, onClose]);
+  }, [sendCommand, onClose]);
 
   const baseUrl = apiClient.getBaseUrl();
   const isWebRtcLive = callStatus === 'CONNECTED';
@@ -734,7 +746,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                       </Text>
                       <Text style={styles.connectingSubText}>
                         {isNegotiating
-                          ? 'Đang xác thực /api/v1/media-sessions & cấp vé LiveKit...'
+                          ? 'Đang xác thực /observer-token & chờ camera robot...'
                           : 'Đang kết nối luồng video trực tiếp từ Robot...'}
                       </Text>
                     </View>

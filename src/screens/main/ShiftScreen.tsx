@@ -18,6 +18,7 @@ import { StaffHeader } from '../../components/common/StaffHeader';
 import { staffApi } from '../../api/modules/staff.api';
 import { ShiftResponse } from '../../api/types';
 import { useStaffProfileStore } from '../../store/useStaffProfileStore';
+import { useSosDutyStore } from '../../store/useSosDutyStore';
 import { Colors, Shadows, BorderRadius, Spacing } from '../../constants/theme';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -43,26 +44,36 @@ function formatDate(iso: string): string {
   return d.toLocaleDateString('vi-VN', { weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric' });
 }
 
-type ShiftStatusBadge = 'PLANNED' | 'ACTIVE' | 'COMPLETED' | 'CANCELLED';
-
-function statusLabel(s: ShiftStatusBadge): string {
-  switch (s) {
-    case 'PLANNED': return 'Sắp diễn ra';
-    case 'ACTIVE': return 'Đang ca';
-    case 'COMPLETED': return 'Đã kết thúc';
-    case 'CANCELLED': return 'Đã hủy';
-    default: return s;
+function resolveShiftDisplayState(
+  shift: ShiftResponse,
+  nowMs = Date.now()
+): { label: string; color: string; sortOrder: number } {
+  if (shift.status === 'CANCELLED') {
+    return { label: 'Đã hủy', color: '#EF4444', sortOrder: 4 };
   }
-}
-
-function statusColor(s: ShiftStatusBadge): string {
-  switch (s) {
-    case 'PLANNED': return '#3B82F6';
-    case 'ACTIVE': return '#059669';
-    case 'COMPLETED': return '#64748B';
-    case 'CANCELLED': return '#EF4444';
-    default: return '#94A3B8';
+  if (shift.status === 'COMPLETED' || Boolean(shift.checkedOutAt)) {
+    return { label: 'Đã kết thúc', color: '#64748B', sortOrder: 3 };
   }
+
+  const startsMs = Date.parse(shift.startsAt);
+  const endsMs = Date.parse(shift.endsAt);
+
+  if (Number.isFinite(endsMs) && nowMs >= endsMs) {
+    if (shift.checkedInAt && !shift.checkedOutAt) {
+      return { label: 'Chờ check-out', color: '#D97706', sortOrder: 1 };
+    }
+    return { label: 'Đã quá giờ', color: '#64748B', sortOrder: 3 };
+  }
+
+  if (shift.checkedInAt && !shift.checkedOutAt && shift.status === 'ACTIVE') {
+    return { label: 'Đang ca', color: '#059669', sortOrder: 0 };
+  }
+
+  if (Number.isFinite(startsMs) && nowMs >= startsMs) {
+    return { label: 'Chờ check-in', color: '#0284C7', sortOrder: 1 };
+  }
+
+  return { label: 'Sắp diễn ra', color: '#3B82F6', sortOrder: 2 };
 }
 
 // ─── Check-in / Check-out button logic (mirror delivery-qr.html) ─────────────
@@ -95,6 +106,7 @@ function ShiftCard({ shift, onCheckIn, onCheckOut, loadingId }: ShiftCardProps) 
   const isLoading = loadingId === shift.shiftId;
   const checkInEnabled = canCheckIn(shift);
   const checkOutEnabled = canCheckOut(shift);
+  const displayState = resolveShiftDisplayState(shift);
 
   return (
     <View style={styles.card}>
@@ -106,8 +118,8 @@ function ShiftCard({ shift, onCheckIn, onCheckOut, loadingId }: ShiftCardProps) 
             <Text style={styles.roomCode}>📍 Phòng trực: {shift.roomCode}</Text>
           ) : null}
         </View>
-        <View style={[styles.statusBadge, { backgroundColor: statusColor(shift.status) }]}>
-          <Text style={styles.statusBadgeText}>{statusLabel(shift.status)}</Text>
+        <View style={[styles.statusBadge, { backgroundColor: displayState.color }]}>
+          <Text style={styles.statusBadgeText}>{displayState.label}</Text>
         </View>
       </View>
 
@@ -190,10 +202,13 @@ function ShiftCard({ shift, onCheckIn, onCheckOut, loadingId }: ShiftCardProps) 
       </View>
 
       {/* Help text */}
-      {!shift.checkedInAt && !checkInEnabled && shift.status === 'PLANNED' && (
+      {shift.checkedInAt && !shift.checkedOutAt && Date.now() >= Date.parse(shift.endsAt) && (
+        <Text style={styles.helpText}>⏰ Ca đã hết giờ — vui lòng bấm Check-out để hoàn tất ca</Text>
+      )}
+      {!shift.checkedInAt && !checkInEnabled && shift.status === 'PLANNED' && Date.now() < Date.parse(shift.startsAt) && (
         <Text style={styles.helpText}>⏳ Ca chưa bắt đầu — bạn có thể check-in khi ca bắt đầu</Text>
       )}
-      {!shift.checkedInAt && !checkInEnabled && shift.status === 'ACTIVE' && Date.now() >= Date.parse(shift.endsAt) && (
+      {!shift.checkedInAt && !checkInEnabled && Date.now() >= Date.parse(shift.endsAt) && (
         <Text style={styles.helpText}>⚠️ Ca đã kết thúc mà chưa check-in</Text>
       )}
     </View>
@@ -218,11 +233,21 @@ export function ShiftScreen() {
         staffApi.getAllStaffShifts('PLANNED'),
         staffApi.getAllStaffShifts('ACTIVE'),
       ]);
-      // Sort: ACTIVE first, then PLANNED sorted by startsAt ascending
-      const sorted = [
-        ...active.sort((a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt)),
-        ...planned.sort((a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt)),
-      ];
+      // Sort: Đang ca -> Chờ check-in / Chờ check-out -> Sắp diễn ra -> Đã kết thúc / Đã quá giờ
+      const nowMs = Date.now();
+      const sorted = [...active, ...planned].sort((a, b) => {
+        const stateA = resolveShiftDisplayState(a, nowMs);
+        const stateB = resolveShiftDisplayState(b, nowMs);
+        if (stateA.sortOrder !== stateB.sortOrder) {
+          return stateA.sortOrder - stateB.sortOrder;
+        }
+        const timeA = Date.parse(a.startsAt);
+        const timeB = Date.parse(b.startsAt);
+        if (stateA.sortOrder >= 3) {
+          return timeB - timeA;
+        }
+        return timeA - timeB;
+      });
       setShifts(sorted);
     } catch (err: any) {
       const msg = err?.response?.data?.message || err?.message || 'Không thể tải danh sách ca trực';
@@ -247,7 +272,9 @@ export function ShiftScreen() {
     try {
       await staffApi.checkIn(shiftId);
       useStaffProfileStore.getState().invalidate();
+      useSosDutyStore.getState().invalidate();
       void useStaffProfileStore.getState().ensureLoaded(true);
+      void useSosDutyStore.getState().ensureRoomsLoaded(true);
       Alert.alert('✅ Check-in thành công', 'Bạn đã check-in ca trực thành công!', [{ text: 'OK' }]);
       await loadShifts(true);
     } catch (err: any) {
@@ -272,7 +299,9 @@ export function ShiftScreen() {
             try {
               await staffApi.checkOut(shiftId);
               useStaffProfileStore.getState().invalidate();
+              useSosDutyStore.getState().invalidate();
               void useStaffProfileStore.getState().ensureLoaded(true);
+              void useSosDutyStore.getState().ensureRoomsLoaded(true);
               Alert.alert('✅ Check-out thành công', 'Bạn đã check-out ca trực thành công!', [{ text: 'OK' }]);
               await loadShifts(true);
             } catch (err: any) {

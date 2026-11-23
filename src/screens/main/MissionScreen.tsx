@@ -14,18 +14,15 @@ import {
   AppStateStatus,
   Modal,
 } from 'react-native';
-import { useIsFocused } from '@react-navigation/native';
+import { RouteProp, useIsFocused, useRoute } from '@react-navigation/native';
+import { MainTabParamList } from '../../types/navigation';
 import { Colors, Spacing, BorderRadius, Typography, Shadows } from '../../constants/theme';
 import { StaffHeader } from '../../components/common/StaffHeader';
-import { alertApi } from '../../api/modules/alert.api';
 import { deliveryApi, type AuthVerificationPurpose, type DeliveryResponse } from '../../api/modules/delivery.api';
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import { facilityApi } from '../../api/modules/facility.api';
 import { staffApi } from '../../api/modules/staff.api';
-import {
-  getDeliveryNotificationPollingPlan,
-  getMissionPollingPlan,
-} from '../../api/pollingPolicy';
+import { getMissionPollingPlan } from '../../api/pollingPolicy';
 import {
   EndpointResponse,
   JobResponse,
@@ -39,6 +36,7 @@ import {
 } from '../../api/types';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useStaffProfileStore } from '../../store/useStaffProfileStore';
+import { useDeliveryNotificationStore } from '../../store/useDeliveryNotificationStore';
 import { apiClient } from '../../api/client';
 import { StaffOnDutyPicker } from '../../components/staff/StaffOnDutyPicker';
 import { DeliveryCancelAction } from '../../components/delivery/DeliveryCancelAction';
@@ -101,12 +99,7 @@ import {
 } from './deliveryHandoff';
 import { robotDeliveryProof } from './robotDeliveryProof';
 import { loadDeliveryAttempt, saveDeliveryAttempt } from './deliveryAttemptStorage';
-import {
-  alertRecipientsIncludesAccount,
-  extractJobIdFromAlert,
-  verifyAndDedupeDeliveryAlerts,
-  type VerifiedDeliveryNotification,
-} from './deliveryNotifications';
+import { enrichDeliveryNotificationsWithCatalog } from './deliveryNotifications';
 
 interface JobSnapshot {
   job: JobResponse;
@@ -181,6 +174,7 @@ const STEP_LABELS: Record<string, string> = {
 };
 
 export const MissionScreen: React.FC = () => {
+  const route = useRoute<RouteProp<MainTabParamList, 'Explore'>>();
   const isFocused = useIsFocused();
   const [appState, setAppState] = useState<AppStateStatus>(
     (AppState.currentState as AppStateStatus) || 'active'
@@ -289,7 +283,12 @@ export const MissionScreen: React.FC = () => {
 
   const [recentJobs, setRecentJobs] = useState<JobResponse[]>([]);
   const [deliveriesMap, setDeliveriesMap] = useState<Record<string, DeliveryResponse>>({});
-  const [deliveryNotifications, setDeliveryNotifications] = useState<VerifiedDeliveryNotification[]>([]);
+  const rawDeliveryNotifications = useDeliveryNotificationStore((s) => s.notifications);
+  const notificationJobsById = useDeliveryNotificationStore((s) => s.jobsById);
+  const notificationDeliveriesByRequestId = useDeliveryNotificationStore(
+    (s) => s.deliveriesByRequestId
+  );
+  const syncDeliveryNotifications = useDeliveryNotificationStore((s) => s.syncNow);
   const [snapshot, setSnapshot] = useState<JobSnapshot | null>(null);
   const [manualJobIdInput, setManualJobIdInput] = useState('');
   const [isLoadingJobs, setIsLoadingJobs] = useState(false);
@@ -322,11 +321,8 @@ export const MissionScreen: React.FC = () => {
   const handoffActionOffsetYRef = useRef<number>(0);
   const deliveriesMapRef = useRef<Record<string, DeliveryResponse>>({});
   const recentJobsRef = useRef<JobResponse[]>([]);
-  const verifiedJobsMapRef = useRef<Record<string, JobResponse>>({});
   const snapshotRef = useRef<JobSnapshot | null>(null);
   const wasMissionPollingRef = useRef(false);
-  const notificationInFlightRef = useRef(false);
-  const notificationSeqRef = useRef(0);
   const prevIsFocusedRef = useRef(isFocused);
   const prevAppStateRef = useRef<AppStateStatus>(appState);
 
@@ -688,6 +684,21 @@ export const MissionScreen: React.FC = () => {
     }
   }, [refreshSelectedJob]);
 
+  useEffect(() => {
+    const incomingJobId = route.params?.focusJobId;
+    if (!incomingJobId) return;
+    void followJob(incomingJobId);
+    const timer = setTimeout(() => {
+      if (handoffCardYRef.current > 0) {
+        scrollViewRef.current?.scrollTo({
+          y: Math.max(0, handoffCardYRef.current - 12),
+          animated: true,
+        });
+      }
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [route.params?.focusJobId, route.params?.focusJobNonce, followJob]);
+
   const getJobDisplayInfo = useCallback(
     (job: JobResponse) => {
       const d = job.serviceRequestId ? deliveriesMap[job.serviceRequestId] : undefined;
@@ -861,120 +872,46 @@ export const MissionScreen: React.FC = () => {
     return map;
   }, [allEndpoints]);
 
-  const loadDeliveryNotifications = useCallback(async () => {
-    const requestScope = scopeRef.current;
-    const actorId = (currentSenderAccount?.accountId || user?.accountId || '').trim().toLowerCase();
-    if (!actorId || !UUID_PATTERN.test(actorId)) {
-      setDeliveryNotifications([]);
-      return;
-    }
-    if (notificationInFlightRef.current) return;
-    notificationInFlightRef.current = true;
-    const seq = ++notificationSeqRef.current;
-
-    try {
-      const rawAlerts = await alertApi.getDeliveryCreatedAlerts(30);
-      if (scopeRef.current !== requestScope || notificationSeqRef.current !== seq) return;
-
-      const candidateAlerts = (rawAlerts || []).filter(
-        (alert) =>
-          String(alert.notificationType || '').toUpperCase().trim() === 'DELIVERY_CREATED' &&
-          String(alert.status || '').toUpperCase().trim() !== 'CLOSED' &&
-          alertRecipientsIncludesAccount(alert, actorId)
-      );
-
-      if (candidateAlerts.length === 0) {
-        setDeliveryNotifications([]);
-        return;
-      }
-
-      const candidateJobIds = Array.from(
-        new Set(
-          candidateAlerts
-            .map((a) => extractJobIdFromAlert(a))
-            .filter((id): id is string => Boolean(id))
-        )
-      );
-
-      const jobsById: Record<string, JobResponse> = {};
-      for (const j of recentJobsRef.current) {
-        if (j?.jobId) jobsById[j.jobId.toLowerCase()] = j;
-      }
-      if (snapshotRef.current?.job?.jobId) {
-        jobsById[snapshotRef.current.job.jobId.toLowerCase()] = snapshotRef.current.job;
-      }
-      for (const [k, v] of Object.entries(verifiedJobsMapRef.current)) {
-        if (v?.jobId && !jobsById[k.toLowerCase()]) {
-          jobsById[k.toLowerCase()] = v;
+  useEffect(() => {
+    const incoming = Object.entries(notificationDeliveriesByRequestId);
+    if (incoming.length === 0) return;
+    setDeliveriesMap((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [reqId, deliv] of incoming) {
+        if (!next[reqId]) {
+          next[reqId] = deliv;
+          changed = true;
         }
       }
+      if (!changed) return prev;
+      deliveriesMapRef.current = next;
+      return next;
+    });
+  }, [notificationDeliveriesByRequestId, scope]);
 
-      if (candidateJobIds.length > 0) {
-        const jobResults = await Promise.allSettled(
-          candidateJobIds.map((id) => dispatchApi.getJobDetail(id))
-        );
-        if (scopeRef.current !== requestScope || notificationSeqRef.current !== seq) return;
-        jobResults.forEach((res, idx) => {
-          const jId = candidateJobIds[idx].toLowerCase();
-          if (res.status === 'fulfilled' && res.value) {
-            jobsById[jId] = res.value;
-            verifiedJobsMapRef.current[jId] = res.value;
-          } else {
-            // Fail-closed: nếu BE từ chối / không đọc được job mới nhất thì loại khỏi cache xác minh
-            delete jobsById[jId];
-            delete verifiedJobsMapRef.current[jId];
-          }
-        });
-      }
-
-      const mergedDeliveries: Record<string, DeliveryResponse> = { ...deliveriesMapRef.current };
-      const neededReqIds = Array.from(
-        new Set(
-          candidateAlerts
-            .map((alert) => {
-              const jobId = extractJobIdFromAlert(alert);
-              const job = jobId ? jobsById[jobId.toLowerCase()] : undefined;
-              return (job?.serviceRequestId || alert.serviceRequestId || '').trim();
-            })
-            .filter((reqId) => reqId.length > 0 && !mergedDeliveries[reqId])
-        )
-      );
-
-      if (neededReqIds.length > 0) {
-        const delivResults = await Promise.allSettled(
-          neededReqIds.map((reqId) => deliveryApi.getDeliveryById(reqId))
-        );
-        if (scopeRef.current !== requestScope || notificationSeqRef.current !== seq) return;
-        const freshDeliveries: Record<string, DeliveryResponse> = {};
-        delivResults.forEach((res, idx) => {
-          if (res.status === 'fulfilled' && res.value) {
-            const reqId = neededReqIds[idx];
-            mergedDeliveries[reqId] = res.value;
-            freshDeliveries[reqId] = res.value;
-          }
-        });
-        if (Object.keys(freshDeliveries).length > 0) {
-          deliveriesMapRef.current = { ...deliveriesMapRef.current, ...freshDeliveries };
-          setDeliveriesMap((prev) => ({ ...prev, ...freshDeliveries }));
-        }
-      }
-
-      const verified = verifyAndDedupeDeliveryAlerts({
-        alerts: candidateAlerts,
-        currentAccountId: actorId,
-        jobsById,
-        deliveriesByRequestId: mergedDeliveries,
+  const deliveryNotifications = useMemo(
+    () =>
+      enrichDeliveryNotificationsWithCatalog({
+        notifications: rawDeliveryNotifications,
+        jobsById: notificationJobsById,
+        deliveriesByRequestId: notificationDeliveriesByRequestId,
         roomsById,
         endpointsById,
-      });
+      }),
+    [
+      rawDeliveryNotifications,
+      notificationJobsById,
+      notificationDeliveriesByRequestId,
+      roomsById,
+      endpointsById,
+    ]
+  );
 
-      setDeliveryNotifications(verified);
-    } catch {
-      // Giữ danh sách hiện tại nếu lỗi mạng tạm thời; không tự tạo thông báo giả
-    } finally {
-      notificationInFlightRef.current = false;
-    }
-  }, [currentSenderAccount?.accountId, user?.accountId, roomsById, endpointsById]);
+  const loadDeliveryNotifications = useCallback(
+    () => syncDeliveryNotifications(),
+    [syncDeliveryNotifications]
+  );
 
   const senderAccountId = (currentSenderAccount?.accountId || user?.accountId || '').trim().toLowerCase();
   const normalizedReceiverId = receiverAccountId.trim().toLowerCase();
@@ -1027,10 +964,7 @@ export const MissionScreen: React.FC = () => {
     attemptRef.current = null;
     faceStatusReqIdRef.current += 1;
     deliveriesMapRef.current = {};
-    verifiedJobsMapRef.current = {};
-    notificationInFlightRef.current = false;
     setDeliveriesMap({});
-    setDeliveryNotifications([]);
     setAttemptReady(false);
     submitInFlight.current = false;
     stepInFlight.current = false;
@@ -1065,8 +999,7 @@ export const MissionScreen: React.FC = () => {
       if (scopeRef.current === scope) setJobError(error?.message || 'Không đọc được yêu cầu đang chờ.');
     });
     void loadRecentJobsAndDetail();
-    void loadDeliveryNotifications();
-  }, [scope, user?.accountId, loadRecentJobsAndDetail, loadDeliveryNotifications]);
+  }, [scope, user?.accountId, loadRecentJobsAndDetail]);
 
   // Kiểm tra trạng thái khuôn mặt của người nhận khi chọn chế độ Face hoặc đổi người nhận
   useEffect(() => {
@@ -1082,30 +1015,23 @@ export const MissionScreen: React.FC = () => {
     refreshFaceReadiness,
   ]);
 
-  // Kiểm tra lại thông báo giao hàng & danh sách nhiệm vụ khi mở lại tab Nhiệm vụ hoặc app quay lại foreground
+  // Làm mới thông báo & danh sách nhiệm vụ khi mở lại tab Nhiệm vụ hoặc app quay lại foreground
   useEffect(() => {
     const becameFocused = !prevIsFocusedRef.current && isFocused;
     const becameForeground = prevAppStateRef.current !== 'active' && appState === 'active';
     prevIsFocusedRef.current = isFocused;
     prevAppStateRef.current = appState;
 
-    if (isFocused && appState === 'active' && (becameFocused || becameForeground)) {
+    if (isFocused && appState === 'active' && becameFocused) {
       void loadDeliveryNotifications();
+    }
+    if (isFocused && appState === 'active' && (becameFocused || becameForeground)) {
       void loadRecentJobsAndDetail(selectedJobId.current || undefined);
       if (authMode === 'face') {
         void refreshFaceReadiness();
       }
     }
   }, [isFocused, appState, authMode, loadDeliveryNotifications, loadRecentJobsAndDetail, refreshFaceReadiness]);
-
-  const notificationPollingPlan = getDeliveryNotificationPollingPlan({ isFocused, appState });
-  useEffect(() => {
-    if (!notificationPollingPlan.active) return;
-    const timer = setInterval(() => {
-      void loadDeliveryNotifications();
-    }, notificationPollingPlan.intervalMs);
-    return () => clearInterval(timer);
-  }, [notificationPollingPlan.active, notificationPollingPlan.intervalMs, loadDeliveryNotifications]);
 
   const activeJobMethod = jobAuthenticationMethod(activeJob, snapshot?.delivery);
   const isFaceJob = activeJobMethod === 'FACE_VERIFICATION';

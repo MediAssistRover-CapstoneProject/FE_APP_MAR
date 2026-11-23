@@ -33,6 +33,7 @@ import { QR_JOB_POLL_MS, QR_WAITING_POLL_MS } from '../../api/pollingPolicy';
 import type { JobResponse } from '../../api/types';
 import { useAuthStore } from '../../store/useAuthStore';
 import { isAuthStepCompleted } from '../../screens/main/deliveryHandoff';
+import { playNativeSuccessChime, preloadNativeSuccessChime } from './nativeSuccessChime';
 import { playWebSuccessChime, QR_SUCCESS_AUDIO_HTML } from './qrSuccessSound';
 
 interface QRScannerModalProps {
@@ -82,7 +83,10 @@ export const QRScannerModal = ({
   const locked = useRef(false);
   const mounted = useRef(true);
   const verifiedTriggeredRef = useRef(false);
+  const vibratedRef = useRef(false);
+  const chimeStartedRef = useRef(false);
   const audioPlayedRef = useRef(false);
+  const nativeChimeFailedRef = useRef(false);
   const audioWebViewLoadedRef = useRef(false);
   const redirectCompletedRef = useRef(false);
   const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -110,18 +114,8 @@ export const QRScannerModal = ({
     }
   }, [clearRedirectTimer, onQrVerified, onClose]);
 
-  const playChimeOnce = useCallback(() => {
+  const injectWebViewChime = useCallback(() => {
     if (audioPlayedRef.current) return;
-    if (Platform.OS === 'web') {
-      audioPlayedRef.current = true;
-      playWebSuccessChime();
-      return;
-    }
-    try {
-      Vibration.vibrate([0, 70, 60, 110]);
-    } catch {
-      // Bỏ qua nếu thiết bị không hỗ trợ rung
-    }
     if (audioWebViewLoadedRef.current && audioWebViewRef.current) {
       audioPlayedRef.current = true;
       try {
@@ -132,6 +126,41 @@ export const QRScannerModal = ({
         // Bỏ qua lỗi inject WebView
       }
     }
+  }, []);
+
+  const playChimeOnce = useCallback(() => {
+    if (Platform.OS === 'web') {
+      if (chimeStartedRef.current) return;
+      chimeStartedRef.current = true;
+      audioPlayedRef.current = true;
+      playWebSuccessChime();
+      return;
+    }
+
+    if (!vibratedRef.current) {
+      vibratedRef.current = true;
+      try {
+        Vibration.vibrate([0, 70, 60, 110]);
+      } catch {
+        // Bỏ qua nếu thiết bị không hỗ trợ rung
+      }
+    }
+
+    if (chimeStartedRef.current) return;
+    chimeStartedRef.current = true;
+
+    void playNativeSuccessChime().then((played) => {
+      if (played) {
+        audioPlayedRef.current = true;
+        return;
+      }
+      nativeChimeFailedRef.current = true;
+      injectWebViewChime();
+    });
+  }, [injectWebViewChime]);
+
+  useEffect(() => {
+    preloadNativeSuccessChime();
   }, []);
 
   const triggerVerificationSuccess = useCallback(() => {
@@ -353,21 +382,29 @@ export const QRScannerModal = ({
       onRequestClose={isQrVerified ? handleVerifiedRedirect : onClose}
     >
       <View style={styles.container}>
-        {/* WebView ẩn nạp trước âm thanh "ting" báo quét QR thành công */}
+        {/* WebView ẩn dự phòng phát tiếng "ting" nếu thiết bị chưa dùng được native audio */}
         {Platform.OS !== 'web' && (
           <View pointerEvents="none" style={styles.hiddenAudioBox}>
             <WebView
               ref={audioWebViewRef}
-              source={{ html: QR_SUCCESS_AUDIO_HTML }}
+              source={{
+                html: QR_SUCCESS_AUDIO_HTML,
+                baseUrl: 'https://mediassistrover.duckdns.org',
+              }}
               style={styles.hiddenAudioWebview}
               originWhitelist={['*']}
               javaScriptEnabled
               mediaPlaybackRequiresUserAction={false}
               allowsInlineMediaPlayback
+              ignoreSilentHardwareSwitch
               onLoadEnd={() => {
                 audioWebViewLoadedRef.current = true;
-                if (verifiedTriggeredRef.current && !audioPlayedRef.current) {
-                  playChimeOnce();
+                if (
+                  verifiedTriggeredRef.current &&
+                  nativeChimeFailedRef.current &&
+                  !audioPlayedRef.current
+                ) {
+                  injectWebViewChime();
                 }
               }}
             />
@@ -921,15 +958,15 @@ const styles = StyleSheet.create({
   },
   hiddenAudioBox: {
     position: 'absolute',
-    width: 1,
-    height: 1,
-    opacity: 0,
-    top: -10,
-    left: -10,
+    width: 2,
+    height: 2,
+    opacity: 0.01,
+    top: 0,
+    left: 0,
   },
   hiddenAudioWebview: {
-    width: 1,
-    height: 1,
+    width: 2,
+    height: 2,
     backgroundColor: 'transparent',
   },
   verifiedScreenWrapper: {

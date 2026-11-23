@@ -19,11 +19,13 @@ import { Colors, Spacing, BorderRadius, Shadows, Typography } from '../../consta
 import { StaffHeader } from '../../components/common/StaffHeader';
 import { robotApi, RobotPoseDto, RobotSnapshotResponse } from '../../api/modules/robot.api';
 import {
+  BATTERY_SSE_REFRESH_INTERVAL_MS,
   getMapPollingPlan,
   shouldFetchBatteryTelemetry,
   shouldFetchLocationHistoryFallback,
 } from '../../api/pollingPolicy';
 import { normalizeRobotPose } from '../../components/map/robotPose';
+import { StaffRobotRealtimeStream } from '../../components/map/robotPoseStream';
 import { formatRobotBatteryDisplay } from '../../components/map/robotBattery';
 import { deliveryApi } from '../../api/modules/delivery.api';
 import { scheduleApi } from '../../api/modules/schedule.api';
@@ -357,23 +359,27 @@ export const MapScreen: React.FC = () => {
   const [robotSnapshot, setRobotSnapshot] = useState<RobotSnapshotResponse | null>(null);
   const [robotPose, setRobotPose] = useState<RobotPoseDto | null>(null);
   const [isPoseLive, setIsPoseLive] = useState(false);
+  const [sseConnected, setSseConnected] = useState(false);
+  const [poseEpoch, setPoseEpoch] = useState(0);
   const [isLoadingRobot, setIsLoadingRobot] = useState(false);
   const [deliveryRequests, setDeliveryRequests] = useState<DeliveryResponse[]>([]);
   const [isLoadingQueue, setIsLoadingQueue] = useState(false);
   const activeRobotIdRef = useRef<string | null>(null);
   const telemetryRequestSeqRef = useRef(0);
   const lastBatteryFetchRef = useRef<{ robotId: string; at: number } | null>(null);
+  const lastSnapshotFetchRef = useRef<{ robotId: string; at: number } | null>(null);
   const lastHistoryFallbackRef = useRef<{ robotId: string; at: number } | null>(null);
+  const realtimeStreamRef = useRef<StaffRobotRealtimeStream | null>(null);
   const wasTelemetryActiveRef = useRef(false);
 
   const fetchRobotPoseById = useCallback(
     async (robotId: string, options?: { forceBattery?: boolean }) => {
       activeRobotIdRef.current = robotId;
       const seq = ++telemetryRequestSeqRef.current;
-      const now = Date.now();
+      const requestStartedAtMs = Date.now();
       const shouldFetchBattery = shouldFetchBatteryTelemetry(
         lastBatteryFetchRef.current?.robotId === robotId ? lastBatteryFetchRef.current.at : null,
-        now,
+        requestStartedAtMs,
         Boolean(options?.forceBattery)
       );
 
@@ -404,17 +410,39 @@ export const MapScreen: React.FC = () => {
       const snapshotSucceeded = snapshotResult.status === 'fulfilled';
       if (snapshotSucceeded) {
         const snapshot = snapshotResult.value;
-        setRobotSnapshot(snapshot);
-        if (snapshot?.robot) {
-          setRobotData(snapshot.robot);
-        }
-        const pose = normalizeRobotPose(snapshot?.latestPose);
-        if (pose) {
-          setRobotPose(pose);
-          setIsPoseLive(
-            Boolean(snapshot?.mqttConnected && snapshot?.heartbeatFresh && pose.fresh !== false)
-          );
-          return;
+        lastSnapshotFetchRef.current = { robotId, at: Date.now() };
+
+        const stream = realtimeStreamRef.current;
+        if (stream) {
+          const ordered = stream.applyHttpSnapshot(snapshot, requestStartedAtMs);
+          if (!ordered) {
+            return;
+          }
+          if (ordered.snapshot) {
+            setRobotSnapshot(ordered.snapshot);
+            if (ordered.snapshot.robot) {
+              setRobotData(ordered.snapshot.robot);
+            }
+          }
+          setPoseEpoch(ordered.poseEpoch);
+          if (ordered.pose) {
+            setRobotPose(ordered.pose);
+            setIsPoseLive(ordered.isPoseLive);
+            return;
+          }
+        } else {
+          setRobotSnapshot(snapshot);
+          if (snapshot?.robot) {
+            setRobotData(snapshot.robot);
+          }
+          const pose = normalizeRobotPose(snapshot?.latestPose);
+          if (pose) {
+            setRobotPose(pose);
+            setIsPoseLive(
+              Boolean(snapshot?.mqttConnected && snapshot?.heartbeatFresh && pose.fresh !== false)
+            );
+            return;
+          }
         }
       }
 
@@ -483,6 +511,100 @@ export const MapScreen: React.FC = () => {
     [robotBattery, robotData]
   );
 
+  const isTelemetryViewActive = appState === 'active' && (isFocused || showRobotMonitor);
+
+  // Luồng SSE realtime (`GET /api/v1/robots/{id}/stream`) — chỉ giữ mở khi đang xem Bản đồ / Giám sát
+  // để nhận tọa độ & tuyến đường Nav2 tức thì mà không phải gọi `GET /snapshot` lặp lại mỗi 3-6 giây.
+  useEffect(() => {
+    const robotId = robotData?.robotId;
+    if (!isTelemetryViewActive || !robotId || !authToken) {
+      realtimeStreamRef.current?.stop();
+      realtimeStreamRef.current = null;
+      setSseConnected(false);
+      return;
+    }
+
+    const stream = new StaffRobotRealtimeStream({
+      robotId,
+      getBaseUrl: () => apiClient.getBaseUrl(),
+      getToken: () => apiClient.getToken() || authToken,
+      onUnauthorized: () => apiClient.refreshSession(),
+      onConnectionChange: (connected) => {
+        if (realtimeStreamRef.current === stream) {
+          setSseConnected(connected);
+        }
+      },
+      onUpdate: (update) => {
+        if (activeRobotIdRef.current !== robotId || realtimeStreamRef.current !== stream) {
+          return;
+        }
+        if (update.source !== 'sse-pose' && update.snapshot) {
+          setRobotSnapshot(update.snapshot);
+          if (update.snapshot.robot) {
+            setRobotData(update.snapshot.robot);
+          }
+        }
+        if (update.pose) {
+          setRobotPose(update.pose);
+        }
+        setIsPoseLive(update.isPoseLive);
+        setPoseEpoch(update.poseEpoch);
+      },
+    });
+
+    realtimeStreamRef.current = stream;
+    stream.start();
+
+    return () => {
+      stream.stop();
+      if (realtimeStreamRef.current === stream) {
+        realtimeStreamRef.current = null;
+      }
+      setSseConnected(false);
+    };
+  }, [isTelemetryViewActive, robotData?.robotId, authToken]);
+
+  // Khi SSE đang kết nối ổn định, chỉ làm mới riêng mức pin mỗi 45s thay vì kéo cả snapshot
+  useEffect(() => {
+    const robotId = robotData?.robotId;
+    if (!sseConnected || !isTelemetryViewActive || !robotId) {
+      return;
+    }
+
+    let cancelled = false;
+    const refreshBatteryIfStale = async () => {
+      const nowMs = Date.now();
+      const shouldRefresh = shouldFetchBatteryTelemetry(
+        lastBatteryFetchRef.current?.robotId === robotId ? lastBatteryFetchRef.current.at : null,
+        nowMs,
+        false,
+        BATTERY_SSE_REFRESH_INTERVAL_MS
+      );
+      if (!shouldRefresh) return;
+
+      try {
+        const bat = await robotApi.getRobotBattery(robotId);
+        if (cancelled || activeRobotIdRef.current !== robotId) return;
+        if (bat && (!bat.robotId || bat.robotId === robotId)) {
+          lastBatteryFetchRef.current = { robotId, at: Date.now() };
+          setRobotBattery(bat);
+        }
+      } catch {
+        // Giữ nguyên số pin gần nhất khi request phụ tạm lỗi
+      }
+    };
+
+    void refreshBatteryIfStale();
+    const timer = setInterval(() => {
+      void refreshBatteryIfStale();
+    }, BATTERY_SSE_REFRESH_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [sseConnected, isTelemetryViewActive, robotData?.robotId]);
+
   const mapPollingPlan = getMapPollingPlan({
     isFocused,
     isMonitorOpen: showRobotMonitor,
@@ -492,6 +614,7 @@ export const MapScreen: React.FC = () => {
       robotSnapshot?.activeJobId ||
         jobs.some((job) => job.status === 'RUNNING' || job.status === 'QUEUED')
     ),
+    sseConnected,
   });
 
   useEffect(() => {
@@ -500,10 +623,15 @@ export const MapScreen: React.FC = () => {
       return;
     }
 
-    // Khi quay lại tab Bản đồ hoặc app trở lại foreground -> làm mới ngay vị trí & pin
+    // Khi quay lại tab Bản đồ hoặc dự phòng lúc SSE vừa ngắt -> làm mới ngay (tránh bắn trùng ngay sau fetchRobot)
     if (!wasTelemetryActiveRef.current) {
       wasTelemetryActiveRef.current = true;
-      void fetchRobotPoseById(robotData.robotId, { forceBattery: true });
+      const lastSnap = lastSnapshotFetchRef.current;
+      const recentlyFetched =
+        lastSnap?.robotId === robotData.robotId && Date.now() - lastSnap.at < 1500;
+      if (!recentlyFetched) {
+        void fetchRobotPoseById(robotData.robotId, { forceBattery: true });
+      }
     }
 
     const interval = setInterval(() => {
@@ -1382,6 +1510,7 @@ export const MapScreen: React.FC = () => {
                 onSelectEndpoint={handleSelectBackendEndpoint}
                 robotPose={robotPose}
                 isPoseLive={isPoseLive}
+                poseEpoch={poseEpoch}
                 plannedPath={robotSnapshot?.navigationPlan?.points || null}
                 sosRoute={renderableSosRoute}
               />

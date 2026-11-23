@@ -199,4 +199,51 @@ test('All screens/modals implement focus gating, JPEG tab gating, and shared sta
 
   const headerSrc = read('src/components/common/StaffHeader.tsx');
   assert.match(headerSrc, /useStaffProfileStore/);
+
+  const mapSrc = read('src/screens/main/MapScreen.tsx');
+  assert.match(mapSrc, /StaffRobotRealtimeStream/);
+  assert.match(mapSrc, /BATTERY_SSE_REFRESH_INTERVAL_MS/);
+  assert.match(mapSrc, /poseEpoch=\{poseEpoch\}/);
+
+  const mapViewSrc = read('src/components/map/BackendHospitalMap.tsx');
+  assert.match(mapViewSrc, /LiveRobotAndPathOverlay/);
+  assert.match(mapViewSrc, /PoseInterpolator/);
+  assert.match(mapViewSrc, /splitPlannedPathByProgress/);
+  assert.match(mapViewSrc, /staticFloorLayer/);
+});
+
+test('MapScreen disables HTTP snapshot polling while SSE is connected and relaxes battery refresh to 45s', () => {
+  assert.deepEqual(
+    policy.getMapPollingPlan({
+      isFocused: true,
+      isMonitorOpen: true,
+      appState: 'active',
+      robotStatus: 'BUSY',
+      hasActiveJob: true,
+      sseConnected: true,
+    }),
+    { active: false, intervalMs: 0 }
+  );
+
+  assert.deepEqual(
+    policy.getMapPollingPlan({
+      isFocused: true,
+      isMonitorOpen: false,
+      appState: 'active',
+      robotStatus: 'BUSY',
+      hasActiveJob: true,
+      sseConnected: false,
+    }),
+    { active: true, intervalMs: 3000 }
+  );
+
+  assert.equal(policy.BATTERY_SSE_REFRESH_INTERVAL_MS, 45000);
+  assert.equal(
+    policy.shouldFetchBatteryTelemetry(10_000, 35_000, false, policy.BATTERY_SSE_REFRESH_INTERVAL_MS),
+    false
+  );
+  assert.equal(
+    policy.shouldFetchBatteryTelemetry(10_000, 55_000, false, policy.BATTERY_SSE_REFRESH_INTERVAL_MS),
+    true
+  );
 });

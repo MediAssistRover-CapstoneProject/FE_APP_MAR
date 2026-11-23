@@ -6,6 +6,7 @@ export interface MapPollingInput {
   appState: AppLifecycleState;
   robotStatus?: string | null;
   hasActiveJob: boolean;
+  sseConnected?: boolean;
 }
 
 export interface MapPollingPlan {
@@ -16,6 +17,7 @@ export interface MapPollingPlan {
 export const MAP_BUSY_POLL_MS = 3000;
 export const MAP_IDLE_POLL_MS = 6000;
 export const BATTERY_REFRESH_INTERVAL_MS = 15000;
+export const BATTERY_SSE_REFRESH_INTERVAL_MS = 45000;
 export const LOCATION_HISTORY_FALLBACK_COOLDOWN_MS = 15000;
 
 export const ALERT_FOCUSED_POLL_MS = 5000;
@@ -32,12 +34,13 @@ export const MQTT_PREVIEW_POLL_MS = 2500;
 
 /**
  * Quyết định chu kỳ poll cho MapScreen:
- * - Tạm dừng hoàn toàn khi app xuống nền hoặc người dùng chuyển sang tab khác (trừ khi modal Giám sát đang mở).
- * - Khi đang mở Map và robot di chuyển (`BUSY`/`STARTING`/có job) giữ nguyên 3s để tọa độ mượt; khi đứng yên giãn nhẹ 6s.
+ * - Tạm dừng hoàn toàn khi app xuống nền, người dùng chuyển tab khác (trừ khi modal Giám sát đang mở),
+ *   hoặc luồng SSE realtime (`GET /api/v1/robots/{id}/stream`) đang kết nối ổn định.
+ * - Khi SSE tạm ngắt và đang mở Map: tự động dự phòng bằng HTTP poll 3s lúc di chuyển / 6s lúc đứng yên.
  */
 export function getMapPollingPlan(input: MapPollingInput): MapPollingPlan {
   const isForeground = input.appState === 'active';
-  if (!isForeground || (!input.isFocused && !input.isMonitorOpen)) {
+  if (!isForeground || (!input.isFocused && !input.isMonitorOpen) || input.sseConnected) {
     return { active: false, intervalMs: 0 };
   }
   const isMovingOrMonitored =
@@ -51,16 +54,17 @@ export function getMapPollingPlan(input: MapPollingInput): MapPollingPlan {
   };
 }
 
-/** Chỉ gọi lại `/robots/{id}/battery` mỗi 15s (trừ khi ép làm mới hoặc đổi robot). */
+/** Chỉ gọi lại `/robots/{id}/battery` theo ngưỡng làm mới (mặc định 15s khi poll HTTP, 45s khi chạy SSE). */
 export function shouldFetchBatteryTelemetry(
   lastFetchedAt: number | null | undefined,
   nowMs: number,
-  forceRefresh = false
+  forceRefresh = false,
+  intervalMs = BATTERY_REFRESH_INTERVAL_MS
 ): boolean {
   if (forceRefresh || typeof lastFetchedAt !== 'number' || !Number.isFinite(lastFetchedAt)) {
     return true;
   }
-  return nowMs - lastFetchedAt >= BATTERY_REFRESH_INTERVAL_MS;
+  return nowMs - lastFetchedAt >= intervalMs;
 }
 
 /** Nếu `snapshot` trả về 200 OK nhưng chưa có pose, tránh lặp `/location-history` mỗi 3s. */

@@ -191,7 +191,8 @@ export class ApiClient {
     }
   }
 
-  private async refreshSession(): Promise<boolean> {
+  public async refreshSession(): Promise<boolean> {
+    if (!this.refreshToken) return false;
     if (this.refreshPromise) return this.refreshPromise;
 
     this.refreshPromise = (async () => {

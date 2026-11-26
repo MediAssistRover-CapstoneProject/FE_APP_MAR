@@ -470,10 +470,15 @@ export interface ServiceRequestInfo {
   requestId?: string;
   serviceRequestId?: string;
   requestCode?: string;
+  requestType?: string;
   title?: string;
+  requestNote?: string | null;
   status?: string;
   priority?: string | number;
   createdAt?: string;
+  requestedAt?: string;
+  cancelledAt?: string | null;
+  completedAt?: string | null;
 }
 
 export interface DeliveryResponse {
@@ -485,6 +490,9 @@ export interface DeliveryResponse {
   deliveryEndpointId?: string;
   deliveryGroupId?: string;
   resolvedDeliveryEndpointId?: string;
+  expectedSenderAccountId?: string;
+  expectedReceiverAccountId?: string;
+  receiverShiftId?: string;
   senderAccountId?: string;
   receiverAccountId?: string;
   targetMode?: 'ENDPOINT' | 'ENDPOINT_GROUP';
@@ -706,7 +714,16 @@ export interface OnDutyStaffResponse {
   reason?: string | null;
 }
 // ----- 12. Service Request Types -----
-export type ServiceRequestStatus = 'DRAFT' | 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'CANCELLED' | 'FAILED';
+export type ServiceRequestStatus =
+  | 'DRAFT'
+  | 'SUBMITTED'
+  | 'QUEUED'
+  | 'IN_PROGRESS'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED'
+  | 'RECOVERY_REQUIRED';
 
 export interface ServiceRequestResponse {
   serviceRequestId: string;
@@ -801,6 +818,8 @@ export type JobStatus =
   | 'QUEUED'
   | 'ACCEPTED'
   | 'RUNNING'
+  | 'SUSPENDING'
+  | 'SUSPENDED'
   | 'SUCCEEDED'
   | 'FAILED'
   | 'CANCELLED'
@@ -814,6 +833,11 @@ export interface JobStepResponse {
   resolvedInputsJson?: Record<string, unknown>;
   resultJson?: Record<string, unknown>;
   executionSequenceNo?: number;
+  startedAt?: string | null;
+  endedAt?: string | null;
+  selectedAt?: string | null;
+  errorCode?: string | null;
+  interruptionReason?: string | null;
   interruptionRequestedAt?: string | null;
 }
 
@@ -861,6 +885,9 @@ export interface JobResponse {
   rowVersion?: number;
   beOrchestrated?: boolean;
   selectedJobStepId?: string | null;
+  stopStatus?: string | null;
+  stopRequestedAt?: string | null;
+  stopConfirmedAt?: string | null;
   tasks?: JobTaskResponse[];
   steps?: JobStepResponse[];
 }

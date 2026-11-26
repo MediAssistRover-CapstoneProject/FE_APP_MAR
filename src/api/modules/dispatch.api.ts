@@ -69,12 +69,17 @@ export const dispatchApi = {
   },
 
   /**
-   * 4. Hủy Service Request
+   * 4. Hủy Service Request (bắt buộc truyền { reason } theo CancelRequest của server)
    * Endpoint: POST /api/v1/service-requests/{id}/cancel
    */
-  async cancelServiceRequest(serviceRequestId: string): Promise<ServiceRequestResponse> {
+  async cancelServiceRequest(
+    serviceRequestId: string,
+    reason = 'Nhân viên y tế hủy yêu cầu từ Staff App'
+  ): Promise<ServiceRequestResponse> {
+    const trimmedReason = reason.trim() || 'Nhân viên y tế hủy yêu cầu từ Staff App';
     return apiClient.post<ServiceRequestResponse>(
-      ENDPOINTS.SERVICE_REQUESTS.CANCEL(serviceRequestId)
+      ENDPOINTS.SERVICE_REQUESTS.CANCEL(serviceRequestId),
+      { reason: trimmedReason }
     );
   },
 

@@ -26,7 +26,10 @@ import { deliveryApi, type AuthVerificationPurpose, type DeliveryResponse } from
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import { facilityApi } from '../../api/modules/facility.api';
 import { staffApi } from '../../api/modules/staff.api';
-import { getMissionPollingPlan } from '../../api/pollingPolicy';
+import {
+  getMissionPollingPlan,
+  getMissionTrackingListPollingPlan,
+} from '../../api/pollingPolicy';
 import {
   EndpointResponse,
   JobResponse,
@@ -71,6 +74,7 @@ import {
   UserCheck,
   Clock,
   Truck,
+  Trash2,
 } from 'lucide-react-native';
 import { QRScannerModal } from '../../components/scanning/QRScannerModal';
 import { FaceScanModal } from '../../components/scanning/FaceScanModal';
@@ -108,6 +112,14 @@ import {
 import { robotDeliveryProof } from './robotDeliveryProof';
 import { loadDeliveryAttempt, saveDeliveryAttempt } from './deliveryAttemptStorage';
 import { enrichDeliveryNotificationsWithCatalog } from './deliveryNotifications';
+import { isPastCalendarDay } from './deliveryNotificationOrganizer';
+import {
+  formatJobStatusVi,
+  formatPriorityVi,
+  formatServiceRequestStatusVi,
+  organizeMissionTrackingFeed,
+  resolveDeliveryRequestId,
+} from './deliveryQueueHelper';
 
 interface JobSnapshot {
   job: JobResponse;
@@ -136,7 +148,10 @@ const submissionApi = {
   getRequest: dispatchApi.getServiceRequest,
   findJob: async (requestId: string) => {
     const page = await dispatchApi.getJobs({ requestId, size: 1 });
-    return page.content?.[0];
+    if (page.content?.[0]) return page.content[0];
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    const retryPage = await dispatchApi.getJobs({ requestId, size: 1 });
+    return retryPage.content?.[0];
   },
 };
 
@@ -332,7 +347,18 @@ export const MissionScreen: React.FC = () => {
   const [notes, setNotes] = useState('');
 
   const [recentJobs, setRecentJobs] = useState<JobResponse[]>([]);
+  const [senderDeliveries, setSenderDeliveries] = useState<DeliveryResponse[]>([]);
   const [deliveriesMap, setDeliveriesMap] = useState<Record<string, DeliveryResponse>>({});
+  const [trackingFilter, setTrackingFilter] = useState<'all' | 'active' | 'history'>('all');
+  const [submissionBanner, setSubmissionBanner] = useState<{
+    kind: 'queued' | 'running';
+    title: string;
+    message: string;
+    jobId?: string;
+    requestId?: string;
+    at: number;
+  } | null>(null);
+  const [cancellingRequestId, setCancellingRequestId] = useState<string | null>(null);
   const rawDeliveryNotifications = useDeliveryNotificationStore((s) => s.notifications);
   const notificationJobsById = useDeliveryNotificationStore((s) => s.jobsById);
   const notificationDeliveriesByRequestId = useDeliveryNotificationStore(
@@ -377,6 +403,7 @@ export const MissionScreen: React.FC = () => {
   const deliveriesMapRef = useRef<Record<string, DeliveryResponse>>({});
   const recentJobsRef = useRef<JobResponse[]>([]);
   const snapshotRef = useRef<JobSnapshot | null>(null);
+  const loadRecentJobsRef = useRef<((preferredJobId?: string, opts?: { silent?: boolean }) => Promise<void>) | null>(null);
   const wasMissionPollingRef = useRef(false);
   const prevIsFocusedRef = useRef(isFocused);
   const prevAppStateRef = useRef<AppStateStatus>(appState);
@@ -709,11 +736,24 @@ export const MissionScreen: React.FC = () => {
         selectedJobId.current === jobId &&
         jobReadRevision.current === revision
       ) {
+        const previousStatus = prevSnap?.job?.jobId === jobId ? prevSnap.job.status : undefined;
         setSnapshot(detail);
         setJobError('');
+        setRecentJobs((prev) =>
+          prev.some((j) => j.jobId === detail.job.jobId)
+            ? prev.map((j) => (j.jobId === detail.job.jobId ? { ...j, ...detail.job } : j))
+            : [detail.job, ...prev]
+        );
         const reqId = detail.job.serviceRequestId;
         if (reqId && detail.delivery && !deliveriesMapRef.current[reqId]) {
           setDeliveriesMap((prev) => ({ ...prev, [reqId]: detail.delivery! }));
+        }
+        if (
+          previousStatus &&
+          previousStatus !== detail.job.status &&
+          ['RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'RECOVERY_REQUIRED'].includes(detail.job.status)
+        ) {
+          void loadRecentJobsRef.current?.(undefined, { silent: true });
         }
       }
       return detail;
@@ -796,6 +836,11 @@ export const MissionScreen: React.FC = () => {
     };
   }, []);
 
+  const organizedFeed = useMemo(
+    () => organizeMissionTrackingFeed(recentJobs, senderDeliveries),
+    [recentJobs, senderDeliveries]
+  );
+
   const getJobDisplayInfo = useCallback(
     (job: JobResponse) => {
       const d = job.serviceRequestId ? deliveriesMap[job.serviceRequestId] : undefined;
@@ -845,120 +890,129 @@ export const MissionScreen: React.FC = () => {
       }
 
       const route = `${fromText} → ${toText}`;
+      const recipientName = d?.recipientName || undefined;
 
-      // 3. Trạng thái bằng tiếng Việt
-      let statusLabel = 'Chờ điều phối';
-      let statusColor: string = Colors.warningText;
-      let statusBg = '#FEF3C7';
-
-      switch (job.status) {
-        case 'RUNNING':
-          statusLabel = 'Đang thực hiện';
-          statusColor = Colors.primaryDark;
-          statusBg = '#E0F2FE';
-          break;
-        case 'QUEUED':
-          statusLabel = 'Chờ điều phối';
-          statusColor = Colors.warningText;
-          statusBg = '#FEF3C7';
-          break;
-        case 'ACCEPTED':
-          statusLabel = 'Robot đã nhận';
-          statusColor = '#0369A1';
-          statusBg = '#E0F2FE';
-          break;
-        case 'SUCCEEDED':
-          statusLabel = 'Hoàn tất';
-          statusColor = Colors.successText;
-          statusBg = '#D1FAE5';
-          break;
-        case 'FAILED':
-          statusLabel = 'Thất bại';
-          statusColor = '#B42318';
-          statusBg = '#FEE2E2';
-          break;
-        case 'CANCELLED':
-          statusLabel = 'Đã hủy';
-          statusColor = '#475569';
-          statusBg = '#F1F5F9';
-          break;
-        case 'RECOVERY_REQUIRED':
-          statusLabel = 'Cần kiểm tra';
-          statusColor = Colors.warningText;
-          statusBg = '#FFEDD5';
-          break;
-        default:
-          statusLabel = job.status || 'Chưa rõ';
-      }
+      // 3. Trạng thái & độ ưu tiên bằng tiếng Việt từ helper đồng bộ BE
+      const queuePosition = organizedFeed.queuePositions[job.jobId];
+      const statusBadge = formatJobStatusVi(job.status, {
+        cancelRequestedAt: job.cancelRequestedAt,
+        queuePosition,
+      });
+      const priorityBadge = formatPriorityVi(job.priority);
 
       return {
         title,
         route,
         fromText,
         toText,
-        statusLabel,
-        statusColor,
-        statusBg,
+        recipientName,
+        queuePosition,
+        statusLabel: statusBadge.label,
+        statusColor: statusBadge.color,
+        statusBg: statusBadge.bg,
+        statusBorder: statusBadge.borderColor,
+        priorityLabel: priorityBadge.label,
+        priorityColor: priorityBadge.color,
+        priorityBg: priorityBadge.bg,
         authMethod,
         authMethodLabel,
       };
     },
-    [deliveriesMap, rooms, allEndpoints]
+    [deliveriesMap, rooms, allEndpoints, organizedFeed.queuePositions]
   );
 
-  const loadRecentJobsAndDetail = useCallback(async (preferredJobId?: string) => {
-    const requestScope = scopeRef.current;
-    setIsLoadingJobs(true);
-    try {
-      if (preferredJobId) await followJob(preferredJobId);
-      if (scopeRef.current !== requestScope) return;
-      const page = await dispatchApi.getJobs({ page: 0, size: 20 });
-      if (scopeRef.current !== requestScope) return;
-      const allJobs = page?.content || [];
-      // Lọc các nhiệm vụ giao nhận mà tài khoản được BE cho phép xem
-      const deliveryJobs = allJobs.filter(
-        (j) =>
-          j.serviceRequestId ||
-          Boolean((j.inputJson as any)?.items) ||
-          Boolean((j.inputJson as any)?.pickup_endpoint_id)
-      );
-      setRecentJobs(deliveryJobs);
-      setJobsError('');
+  const loadRecentJobsAndDetail = useCallback(
+    async (preferredJobId?: string, options?: { silent?: boolean }) => {
+      const requestScope = scopeRef.current;
+      const silent = Boolean(options?.silent);
+      if (!silent) {
+        setIsLoadingJobs(true);
+      }
+      try {
+        if (preferredJobId) await followJob(preferredJobId);
+        if (scopeRef.current !== requestScope) return;
+        const effectiveSenderId = (currentSenderAccount?.accountId || user?.accountId || '').trim().toLowerCase();
+        const [page, senderPage] = await Promise.all([
+          dispatchApi.getJobs({ page: 0, size: 30 }),
+          UUID_PATTERN.test(effectiveSenderId)
+            ? deliveryApi
+                .getDeliveryRequests({ senderId: effectiveSenderId, page: 0, size: 25 })
+                .catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        if (scopeRef.current !== requestScope) return;
 
-      // Nạp chi tiết DeliveryResponse cho các job có serviceRequestId chưa có trong cache
-      const missingIds = Array.from(
-        new Set(
-          deliveryJobs
-            .map((j) => j.serviceRequestId)
-            .filter((id): id is string => typeof id === 'string' && id.length > 0)
-            .filter((id) => !deliveriesMapRef.current[id])
-        )
-      );
+        const allJobs = page?.content || [];
+        // Lọc các nhiệm vụ giao nhận mà tài khoản được BE cho phép xem
+        const deliveryJobs = allJobs.filter(
+          (j) =>
+            j.serviceRequestId ||
+            Boolean((j.inputJson as any)?.items) ||
+            Boolean((j.inputJson as any)?.pickup_endpoint_id)
+        );
+        setRecentJobs(deliveryJobs);
+        setJobsError('');
 
-      if (missingIds.length > 0) {
-        void Promise.allSettled(
-          missingIds.map((id) => deliveryApi.getDeliveryById(id))
-        ).then((results) => {
-          if (scopeRef.current !== requestScope) return;
-          const newEntries: Record<string, DeliveryResponse> = {};
-          results.forEach((r, idx) => {
-            if (r.status === 'fulfilled' && r.value) {
-              newEntries[missingIds[idx]] = r.value;
+        const senderList = senderPage?.content || [];
+        if (senderPage) {
+          setSenderDeliveries(senderList);
+        }
+
+        const preloadedEntries: Record<string, DeliveryResponse> = {};
+        for (const item of senderList) {
+          const reqId = resolveDeliveryRequestId(item);
+          if (reqId) {
+            preloadedEntries[reqId] = item as DeliveryResponse;
+          }
+        }
+        if (Object.keys(preloadedEntries).length > 0) {
+          setDeliveriesMap((prev) => {
+            const next = { ...prev, ...preloadedEntries };
+            deliveriesMapRef.current = next;
+            return next;
+          });
+        }
+
+        // Nạp chi tiết DeliveryResponse cho các job có serviceRequestId chưa có trong cache
+        const missingIds = Array.from(
+          new Set(
+            deliveryJobs
+              .map((j) => j.serviceRequestId)
+              .filter((id): id is string => typeof id === 'string' && id.length > 0)
+              .filter((id) => !deliveriesMapRef.current[id] && !preloadedEntries[id])
+          )
+        );
+
+        if (missingIds.length > 0) {
+          void Promise.allSettled(
+            missingIds.map((id) => deliveryApi.getDeliveryById(id))
+          ).then((results) => {
+            if (scopeRef.current !== requestScope) return;
+            const newEntries: Record<string, DeliveryResponse> = {};
+            results.forEach((r, idx) => {
+              if (r.status === 'fulfilled' && r.value) {
+                newEntries[missingIds[idx]] = r.value;
+              }
+            });
+            if (Object.keys(newEntries).length > 0) {
+              setDeliveriesMap((prev) => ({ ...prev, ...newEntries }));
             }
           });
-          if (Object.keys(newEntries).length > 0) {
-            setDeliveriesMap((prev) => ({ ...prev, ...newEntries }));
-          }
-        });
+        }
+      } catch (error) {
+        if (scopeRef.current === requestScope && !silent) {
+          setJobsError((error as { message?: string })?.message || 'Không tải được danh sách nhiệm vụ.');
+        }
+      } finally {
+        if (scopeRef.current === requestScope && !silent) setIsLoadingJobs(false);
       }
-    } catch (error) {
-      if (scopeRef.current === requestScope) {
-        setJobsError((error as { message?: string })?.message || 'Không tải được danh sách nhiệm vụ.');
-      }
-    } finally {
-      if (scopeRef.current === requestScope) setIsLoadingJobs(false);
-    }
-  }, [followJob]);
+    },
+    [followJob, currentSenderAccount?.accountId, user?.accountId]
+  );
+
+  useEffect(() => {
+    loadRecentJobsRef.current = loadRecentJobsAndDetail;
+  }, [loadRecentJobsAndDetail]);
 
   const roomsById = useMemo(() => {
     const map: Record<string, RoomDto> = {};
@@ -993,7 +1047,7 @@ export const MissionScreen: React.FC = () => {
   const deliveryNotifications = useMemo(
     () =>
       enrichDeliveryNotificationsWithCatalog({
-        notifications: rawDeliveryNotifications,
+        notifications: rawDeliveryNotifications.filter((n) => !isPastCalendarDay(n.createdAt)),
         jobsById: notificationJobsById,
         deliveriesByRequestId: notificationDeliveriesByRequestId,
         roomsById,
@@ -1076,6 +1130,10 @@ export const MissionScreen: React.FC = () => {
     setRecentQrVerified(null);
     setRecentFaceVerified(null);
     setRecentJobs([]);
+    setSenderDeliveries([]);
+    setSubmissionBanner(null);
+    setCancellingRequestId(null);
+    setTrackingFilter('all');
     trackingScrollOffset.current = 0;
     setSection('tracking');
     setCreateStep('route');
@@ -1188,6 +1246,44 @@ export const MissionScreen: React.FC = () => {
     ),
     hasPendingResponseButton: Boolean(response),
   });
+
+  const trackingListPollingPlan = getMissionTrackingListPollingPlan({
+    isFocused,
+    appState,
+    isModalOpen: Boolean(
+      scan ||
+        faceMonitorContext ||
+        showPickupRoomModal ||
+        showDeliveryRoomModal ||
+        showMapSheet
+    ),
+    hasActiveOrQueuedItems:
+      organizedFeed.summary.hasActiveOrQueued &&
+      (section === 'tracking' || organizedFeed.summary.queuedCount > 0),
+  });
+
+  useEffect(() => {
+    if (!trackingListPollingPlan.active) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const schedule = () => {
+      timer = setTimeout(async () => {
+        if (stopped || scopeRef.current !== scope) return;
+        await loadRecentJobsAndDetail(undefined, { silent: true });
+        if (!stopped) schedule();
+      }, trackingListPollingPlan.intervalMs);
+    };
+    schedule();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [
+    trackingListPollingPlan.active,
+    trackingListPollingPlan.intervalMs,
+    loadRecentJobsAndDetail,
+    scope,
+  ]);
 
   useEffect(() => {
     const jobId = activeJob?.jobId;
@@ -1453,6 +1549,34 @@ export const MissionScreen: React.FC = () => {
     void saveDeliveryAttempt(scopeRef.current, null).catch(() => {});
   }, []);
 
+  const resetCreateFormAfterSubmit = useCallback(() => {
+    const currentTask = selectedTasks[0] || 'van_chuyen_thuoc';
+    const defaultItemName =
+      currentTask === 'van_chuyen_tai_lieu'
+        ? 'Tài liệu y tế / Hồ sơ bệnh án'
+        : currentTask === 'van_chuyen_mau'
+          ? 'Mẫu máu xét nghiệm / Thuốc đặc trị'
+          : currentTask === 'van_chuyen_vat_tu'
+            ? 'Vật tư y tế'
+            : 'Thuốc theo toa / Vật tư y tế';
+    editedItem.current = false;
+    setItemName(defaultItemName);
+    setQuantity('1');
+    setNotes('');
+    setShowOptions(false);
+    setDeliveryRoom(null);
+    setDeliveryEndpoint(null);
+    setSelectedReceiverStaff(null);
+    setReceiver('');
+    setReceiverAccountId('');
+    setReceiverShiftId(undefined);
+    setRoomDutyWarning(null);
+    setReceiverFaceStatus(null);
+    setReceiverFaceError(null);
+    setSubmitIssue('');
+    setCreateStep('route');
+  }, [selectedTasks]);
+
   const sendDelivery = async (attempt: DeliveryAttempt) => {
     if (submitInFlight.current || scopeRef.current !== scope) return;
     submitInFlight.current = true;
@@ -1465,6 +1589,27 @@ export const MissionScreen: React.FC = () => {
       const job = await continueDeliverySubmission(attempt, submissionApi, current, () => saveDeliveryAttempt(scope, attempt));
       if (!current()) return;
       if (!job?.jobId) {
+        const queuedReq = attempt.requestId
+          ? await submissionApi.getRequest(attempt.requestId).catch(() => undefined)
+          : undefined;
+        if (!current()) return;
+        if (queuedReq && ['SUBMITTED', 'QUEUED', 'IN_PROGRESS'].includes(queuedReq.status)) {
+          await saveDeliveryAttempt(scope, null);
+          if (!current()) return;
+          attemptRef.current = null;
+          setPendingDeliveryLabel('');
+          resetCreateFormAfterSubmit();
+          setSubmissionBanner({
+            kind: 'queued',
+            title: 'Đơn đã vào hàng đợi điều phối',
+            message: 'Robot đang xử lý đơn khác. Hệ thống đã xếp đơn này vào hàng đợi và sẽ tự động chạy ngay khi tới lượt.',
+            requestId: attempt.requestId,
+            at: Date.now(),
+          });
+          setSection('tracking');
+          void loadRecentJobsAndDetail();
+          return;
+        }
         setSubmitIssue('Yêu cầu đã được gửi. Bấm Tìm lại nhiệm vụ để kiểm tra kết quả.');
         return;
       }
@@ -1472,7 +1617,24 @@ export const MissionScreen: React.FC = () => {
       if (!current()) return;
       attemptRef.current = null;
       setPendingDeliveryLabel('');
-      setCreateStep('route');
+      resetCreateFormAfterSubmit();
+      setSubmissionBanner(
+        job.status === 'QUEUED'
+          ? {
+              kind: 'queued',
+              title: 'Đơn đã vào hàng đợi điều phối',
+              message: 'Robot sẽ tự động nhận và chạy đơn này theo thứ tự ưu tiên ngay sau khi hoàn tất đơn trước.',
+              jobId: job.jobId,
+              at: Date.now(),
+            }
+          : {
+              kind: 'running',
+              title: 'Đã gửi nhiệm vụ tới robot',
+              message: 'Robot đang bắt đầu đến điểm lấy hàng (A). Bạn có thể bấm Tạo tiếp đơn mới vào hàng đợi bất cứ lúc nào.',
+              jobId: job.jobId,
+              at: Date.now(),
+            }
+      );
       openJob(job.jobId);
       void loadRecentJobsAndDetail();
     } catch (error) {
@@ -1496,6 +1658,45 @@ export const MissionScreen: React.FC = () => {
       }
     }
   };
+
+  const handleCancelQueuedRequest = useCallback(
+    (reqId: string) => {
+      if (!reqId || cancellingRequestId) return;
+      Alert.alert(
+        'Hủy đơn đang xếp hàng',
+        'Đơn này chưa được robot xuất phát. Bạn có chắc muốn hủy yêu cầu giao hàng trong hàng đợi?',
+        [
+          { text: 'Giữ lại', style: 'cancel' },
+          {
+            text: 'Hủy đơn',
+            style: 'destructive',
+            onPress: async () => {
+              const requestScope = scopeRef.current;
+              setCancellingRequestId(reqId);
+              try {
+                await dispatchApi.cancelServiceRequest(
+                  reqId,
+                  'Nhân viên hủy đơn đang chờ trong hàng đợi'
+                );
+                if (scopeRef.current !== requestScope) return;
+                setSubmissionBanner(null);
+                await loadRecentJobsAndDetail();
+              } catch (err: any) {
+                if (scopeRef.current === requestScope) {
+                  Alert.alert('Không thể hủy đơn', err?.message || 'Vui lòng thử lại sau.');
+                }
+              } finally {
+                if (scopeRef.current === requestScope) {
+                  setCancellingRequestId(null);
+                }
+              }
+            },
+          },
+        ]
+      );
+    },
+    [cancellingRequestId, loadRecentJobsAndDetail]
+  );
 
   const handleSubmit = async () => {
     if (submitCheckInFlight.current || submitInFlight.current || !canSubmit) return;
@@ -1751,6 +1952,107 @@ export const MissionScreen: React.FC = () => {
         ) : undefined}
       >
         {section === 'tracking' && <>
+          {submissionBanner && (
+            <View
+              style={[
+                styles.submissionBanner,
+                submissionBanner.kind === 'queued'
+                  ? styles.submissionBannerQueued
+                  : styles.submissionBannerRunning,
+              ]}
+            >
+              <View style={styles.submissionBannerHeader}>
+                <View style={styles.submissionBannerIcon}>
+                  {submissionBanner.kind === 'queued' ? (
+                    <Clock size={18} color="#B45309" />
+                  ) : (
+                    <CheckCircle2 size={18} color="#047857" />
+                  )}
+                </View>
+                <View style={styles.flex}>
+                  <Text style={styles.submissionBannerTitle}>{submissionBanner.title}</Text>
+                  <Text style={styles.submissionBannerDesc}>{submissionBanner.message}</Text>
+                </View>
+                <TouchableOpacity
+                  onPress={() => setSubmissionBanner(null)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Đóng thông báo gửi đơn"
+                  style={styles.submissionDismissBtn}
+                  activeOpacity={0.7}
+                >
+                  <X size={16} color={Colors.textSecondary} />
+                </TouchableOpacity>
+              </View>
+              <View style={styles.submissionBannerActions}>
+                <TouchableOpacity
+                  style={styles.submissionPrimaryBtn}
+                  onPress={() => {
+                    setSubmissionBanner(null);
+                    setCreateStep('route');
+                    setSection('create');
+                  }}
+                  accessibilityRole="button"
+                  activeOpacity={0.85}
+                >
+                  <Plus size={15} color="#FFFFFF" />
+                  <Text style={styles.submissionPrimaryBtnText}>Tạo tiếp đơn mới</Text>
+                </TouchableOpacity>
+                {submissionBanner.jobId && (
+                  <TouchableOpacity
+                    style={styles.submissionSecondaryBtn}
+                    onPress={() => openJob(submissionBanner.jobId!)}
+                    accessibilityRole="button"
+                    activeOpacity={0.8}
+                  >
+                    <Text style={styles.submissionSecondaryBtnText}>Xem chi tiết</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            </View>
+          )}
+          <View style={styles.queueDashboardCard}>
+            <View style={styles.queueDashboardTop}>
+              <View style={styles.flex}>
+                <Text style={styles.queueDashboardEyebrow}>ĐIỀU PHỐI HÀNG ĐỢI ROBOT</Text>
+                <Text style={styles.queueDashboardTitle}>Theo dõi giao nhận</Text>
+              </View>
+              <TouchableOpacity
+                style={styles.queueDashboardAddBtn}
+                onPress={() => {
+                  setCreateStep('route');
+                  setSection('create');
+                }}
+                accessibilityRole="button"
+                activeOpacity={0.85}
+              >
+                <Plus size={16} color="#FFFFFF" />
+                <Text style={styles.queueDashboardAddText}>Tạo đơn</Text>
+              </TouchableOpacity>
+            </View>
+            <View style={styles.queueKpiRow}>
+              <View style={styles.queueKpiBox}>
+                <View style={styles.queueKpiLabelRow}>
+                  <View style={[styles.queueKpiDot, { backgroundColor: '#38BDF8' }]} />
+                  <Text style={styles.queueKpiLabel}>Đang chạy</Text>
+                </View>
+                <Text style={styles.queueKpiValue}>{organizedFeed.summary.runningCount}</Text>
+              </View>
+              <View style={styles.queueKpiBox}>
+                <View style={styles.queueKpiLabelRow}>
+                  <View style={[styles.queueKpiDot, { backgroundColor: '#FBBF24' }]} />
+                  <Text style={styles.queueKpiLabel}>Hàng đợi</Text>
+                </View>
+                <Text style={styles.queueKpiValue}>{organizedFeed.summary.queuedCount}</Text>
+              </View>
+              <View style={styles.queueKpiBox}>
+                <View style={styles.queueKpiLabelRow}>
+                  <View style={[styles.queueKpiDot, { backgroundColor: '#34D399' }]} />
+                  <Text style={styles.queueKpiLabel}>Hoàn tất</Text>
+                </View>
+                <Text style={styles.queueKpiValue}>{organizedFeed.summary.completedCount}</Text>
+              </View>
+            </View>
+          </View>
           {deliveryNotifications.length > 0 && (
             <View style={styles.deliveryNoticeSection}>
               <View style={styles.deliveryNoticeHeader}>
@@ -1783,7 +2085,14 @@ export const MissionScreen: React.FC = () => {
           )}
           <View style={styles.deliveryJobList}>
             <View style={styles.row}>
-              <Text style={[styles.heading, styles.flex]} accessibilityRole="header">Giao nhận gần đây</Text>
+              <View style={styles.flex}>
+                <Text style={styles.heading} accessibilityRole="header">Danh sách giao nhận</Text>
+                {organizedFeed.summary.queuedCount > 0 && (
+                  <Text style={styles.queueHintSubtext}>
+                    Tự động cập nhật hàng đợi khi robot hoàn tất đơn trước
+                  </Text>
+                )}
+              </View>
               <TouchableOpacity
                 style={styles.iconButton}
                 disabled={isLoadingJobs}
@@ -1798,8 +2107,43 @@ export const MissionScreen: React.FC = () => {
                   : <RefreshCw size={18} color={Colors.heroSurface} />}
               </TouchableOpacity>
             </View>
+            <View style={styles.filterPillsRow}>
+              {[
+                {
+                  id: 'all' as const,
+                  label: `Tất cả (${organizedFeed.activeJobs.length + organizedFeed.unlinkedQueuedRequests.length + organizedFeed.historyJobs.length})`,
+                },
+                {
+                  id: 'active' as const,
+                  label: `Đang xử lý (${organizedFeed.activeJobs.length + organizedFeed.unlinkedQueuedRequests.length})`,
+                },
+                {
+                  id: 'history' as const,
+                  label: `Lịch sử (${organizedFeed.historyJobs.length})`,
+                },
+              ].map((tab) => {
+                const isSelected = trackingFilter === tab.id;
+                return (
+                  <TouchableOpacity
+                    key={tab.id}
+                    style={[styles.filterPill, isSelected && styles.filterPillActive]}
+                    onPress={() => setTrackingFilter(tab.id)}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: isSelected }}
+                    activeOpacity={0.8}
+                  >
+                    <Text style={[styles.filterPillText, isSelected && styles.filterPillTextActive]}>
+                      {tab.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
             {!!jobsError && <Text accessibilityRole="alert" style={styles.error}>{jobsError}</Text>}
-            {recentJobs.length === 0 && !jobsError && (
+            {organizedFeed.activeJobs.length === 0 &&
+              organizedFeed.unlinkedQueuedRequests.length === 0 &&
+              organizedFeed.historyJobs.length === 0 &&
+              !jobsError && (
               <View style={styles.emptyJobsBox}>
                 <View style={styles.emptyJobsIcon}>
                   {isLoadingJobs
@@ -1822,40 +2166,203 @@ export const MissionScreen: React.FC = () => {
                 )}
               </View>
             )}
-            {recentJobs.length > 0 && (
-              <View style={styles.jobListSurface}>
-                {recentJobs.map((job, index) => {
-                  const info = getJobDisplayInfo(activeJob?.jobId === job.jobId ? activeJob : job);
-                  const MethodIcon = info.authMethod === 'FACE_VERIFICATION' ? Camera : QrCode;
-                  return (
-                    <TouchableOpacity
-                      key={job.jobId}
-                      style={[styles.jobItemCard, index > 0 && styles.rowDivider]}
-                      onPress={() => openJob(job.jobId)}
-                      accessibilityRole="button"
-                      activeOpacity={0.75}
-                    >
-                      <View style={styles.jobItemIconBox}><Package size={19} color={Colors.primaryDark} strokeWidth={1.8} /></View>
-                      <View style={styles.jobItemBody}>
-                        <Text style={styles.jobItemTitle} numberOfLines={2}>{info.title}</Text>
-                        <Text style={styles.jobItemRouteText} numberOfLines={2}>{info.route}</Text>
-                        <View style={styles.jobMeta}>
-                          <View style={[styles.jobItemStatusBadge, { backgroundColor: info.statusBg }]}>
-                            <View style={[styles.jobStatusDot, { backgroundColor: info.statusColor }]} />
-                            <Text style={[styles.jobItemStatusText, { color: info.statusColor }]}>{info.statusLabel}</Text>
-                          </View>
-                          <View style={styles.jobMethod}>
-                            <MethodIcon size={13} color={Colors.textSecondary} />
-                            <Text style={styles.jobMethodText}>
-                              {info.authMethod === 'FACE_VERIFICATION' ? 'QR + khuôn mặt' : 'Mã QR'}
+            {(trackingFilter === 'all' || trackingFilter === 'active') &&
+              (organizedFeed.activeJobs.length > 0 || organizedFeed.unlinkedQueuedRequests.length > 0) && (
+              <View style={styles.pipelineSectionGroup}>
+                <Text style={styles.pipelineSectionLabel}>ĐANG VẬN HÀNH & HÀNG ĐỢI</Text>
+                <View style={styles.jobListSurface}>
+                  {organizedFeed.activeJobs.map((job, index) => {
+                    const effectiveJob = activeJob?.jobId === job.jobId ? activeJob : job;
+                    const info = getJobDisplayInfo(effectiveJob);
+                    const MethodIcon = info.authMethod === 'FACE_VERIFICATION' ? Camera : QrCode;
+                    const isQueuedJob = effectiveJob.status === 'QUEUED';
+                    const isCancelling = Boolean(effectiveJob.cancelRequestedAt);
+                    return (
+                      <TouchableOpacity
+                        key={job.jobId}
+                        style={[styles.jobItemCard, index > 0 && styles.rowDivider]}
+                        onPress={() => openJob(job.jobId)}
+                        accessibilityRole="button"
+                        activeOpacity={0.75}
+                      >
+                        <View
+                          style={[
+                            styles.jobItemIconBox,
+                            isQueuedJob
+                              ? styles.jobItemIconBoxQueued
+                              : styles.jobItemIconBoxRunning,
+                          ]}
+                        >
+                          {isQueuedJob ? (
+                            <Clock size={19} color="#B45309" strokeWidth={1.9} />
+                          ) : (
+                            <Truck size={19} color="#0369A1" strokeWidth={1.9} />
+                          )}
+                        </View>
+                        <View style={styles.jobItemBody}>
+                          <View style={styles.jobTitleTopRow}>
+                            <Text style={[styles.jobItemTitle, styles.flex]} numberOfLines={2}>
+                              {info.title}
                             </Text>
+                            <View style={[styles.priorityMiniBadge, { backgroundColor: info.priorityBg }]}>
+                              <Text style={[styles.priorityMiniText, { color: info.priorityColor }]}>
+                                {info.priorityLabel}
+                              </Text>
+                            </View>
+                          </View>
+                          <Text style={styles.jobItemRouteText} numberOfLines={2}>
+                            {info.route}
+                            {info.recipientName ? ` · Nhận: ${info.recipientName}` : ''}
+                          </Text>
+                          <Text style={styles.pipelineHintText} numberOfLines={1}>
+                            {isCancelling
+                              ? 'Đang gửi yêu cầu hủy tới hệ thống...'
+                              : isQueuedJob
+                                ? 'Chờ robot hoàn tất đơn trước để tự xuất phát'
+                                : 'Đang điều phối quy trình giao nhận'}
+                          </Text>
+                          <View style={styles.jobMeta}>
+                            <View style={[styles.jobItemStatusBadge, { backgroundColor: info.statusBg }]}>
+                              <View style={[styles.jobStatusDot, { backgroundColor: info.statusColor }]} />
+                              <Text style={[styles.jobItemStatusText, { color: info.statusColor }]}>{info.statusLabel}</Text>
+                            </View>
+                            <View style={styles.jobMethod}>
+                              <MethodIcon size={13} color={Colors.textSecondary} />
+                              <Text style={styles.jobMethodText}>
+                                {info.authMethod === 'FACE_VERIFICATION' ? 'QR + khuôn mặt' : 'Mã QR'}
+                              </Text>
+                            </View>
+                          </View>
+                        </View>
+                        <ChevronRight size={17} color={Colors.textMuted} />
+                      </TouchableOpacity>
+                    );
+                  })}
+                  {organizedFeed.unlinkedQueuedRequests.map((req, reqIdx) => {
+                    const reqId = resolveDeliveryRequestId(req) || `pending-${reqIdx}`;
+                    const itemTitle = req.items?.[0]?.itemName || req.request?.requestNote || 'Đơn giao hàng mới';
+                    const fromRoom = req.pickupRoomId ? roomsById[req.pickupRoomId]?.roomName : undefined;
+                    const fromEp = req.pickupEndpointId ? endpointsById[req.pickupEndpointId]?.endpointName : undefined;
+                    const toRoom = req.deliveryRoomId ? roomsById[req.deliveryRoomId]?.roomName : undefined;
+                    const toEp = req.deliveryEndpointId ? endpointsById[req.deliveryEndpointId]?.endpointName : undefined;
+                    const routeText = `${fromRoom || fromEp || 'Điểm lấy hàng'} → ${toRoom || toEp || req.recipientName || 'Điểm giao hàng'}`;
+                    const reqBadge = formatServiceRequestStatusVi(req.request?.status);
+                    const reqPriority = formatPriorityVi(
+                      typeof req.request?.priority === 'number' ? req.request.priority : 50
+                    );
+                    const isBusyCancel = cancellingRequestId === reqId;
+                    return (
+                      <View
+                        key={reqId}
+                        style={[
+                          styles.jobItemCard,
+                          (organizedFeed.activeJobs.length > 0 || reqIdx > 0) && styles.rowDivider,
+                        ]}
+                      >
+                        <View style={[styles.jobItemIconBox, styles.jobItemIconBoxQueued]}>
+                          <Clock size={19} color="#B45309" strokeWidth={1.9} />
+                        </View>
+                        <View style={styles.jobItemBody}>
+                          <View style={styles.jobTitleTopRow}>
+                            <Text style={[styles.jobItemTitle, styles.flex]} numberOfLines={2}>
+                              {itemTitle}
+                            </Text>
+                            <View style={[styles.priorityMiniBadge, { backgroundColor: reqPriority.bg }]}>
+                              <Text style={[styles.priorityMiniText, { color: reqPriority.color }]}>
+                                {reqPriority.label}
+                              </Text>
+                            </View>
+                          </View>
+                          <Text style={styles.jobItemRouteText} numberOfLines={2}>
+                            {routeText}
+                            {req.recipientName ? ` · Nhận: ${req.recipientName}` : ''}
+                          </Text>
+                          <Text style={styles.pipelineHintText} numberOfLines={2}>
+                            Đang chờ hệ thống khởi tạo Job & phân công robot
+                          </Text>
+                          <View style={styles.unlinkedReqFooterRow}>
+                            <View style={[styles.jobItemStatusBadge, { backgroundColor: reqBadge.bg }]}>
+                              <View style={[styles.jobStatusDot, { backgroundColor: reqBadge.color }]} />
+                              <Text style={[styles.jobItemStatusText, { color: reqBadge.color }]}>{reqBadge.label}</Text>
+                            </View>
+                            <TouchableOpacity
+                              style={[styles.cancelQueuedBtn, isBusyCancel && styles.disabled]}
+                              disabled={isBusyCancel}
+                              onPress={() => handleCancelQueuedRequest(reqId)}
+                              accessibilityRole="button"
+                              activeOpacity={0.75}
+                            >
+                              {isBusyCancel ? (
+                                <ActivityIndicator size="small" color="#B42318" />
+                              ) : (
+                                <>
+                                  <Trash2 size={13} color="#B42318" />
+                                  <Text style={styles.cancelQueuedBtnText}>Hủy đơn chờ</Text>
+                                </>
+                              )}
+                            </TouchableOpacity>
                           </View>
                         </View>
                       </View>
-                      <ChevronRight size={17} color={Colors.textMuted} />
-                    </TouchableOpacity>
-                  );
-                })}
+                    );
+                  })}
+                </View>
+              </View>
+            )}
+            {trackingFilter === 'active' &&
+              organizedFeed.activeJobs.length === 0 &&
+              organizedFeed.unlinkedQueuedRequests.length === 0 &&
+              organizedFeed.historyJobs.length > 0 && (
+              <View style={styles.emptyJobsBox}>
+                <Text style={styles.emptyJobsTitle}>Hiện không có đơn nào đang chạy hoặc xếp hàng</Text>
+                <TouchableOpacity
+                  style={styles.emptyJobsAction}
+                  onPress={() => setSection('create')}
+                  accessibilityRole="button"
+                  activeOpacity={0.75}
+                >
+                  <Plus size={17} color={Colors.primaryDark} />
+                  <Text style={styles.emptyJobsActionText}>Tạo đơn giao nhận mới</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+            {(trackingFilter === 'all' || trackingFilter === 'history') && organizedFeed.historyJobs.length > 0 && (
+              <View style={styles.pipelineSectionGroup}>
+                <Text style={styles.pipelineSectionLabel}>LỊCH SỬ GẦN ĐÂY</Text>
+                <View style={styles.jobListSurface}>
+                  {organizedFeed.historyJobs.map((job, index) => {
+                    const info = getJobDisplayInfo(activeJob?.jobId === job.jobId ? activeJob : job);
+                    const MethodIcon = info.authMethod === 'FACE_VERIFICATION' ? Camera : QrCode;
+                    return (
+                      <TouchableOpacity
+                        key={job.jobId}
+                        style={[styles.jobItemCard, index > 0 && styles.rowDivider]}
+                        onPress={() => openJob(job.jobId)}
+                        accessibilityRole="button"
+                        activeOpacity={0.75}
+                      >
+                        <View style={styles.jobItemIconBox}><Package size={19} color={Colors.primaryDark} strokeWidth={1.8} /></View>
+                        <View style={styles.jobItemBody}>
+                          <Text style={styles.jobItemTitle} numberOfLines={2}>{info.title}</Text>
+                          <Text style={styles.jobItemRouteText} numberOfLines={2}>{info.route}</Text>
+                          <View style={styles.jobMeta}>
+                            <View style={[styles.jobItemStatusBadge, { backgroundColor: info.statusBg }]}>
+                              <View style={[styles.jobStatusDot, { backgroundColor: info.statusColor }]} />
+                              <Text style={[styles.jobItemStatusText, { color: info.statusColor }]}>{info.statusLabel}</Text>
+                            </View>
+                            <View style={styles.jobMethod}>
+                              <MethodIcon size={13} color={Colors.textSecondary} />
+                              <Text style={styles.jobMethodText}>
+                                {info.authMethod === 'FACE_VERIFICATION' ? 'QR + khuôn mặt' : 'Mã QR'}
+                              </Text>
+                            </View>
+                          </View>
+                        </View>
+                        <ChevronRight size={17} color={Colors.textMuted} />
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
               </View>
             )}
           </View>
@@ -1866,14 +2373,69 @@ export const MissionScreen: React.FC = () => {
             handoffCardYRef.current = event.nativeEvent.layout.y;
           }}
         >
+          {submissionBanner && (
+            <View
+              style={[
+                styles.submissionBanner,
+                submissionBanner.kind === 'queued'
+                  ? styles.submissionBannerQueued
+                  : styles.submissionBannerRunning,
+              ]}
+            >
+              <View style={styles.submissionBannerHeader}>
+                <View style={styles.submissionBannerIcon}>
+                  {submissionBanner.kind === 'queued' ? (
+                    <Clock size={18} color="#B45309" />
+                  ) : (
+                    <CheckCircle2 size={18} color="#047857" />
+                  )}
+                </View>
+                <View style={styles.flex}>
+                  <Text style={styles.submissionBannerTitle}>{submissionBanner.title}</Text>
+                  <Text style={styles.submissionBannerDesc}>{submissionBanner.message}</Text>
+                </View>
+                <TouchableOpacity
+                  onPress={() => setSubmissionBanner(null)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Đóng thông báo gửi đơn"
+                  style={styles.submissionDismissBtn}
+                  activeOpacity={0.7}
+                >
+                  <X size={16} color={Colors.textSecondary} />
+                </TouchableOpacity>
+              </View>
+              <View style={styles.submissionBannerActions}>
+                <TouchableOpacity
+                  style={styles.submissionPrimaryBtn}
+                  onPress={() => {
+                    setSubmissionBanner(null);
+                    setCreateStep('route');
+                    setSection('create');
+                  }}
+                  accessibilityRole="button"
+                  activeOpacity={0.85}
+                >
+                  <Plus size={15} color="#FFFFFF" />
+                  <Text style={styles.submissionPrimaryBtnText}>Tạo tiếp đơn mới</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
           {!!jobError && <Text accessibilityRole="alert" style={styles.error}>{jobError}</Text>}
           {activeJob && activeJobInfo ? <>
             <View style={styles.jobDetailOverview}>
               <View style={styles.jobDetailStatusRow}>
                 <Text style={styles.detailCode}>{activeJob.jobCode}</Text>
-                <View style={[styles.jobItemStatusBadge, { backgroundColor: activeJobInfo.statusBg }]}>
-                  <View style={[styles.jobStatusDot, { backgroundColor: activeJobInfo.statusColor }]} />
-                  <Text style={[styles.jobItemStatusText, { color: activeJobInfo.statusColor }]}>{activeJobInfo.statusLabel}</Text>
+                <View style={styles.detailBadgesRow}>
+                  <View style={[styles.priorityMiniBadge, { backgroundColor: activeJobInfo.priorityBg }]}>
+                    <Text style={[styles.priorityMiniText, { color: activeJobInfo.priorityColor }]}>
+                      {activeJobInfo.priorityLabel}
+                    </Text>
+                  </View>
+                  <View style={[styles.jobItemStatusBadge, { backgroundColor: activeJobInfo.statusBg }]}>
+                    <View style={[styles.jobStatusDot, { backgroundColor: activeJobInfo.statusColor }]} />
+                    <Text style={[styles.jobItemStatusText, { color: activeJobInfo.statusColor }]}>{activeJobInfo.statusLabel}</Text>
+                  </View>
                 </View>
               </View>
               <Text style={styles.detailTitle} accessibilityRole="header">{activeJobInfo.title}</Text>
@@ -1901,7 +2463,7 @@ export const MissionScreen: React.FC = () => {
             <View style={styles.stepProgressCard}>
               <View style={styles.stepProgressHeader}>
                 <View style={styles.stepProgressIcon}>
-                  {activeJob.status === 'QUEUED' ? (
+                  {activeJob.status === 'QUEUED' || activeJob.status === 'SUSPENDED' || activeJob.status === 'SUSPENDING' ? (
                     <Clock size={20} color={Colors.warningText} />
                   ) : activeJob.status === 'SUCCEEDED' ? (
                     <CheckCircle2 size={20} color={Colors.successText} />
@@ -1924,6 +2486,10 @@ export const MissionScreen: React.FC = () => {
                     ? 'Nhiệm vụ gặp lỗi'
                     : activeJob.status === 'CANCELLED'
                     ? 'Nhiệm vụ đã hủy'
+                    : activeJob.status === 'SUSPENDING'
+                    ? 'Đang tạm dừng nhiệm vụ'
+                    : activeJob.status === 'SUSPENDED'
+                    ? 'Nhiệm vụ đang tạm hoãn'
                     : currentStepCode === 'AUTH_SENDER'
                     ? 'Xác thực người gửi bằng mã QR'
                     : currentStepCode === 'AUTH_RECEIVER'
@@ -1936,6 +2502,8 @@ export const MissionScreen: React.FC = () => {
                       ).replace(/^\d+\.\s*/, '')
                     : activeJob.status === 'ACCEPTED'
                     ? 'Robot đã nhận nhiệm vụ'
+                    : activeJobInfo.queuePosition
+                    ? `Đơn đang ở vị trí ${activeJobInfo.statusLabel}`
                     : 'Chờ điều phối robot'}
                 </Text>
               </View>
@@ -1944,8 +2512,10 @@ export const MissionScreen: React.FC = () => {
                   ? 'Hàng đã được bàn giao tại điểm nhận.'
                   : activeJob.status === 'FAILED' || activeJob.status === 'CANCELLED'
                   ? 'Đã kết thúc luồng bàn giao.'
+                  : activeJob.status === 'SUSPENDING' || activeJob.status === 'SUSPENDED'
+                  ? 'Hệ thống đang tạm giữ nhiệm vụ và sẽ tiếp tục khi robot sẵn sàng.'
                   : activeJob.status === 'QUEUED'
-                  ? 'Hệ thống sẽ điều robot đến điểm lấy hàng khi robot sẵn sàng.'
+                  ? 'Hệ thống sẽ điều robot đến điểm lấy hàng ngay khi robot hoàn thành nhiệm vụ ưu tiên trước đó.'
                   : currentStep?.stepCodeSnapshot === 'MOVE_SENDER'
                   ? 'Robot đang tự hành di chuyển đến Điểm lấy hàng A. Vui lòng đợi Robot tới nơi, nút hiện mã QR sẽ tự động kích hoạt.'
                   : currentStep?.stepCodeSnapshot === 'AUTH_SENDER'
@@ -1984,6 +2554,38 @@ export const MissionScreen: React.FC = () => {
                   ? 'Hãy kiểm tra nắp tủ đã khóa chắc chắn và bấm xác nhận hoàn tất giao nhận.'
                   : 'Theo dõi chỉ dẫn hiển thị trên màn hình.'}
               </Text>
+              {activeJob.status === 'QUEUED' && !activeJob.cancelRequestedAt && (
+                <View style={styles.queuedTimelineBox}>
+                  <View style={styles.queuedStepsRow}>
+                    <View style={styles.queuedStepItem}>
+                      <View style={[styles.queuedStepDot, styles.queuedStepDotDone]} />
+                      <Text style={styles.queuedStepLabelDone}>Đã xếp hàng</Text>
+                    </View>
+                    <View style={styles.queuedStepConnector} />
+                    <View style={styles.queuedStepItem}>
+                      <View style={[styles.queuedStepDot, styles.queuedStepDotActive]} />
+                      <Text style={styles.queuedStepLabelActive}>Chờ robot rảnh</Text>
+                    </View>
+                    <View style={styles.queuedStepConnector} />
+                    <View style={styles.queuedStepItem}>
+                      <View style={styles.queuedStepDot} />
+                      <Text style={styles.queuedStepLabel}>Xuất phát tới A</Text>
+                    </View>
+                  </View>
+                  <TouchableOpacity
+                    style={styles.detailCreateAnotherBtn}
+                    onPress={() => {
+                      setCreateStep('route');
+                      setSection('create');
+                    }}
+                    accessibilityRole="button"
+                    activeOpacity={0.8}
+                  >
+                    <Plus size={15} color={Colors.primaryDark} />
+                    <Text style={styles.detailCreateAnotherText}>Tạo thêm đơn vào hàng đợi</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
 
               {!!activeJob.failureReason && <Text style={styles.error}>{activeJob.failureReason}</Text>}
               {runningStep && !!assignedAccount && (
@@ -1996,6 +2598,18 @@ export const MissionScreen: React.FC = () => {
                   </Text>
                 </View>
               )}
+              {snapshot?.delivery?.expectedReceiverAccountId &&
+                senderAccountId &&
+                snapshot.delivery.expectedReceiverAccountId.toLowerCase() === senderAccountId &&
+                ['QUEUED', 'ACCEPTED', 'RUNNING'].includes(activeJob.status) &&
+                phase !== 'receiver' && (
+                  <View style={styles.receiverWaitingStrip}>
+                    <Clock size={14} color="#0369A1" />
+                    <Text style={styles.receiverWaitingText}>
+                      Bạn là người nhận đơn này · Màn hình đang tự động theo dõi robot và sẽ mở bước quét mã / nhận hàng ngay khi robot tới điểm giao.
+                    </Text>
+                  </View>
+                )}
               {runningStep && !myTurn && <Text style={styles.muted}>Đang chờ nhân viên được phân công thực hiện bước này.</Text>}
             </View>
 
@@ -4033,5 +4647,337 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: Colors.textSecondary,
     marginTop: 2,
+  },
+  submissionBanner: {
+    borderRadius: 16,
+    padding: 14,
+    borderWidth: 1,
+    gap: 10,
+  },
+  submissionBannerQueued: {
+    backgroundColor: '#FFFBEB',
+    borderColor: '#FDE68A',
+  },
+  submissionBannerRunning: {
+    backgroundColor: '#ECFDF5',
+    borderColor: '#A7F3D0',
+  },
+  submissionBannerHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  submissionBannerIcon: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  submissionBannerTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#132D41',
+    lineHeight: 19,
+  },
+  submissionBannerDesc: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: '#485D71',
+    marginTop: 2,
+  },
+  submissionDismissBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  submissionBannerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  submissionPrimaryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    minHeight: 38,
+    paddingHorizontal: 14,
+    borderRadius: 10,
+    backgroundColor: Colors.actionSurface,
+  },
+  submissionPrimaryBtnText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  submissionSecondaryBtn: {
+    minHeight: 38,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#DCE6ED',
+    justifyContent: 'center',
+  },
+  submissionSecondaryBtnText: {
+    color: Colors.primaryDark,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  queueDashboardCard: {
+    backgroundColor: Colors.heroSurface,
+    borderRadius: 18,
+    padding: 16,
+    gap: 14,
+  },
+  queueDashboardTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  queueDashboardEyebrow: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+    color: '#8BBBD4',
+  },
+  queueDashboardTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: Colors.textInverse,
+    marginTop: 2,
+  },
+  queueDashboardAddBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    minHeight: 40,
+    paddingHorizontal: 14,
+    borderRadius: 12,
+    backgroundColor: Colors.actionSurface,
+  },
+  queueDashboardAddText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  queueKpiRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  queueKpiBox: {
+    flex: 1,
+    backgroundColor: '#1B3D57',
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 10,
+    gap: 4,
+  },
+  queueKpiLabelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  queueKpiDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  queueKpiLabel: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#C7DCE8',
+  },
+  queueKpiValue: {
+    fontSize: 20,
+    fontWeight: '800',
+    color: '#FFFFFF',
+    fontVariant: ['tabular-nums'],
+  },
+  queueHintSubtext: {
+    fontSize: 12,
+    color: '#526478',
+    marginTop: 2,
+  },
+  filterPillsRow: {
+    flexDirection: 'row',
+    gap: 8,
+    flexWrap: 'wrap',
+  },
+  filterPill: {
+    minHeight: 38,
+    paddingHorizontal: 13,
+    borderRadius: 999,
+    backgroundColor: Colors.surface,
+    borderWidth: 1,
+    borderColor: '#DCE6ED',
+    justifyContent: 'center',
+  },
+  filterPillActive: {
+    backgroundColor: Colors.actionSurface,
+    borderColor: Colors.actionSurface,
+  },
+  filterPillText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#526478',
+  },
+  filterPillTextActive: {
+    color: '#FFFFFF',
+  },
+  pipelineSectionGroup: {
+    gap: 8,
+  },
+  pipelineSectionLabel: {
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.6,
+    color: '#526478',
+    paddingHorizontal: 2,
+  },
+  jobItemIconBoxRunning: {
+    backgroundColor: '#E0F2FE',
+  },
+  jobItemIconBoxQueued: {
+    backgroundColor: '#FEF3C7',
+  },
+  jobTitleTopRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+  priorityMiniBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  priorityMiniText: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  pipelineHintText: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: Colors.primaryDark,
+    fontWeight: '600',
+  },
+  unlinkedReqFooterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginTop: 4,
+  },
+  cancelQueuedBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+  },
+  cancelQueuedBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#B42318',
+  },
+  detailBadgesRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  queuedTimelineBox: {
+    marginTop: 4,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: '#E6EDF2',
+    gap: 12,
+  },
+  queuedStepsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  queuedStepItem: {
+    alignItems: 'center',
+    gap: 5,
+    flexShrink: 1,
+  },
+  queuedStepDot: {
+    width: 12,
+    height: 12,
+    borderRadius: 6,
+    backgroundColor: '#CBD5E1',
+  },
+  queuedStepDotDone: {
+    backgroundColor: '#10B981',
+  },
+  queuedStepDotActive: {
+    backgroundColor: '#F59E0B',
+  },
+  queuedStepConnector: {
+    flex: 1,
+    height: 2,
+    backgroundColor: '#DCE6ED',
+    marginBottom: 16,
+    marginHorizontal: 4,
+  },
+  queuedStepLabel: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#64748B',
+    textAlign: 'center',
+  },
+  queuedStepLabelDone: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#047857',
+    textAlign: 'center',
+  },
+  queuedStepLabelActive: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#B45309',
+    textAlign: 'center',
+  },
+  detailCreateAnotherBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    minHeight: 44,
+    borderRadius: 12,
+    backgroundColor: '#EAF4FA',
+    borderWidth: 1,
+    borderColor: '#CBE3F2',
+  },
+  detailCreateAnotherText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: Colors.primaryDark,
+  },
+  receiverWaitingStrip: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    backgroundColor: '#E0F2FE',
+    borderWidth: 1,
+    borderColor: '#BAE6FD',
+    borderRadius: 12,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+  },
+  receiverWaitingText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '600',
+    color: '#0369A1',
   },
 });

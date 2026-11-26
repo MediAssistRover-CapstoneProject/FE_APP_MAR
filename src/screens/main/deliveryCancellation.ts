@@ -19,7 +19,7 @@ export function ownsDelivery(snapshot: CancellationSnapshot, accountId?: string)
 
 export function canCancelDelivery(snapshot: CancellationSnapshot, accountId?: string): boolean {
   return ownsDelivery(snapshot, accountId) &&
-    ['QUEUED', 'ACCEPTED', 'RUNNING'].includes(snapshot.job.status) &&
+    ['QUEUED', 'ACCEPTED', 'RUNNING', 'SUSPENDING', 'SUSPENDED'].includes(snapshot.job.status) &&
     !snapshot.job.cancelRequestedAt &&
     !['COMPLETED', 'FAILED', 'CANCELLED', 'RECOVERY_REQUIRED'].includes(snapshot.delivery!.request.status);
 }
@@ -38,6 +38,9 @@ export function cancellationMessage(snapshot: CancellationSnapshot): string {
   if (job.status === 'CANCELLED') return 'BE đã xác nhận nhiệm vụ đã hủy. Nếu còn hàng trong thùng, liên hệ người điều phối để thu hồi.';
   if (job.status === 'SUCCEEDED') return 'Nhiệm vụ đã hoàn tất, không thể hủy.';
   if (job.status === 'FAILED') return 'Nhiệm vụ đã kết thúc với lỗi. Hãy kiểm tra trạng thái robot trước khi xử lý hàng.';
+  if (job.status === 'QUEUED') {
+    return 'Đã gửi yêu cầu hủy đơn trong hàng đợi. Đang chờ hệ thống cập nhật trạng thái; chưa xác nhận robot đã dừng.';
+  }
   return 'Đã gửi yêu cầu hủy. Đang chờ BE và robot xử lý; chưa xác nhận robot đã dừng. Không gửi thêm thao tác giao nhận.';
 }
 

@@ -1,0 +1,438 @@
+import type { AlertResponse, IncidentResponse } from '../../api/types';
+import type {
+  DeliveryDayGroup,
+  DeliveryMonthGroup,
+  DeliveryOrderLifecycleState,
+  OrganizedDeliveryNotificationItem,
+} from './deliveryNotificationOrganizer';
+
+export type SosFeedFilterTab = 'all' | 'unread' | 'sos' | 'delivery';
+
+export interface SosFacebookFeedEntry {
+  id: string;
+  kind: 'SOS' | 'DELIVERY';
+  isUnread: boolean;
+  isActiveEmergency: boolean;
+  alertId: string;
+  incidentId?: string | null;
+  title: string;
+  subtitle: string;
+  statusLabel: string;
+  relativeTime: string;
+  timestampMs: number;
+  sosSubKind?: 'FALL' | 'GESTURE_SOS' | 'BUTTON_SOS' | 'OTHER';
+  deliveryItem?: OrganizedDeliveryNotificationItem;
+  alertItem?: AlertResponse;
+  linkedIncident?: IncidentResponse;
+}
+
+const LIFECYCLE_NEW_RANK: Record<DeliveryOrderLifecycleState, number> = {
+  ARRIVED_ACTIONABLE: 0,
+  APPROACHING_ACTIONABLE: 1,
+  CREATED_ACTIONABLE: 2,
+  RECEIVED_PENDING_FINISH: 3,
+  COMPLETED: 4,
+  EXPIRED_LOCKED: 5,
+  CANCELLED_LOCKED: 6,
+  FAILED_STUCK_LOCKED: 7,
+};
+
+function normalizeId(value?: string | null): string {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+function toNormalizedSet(keys?: Iterable<string> | null): Set<string> {
+  const set = new Set<string>();
+  if (!keys) return set;
+  for (const key of keys) {
+    const normalized = normalizeId(key);
+    if (normalized) set.add(normalized);
+  }
+  return set;
+}
+
+function parseTimestampMs(iso?: string | null): number {
+  if (!iso || typeof iso !== 'string') return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+export function formatFacebookRelativeTime(
+  isoDate?: string | null,
+  nowMs: number = Date.now(),
+  tzOffsetMinutes?: number
+): string {
+  if (!isoDate || typeof isoDate !== 'string') return 'Vừa xong';
+  const targetMs = Date.parse(isoDate);
+  if (!Number.isFinite(targetMs)) return 'Vừa xong';
+
+  const diffMs = Math.max(0, nowMs - targetMs);
+  if (diffMs < 60_000) return 'Vừa xong';
+  if (diffMs < 3_600_000) {
+    return `${Math.max(1, Math.floor(diffMs / 60_000))} phút`;
+  }
+  if (diffMs < 86_400_000) {
+    return `${Math.max(1, Math.floor(diffMs / 3_600_000))} giờ`;
+  }
+  if (diffMs < 7 * 86_400_000) {
+    return `${Math.max(1, Math.floor(diffMs / 86_400_000))} ngày`;
+  }
+
+  const useFixedOffset =
+    typeof tzOffsetMinutes === 'number' && Number.isFinite(tzOffsetMinutes);
+  const d = useFixedOffset ? new Date(targetMs + tzOffsetMinutes * 60_000) : new Date(targetMs);
+  const day = useFixedOffset ? d.getUTCDate() : d.getDate();
+  const month = (useFixedOffset ? d.getUTCMonth() : d.getMonth()) + 1;
+  const hours = useFixedOffset ? d.getUTCHours() : d.getHours();
+  const minutes = useFixedOffset ? d.getUTCMinutes() : d.getMinutes();
+  return `${pad2(day)}/${pad2(month)} lúc ${pad2(hours)}:${pad2(minutes)}`;
+}
+
+export function buildDeliveryReadKey(alertId?: string | null): string {
+  const id = normalizeId(alertId);
+  return id ? `alert:${id}` : '';
+}
+
+export function buildSosReadKey(alertId?: string | null): string {
+  const id = normalizeId(alertId);
+  return id ? `sos:${id}` : '';
+}
+
+export function isDeliveryItemUnread(
+  item: Pick<
+    OrganizedDeliveryNotificationItem,
+    'alertId' | 'isLocked' | 'lifecycleState' | 'isCompleted'
+  >,
+  readKeys: Iterable<string>
+): boolean {
+  if (!item || item.isLocked || item.lifecycleState === 'COMPLETED' || item.isCompleted) {
+    return false;
+  }
+  const readKey = buildDeliveryReadKey(item.alertId);
+  if (!readKey) return false;
+  const readSet = toNormalizedSet(readKeys);
+  return !readSet.has(readKey);
+}
+
+export function collectStaffBellCandidateIds(params: {
+  isSosDuty: boolean;
+  organizedDeliveryItems: Array<
+    Pick<
+      OrganizedDeliveryNotificationItem,
+      'alertId' | 'isLocked' | 'lifecycleState' | 'isCompleted'
+    >
+  >;
+  emergencyAlerts?: Array<Pick<AlertResponse, 'alertId' | 'status' | 'notificationType'>>;
+}): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+
+  const pushUnique = (key: string) => {
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    result.push(key);
+  };
+
+  for (const item of params.organizedDeliveryItems || []) {
+    if (!item || item.isLocked || item.lifecycleState === 'COMPLETED' || item.isCompleted) {
+      continue;
+    }
+    pushUnique(buildDeliveryReadKey(item.alertId));
+  }
+
+  if (params.isSosDuty && Array.isArray(params.emergencyAlerts)) {
+    for (const alert of params.emergencyAlerts) {
+      if (!alert?.alertId) continue;
+      const typeUpper = String(alert.notificationType || '').trim().toUpperCase();
+      if (typeUpper.startsWith('DELIVERY_')) continue;
+      const statusUpper = String(alert.status || '').trim().toUpperCase();
+      if (statusUpper === 'OPEN' || statusUpper === 'ACKNOWLEDGED') {
+        pushUnique(buildSosReadKey(alert.alertId));
+      }
+    }
+  }
+
+  return result;
+}
+
+export function computeBellUnseenCount(params: {
+  candidateIds: string[];
+  bellSeenKeys: Iterable<string>;
+  isBellTabFocused: boolean;
+}): { unseenCount: number; unseenIds: string[] } {
+  if (params.isBellTabFocused) {
+    return { unseenCount: 0, unseenIds: [] };
+  }
+  const seenSet = toNormalizedSet(params.bellSeenKeys);
+  const unseenIds: string[] = [];
+  const dedup = new Set<string>();
+
+  for (const rawId of params.candidateIds || []) {
+    const id = normalizeId(rawId);
+    if (!id || dedup.has(id) || seenSet.has(id)) continue;
+    dedup.add(id);
+    unseenIds.push(id);
+  }
+
+  return {
+    unseenCount: unseenIds.length,
+    unseenIds,
+  };
+}
+
+export function partitionFacebookDeliveryFeed(params: {
+  monthGroups: DeliveryMonthGroup[];
+  readKeys: Iterable<string>;
+}): {
+  newItems: OrganizedDeliveryNotificationItem[];
+  earlierMonthGroups: DeliveryMonthGroup[];
+  unreadCount: number;
+} {
+  const readSet = toNormalizedSet(params.readKeys);
+  const newItems: OrganizedDeliveryNotificationItem[] = [];
+  const earlierMonthGroups: DeliveryMonthGroup[] = [];
+
+  for (const monthGroup of params.monthGroups || []) {
+    const filteredDays: DeliveryDayGroup[] = [];
+    for (const dayGroup of monthGroup.days || []) {
+      const earlierItems: OrganizedDeliveryNotificationItem[] = [];
+      for (const item of dayGroup.items || []) {
+        if (isDeliveryItemUnread(item, readSet)) {
+          newItems.push(item);
+        } else {
+          earlierItems.push(item);
+        }
+      }
+      if (earlierItems.length > 0) {
+        filteredDays.push({
+          ...dayGroup,
+          items: earlierItems,
+        });
+      }
+    }
+    if (filteredDays.length > 0) {
+      earlierMonthGroups.push({
+        ...monthGroup,
+        days: filteredDays,
+      });
+    }
+  }
+
+  newItems.sort((a, b) => {
+    const rankDiff =
+      (LIFECYCLE_NEW_RANK[a.lifecycleState] ?? 9) - (LIFECYCLE_NEW_RANK[b.lifecycleState] ?? 9);
+    if (rankDiff !== 0) return rankDiff;
+    return parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt);
+  });
+
+  return {
+    newItems,
+    earlierMonthGroups,
+    unreadCount: newItems.length,
+  };
+}
+
+function classifySosSubKind(
+  alert: AlertResponse,
+  incident?: IncidentResponse
+): 'FALL' | 'GESTURE_SOS' | 'BUTTON_SOS' | 'OTHER' {
+  const alertType = String(alert.notificationType || '').toUpperCase();
+  const incidentType = String(incident?.incidentType || '').toUpperCase();
+  if (
+    incidentType.includes('FALL') ||
+    alertType.includes('FALL')
+  ) {
+    return 'FALL';
+  }
+  if (
+    incidentType.includes('GESTURE') ||
+    alertType.includes('GESTURE')
+  ) {
+    return 'GESTURE_SOS';
+  }
+  if (
+    incidentType.includes('SOS') ||
+    alertType.includes('SOS')
+  ) {
+    return 'BUTTON_SOS';
+  }
+  return 'OTHER';
+}
+
+function buildSosEntryTitle(
+  subKind: 'FALL' | 'GESTURE_SOS' | 'BUTTON_SOS' | 'OTHER',
+  alert: AlertResponse
+): string {
+  switch (subKind) {
+    case 'FALL':
+      return 'Cảnh báo AI: Nghi người bị té ngã';
+    case 'GESTURE_SOS':
+      return 'Cảnh báo AI: Tín hiệu SOS tự động';
+    case 'BUTTON_SOS':
+      return 'Tín hiệu SOS khẩn cấp từ Robot';
+    default:
+      return alert.notificationType || 'Cảnh báo khẩn cấp';
+  }
+}
+
+function buildSosEntryStatusLabel(
+  alertStatus: string,
+  incidentStatus?: string
+): { label: string; isTerminal: boolean } {
+  const incUpper = String(incidentStatus || '').trim().toUpperCase();
+  const alertUpper = String(alertStatus || '').trim().toUpperCase();
+
+  if (incUpper === 'FALSE_ALARM') return { label: 'Báo nhầm', isTerminal: true };
+  if (incUpper === 'CLOSED' || (!incUpper && alertUpper === 'CLOSED')) {
+    return { label: 'Đã đóng', isTerminal: true };
+  }
+  if (incUpper === 'RESOLVED' || (!incUpper && alertUpper === 'RESOLVED')) {
+    return { label: 'Đã giải quyết', isTerminal: true };
+  }
+  if (incUpper === 'IN_PROGRESS') return { label: 'Đang xử lý', isTerminal: false };
+  if (incUpper === 'ACKNOWLEDGED' || alertUpper === 'ACKNOWLEDGED') {
+    return { label: 'Đã tiếp nhận', isTerminal: false };
+  }
+  return { label: 'Đang xảy ra', isTerminal: false };
+}
+
+export function buildSosUnifiedFacebookFeed(params: {
+  emergencyAlerts: AlertResponse[];
+  incidents: IncidentResponse[];
+  deliveryItems: OrganizedDeliveryNotificationItem[];
+  readKeys: Iterable<string>;
+  filter?: SosFeedFilterTab;
+  nowMs?: number;
+  tzOffsetMinutes?: number;
+}): {
+  newEntries: SosFacebookFeedEntry[];
+  earlierEntries: SosFacebookFeedEntry[];
+  unreadCount: number;
+  sosCount: number;
+  deliveryCount: number;
+  totalCount: number;
+} {
+  const nowMs =
+    typeof params.nowMs === 'number' && Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
+  const readSet = toNormalizedSet(params.readKeys);
+  const filter = params.filter || 'all';
+
+  const incidentsById = new Map<string, IncidentResponse>();
+  for (const inc of params.incidents || []) {
+    if (inc?.incidentId) {
+      incidentsById.set(inc.incidentId.toLowerCase(), inc);
+    }
+  }
+
+  const allEntries: SosFacebookFeedEntry[] = [];
+  const seenIncidents = new Set<string>();
+  let sosCount = 0;
+  let deliveryCount = 0;
+
+  for (const alert of params.emergencyAlerts || []) {
+    if (!alert?.alertId) continue;
+    const typeUpper = String(alert.notificationType || '').trim().toUpperCase();
+    if (typeUpper.startsWith('DELIVERY_')) continue;
+    if (alert.incidentId) {
+      const incKey = alert.incidentId.toLowerCase();
+      if (seenIncidents.has(incKey)) continue;
+      seenIncidents.add(incKey);
+    }
+
+    const linkedIncident = alert.incidentId
+      ? incidentsById.get(alert.incidentId.toLowerCase())
+      : undefined;
+    const subKind = classifySosSubKind(alert, linkedIncident);
+    const { label: statusLabel, isTerminal } = buildSosEntryStatusLabel(
+      alert.status,
+      linkedIncident?.status
+    );
+    const readKey = buildSosReadKey(alert.alertId);
+    const isUnread = !isTerminal && Boolean(readKey) && !readSet.has(readKey);
+
+    const data = (alert.dataJson || {}) as Record<string, any>;
+    const area = data.map_name || data.location || data.room || 'Khu vực Robot';
+    const subtitleParts = [
+      alert.message || 'Cảnh báo từ hệ thống Robot cần xác minh.',
+      area ? `Khu vực: ${area}` : '',
+    ].filter(Boolean);
+
+    sosCount += 1;
+    allEntries.push({
+      id: readKey || `sos:${alert.alertId}`,
+      kind: 'SOS',
+      isUnread,
+      isActiveEmergency: !isTerminal,
+      alertId: alert.alertId,
+      incidentId: alert.incidentId,
+      title: buildSosEntryTitle(subKind, alert),
+      subtitle: subtitleParts.join(' · '),
+      statusLabel,
+      relativeTime: formatFacebookRelativeTime(alert.createdAt, nowMs, params.tzOffsetMinutes),
+      timestampMs: parseTimestampMs(alert.createdAt),
+      sosSubKind: subKind,
+      alertItem: alert,
+      linkedIncident,
+    });
+  }
+
+  for (const item of params.deliveryItems || []) {
+    if (!item?.alertId) continue;
+    deliveryCount += 1;
+    const isUnread = isDeliveryItemUnread(item, readSet);
+    const title = item.itemName || item.title;
+    const routePart = item.routeSummary ? ` · ${item.routeSummary}` : '';
+    allEntries.push({
+      id: buildDeliveryReadKey(item.alertId) || `alert:${item.alertId}`,
+      kind: 'DELIVERY',
+      isUnread,
+      isActiveEmergency: false,
+      alertId: item.alertId,
+      title: `${item.typeLabel}: ${title}`,
+      subtitle: `${item.message}${routePart}`,
+      statusLabel: item.badgeLabel,
+      relativeTime: formatFacebookRelativeTime(item.createdAt, nowMs, params.tzOffsetMinutes),
+      timestampMs: parseTimestampMs(item.createdAt),
+      deliveryItem: item,
+    });
+  }
+
+  const unreadTotal = allEntries.filter((e) => e.isUnread).length;
+
+  const filtered = allEntries.filter((entry) => {
+    if (filter === 'unread') return entry.isUnread;
+    if (filter === 'sos') return entry.kind === 'SOS';
+    if (filter === 'delivery') return entry.kind === 'DELIVERY';
+    return true;
+  });
+
+  const newEntries: SosFacebookFeedEntry[] = [];
+  const earlierEntries: SosFacebookFeedEntry[] = [];
+  for (const entry of filtered) {
+    if (entry.isUnread) newEntries.push(entry);
+    else earlierEntries.push(entry);
+  }
+
+  const sortByEmergencyAndTime = (a: SosFacebookFeedEntry, b: SosFacebookFeedEntry) => {
+    const aEmerg = a.isActiveEmergency ? 1 : 0;
+    const bEmerg = b.isActiveEmergency ? 1 : 0;
+    if (bEmerg !== aEmerg) return bEmerg - aEmerg;
+    return b.timestampMs - a.timestampMs;
+  };
+
+  newEntries.sort(sortByEmergencyAndTime);
+  earlierEntries.sort((a, b) => b.timestampMs - a.timestampMs);
+
+  return {
+    newEntries,
+    earlierEntries,
+    unreadCount: unreadTotal,
+    sosCount,
+    deliveryCount,
+    totalCount: allEntries.length,
+  };
+}

@@ -15,6 +15,7 @@ import { DeliveryNotificationMonitor } from '../components/delivery/DeliveryNoti
 import { useAuthStore } from '../store/useAuthStore';
 import { useStaffProfileStore } from '../store/useStaffProfileStore';
 import { useSosDutyStore } from '../store/useSosDutyStore';
+import { useNotificationBellStore } from '../store/useNotificationBellStore';
 import { evaluateStaffSosDutyAccess } from '../screens/main/staffSosDuty';
 import { Colors, Shadows, BorderRadius, Spacing } from '../constants/theme';
 import {
@@ -30,6 +31,7 @@ const Tab = createBottomTabNavigator<MainTabParamList>();
 // Custom Dock Navigation theo ngôn ngữ thiết kế viên thuốc đen nổi
 function ModernPillTabBar({ state, descriptors, navigation }: BottomTabBarProps) {
   const insets = useSafeAreaInsets();
+  const unseenBellCount = useNotificationBellStore((s) => s.unseenBellCount);
   // Tính toán khoảng cách đáy: nếu có safeArea (iPhone có home indicator) thì cách đáy vừa đủ, tránh bị đè
   const bottomMargin = Platform.OS === 'ios' ? Math.max(insets.bottom - 4, 12) : 16;
 
@@ -50,6 +52,9 @@ function ModernPillTabBar({ state, descriptors, navigation }: BottomTabBarProps)
           const labelString = typeof label === 'string' ? label : route.name;
 
           const onPress = () => {
+            if (route.name === 'Favorites') {
+              useNotificationBellStore.getState().markBellOpened();
+            }
             const event = navigation.emit({
               type: 'tabPress',
               target: route.key,
@@ -107,6 +112,16 @@ function ModernPillTabBar({ state, descriptors, navigation }: BottomTabBarProps)
                 ]}
               >
                 {renderIcon()}
+                {route.name === 'Favorites' && !isFocused && unseenBellCount > 0 && (
+                  <View
+                    style={styles.bellRedBadge}
+                    accessibilityLabel={`${unseenBellCount} thông báo mới`}
+                  >
+                    <Text style={styles.bellRedBadgeText} numberOfLines={1}>
+                      {unseenBellCount > 99 ? '99+' : String(unseenBellCount)}
+                    </Text>
+                  </View>
+                )}
               </View>
               <Text
                 style={[
@@ -235,6 +250,27 @@ const styles = StyleSheet.create({
   },
   iconCircleInactive: {
     backgroundColor: 'transparent',
+  },
+  bellRedBadge: {
+    position: 'absolute',
+    top: -3,
+    right: -6,
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    paddingHorizontal: 4,
+    backgroundColor: '#E41E3F',
+    borderWidth: 1.5,
+    borderColor: Colors.navigationDock,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bellRedBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '800',
+    lineHeight: 12,
+    includeFontPadding: false,
   },
   tabLabel: {
     fontSize: 11,

@@ -66,6 +66,13 @@ import {
   buildSosUserScopeKey,
   selectSosMapIncidentApiPlan,
 } from './sosDecision';
+import {
+  computeQueuePositions,
+  formatJobStatusVi,
+  formatServiceRequestStatusVi,
+  resolveDeliveryRequestId,
+  resolveMapJobEndpoints,
+} from './deliveryQueueHelper';
 import { MainTabParamList } from '../../types/navigation';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useSosContextStore } from '../../store/useSosContextStore';
@@ -96,6 +103,7 @@ import {
   UserCheck,
   Bot,
   X,
+  Package,
 } from 'lucide-react-native';
 
 const { height: SCREEN_HEIGHT } = Dimensions.get('window');
@@ -121,27 +129,19 @@ const LEGEND = [
 ];
 
 // ===== Helper chuyển đổi thông tin Job sang tên nhiệm vụ thân thiện =====
-const getJobDisplayInfo = (job: JobResponse, epList: EndpointResponse[]) => {
+const getJobDisplayInfo = (
+  job: JobResponse,
+  epList: EndpointResponse[],
+  delivery?: DeliveryResponse | null
+) => {
   const input = job.inputJson || {};
-  const targetEpId = input.endpoint_id || input.destination_endpoint_id || input.destinationEndpointId;
-  const originEpId = input.origin_endpoint_id || input.originEndpointId || input.pickup_endpoint_id || input.pickupEndpointId;
-
-  const targetEp = targetEpId ? epList.find((e) => e.endpointId === targetEpId) : null;
-  const originEp = originEpId ? epList.find((e) => e.endpointId === originEpId) : null;
-
-  const destinationName = targetEp
-    ? targetEp.endpointName
-    : input.target_mode === 'ENDPOINT_GROUP'
-      ? 'Khu vực chỉ định'
-      : targetEpId
-        ? `Điểm ${String(targetEpId).substring(0, 8)}...`
-        : 'Vị trí yêu cầu';
-
-  const originName = originEp ? originEp.endpointName : null;
-
-  // Xác định nghiệp vụ nhiệm vụ
-  const isEscort = Boolean(input.escort_mode || input.patient_reference || input.patientReference);
-  const isDelivery = Boolean(input.items || input.pickup_endpoint_id || input.pickupEndpointId);
+  const {
+    originName,
+    destinationName,
+    isEscort,
+    isDelivery,
+    itemTitle,
+  } = resolveMapJobEndpoints(job, epList, delivery);
 
   let title = '';
   let category = '';
@@ -154,7 +154,7 @@ const getJobDisplayInfo = (job: JobResponse, epList: EndpointResponse[]) => {
   } else if (isDelivery) {
     icon = '📦';
     category = 'Vận chuyển y tế';
-    title = `Vận chuyển đến ${destinationName}`;
+    title = itemTitle ? `${itemTitle} · Đến ${destinationName}` : `Vận chuyển đến ${destinationName}`;
   } else {
     icon = '🚀';
     category = 'Điều hướng robot';
@@ -173,6 +173,7 @@ const getJobDisplayInfo = (job: JobResponse, epList: EndpointResponse[]) => {
     destinationName,
     originName,
     priorityLabel,
+    isDelivery,
   };
 };
 
@@ -229,6 +230,7 @@ export const MapScreen: React.FC = () => {
   const [isDispatching, setIsDispatching] = useState(false);
   const [dispatchMode, setDispatchMode] = useState<'NAV' | 'ESCORT'>('NAV');
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
+  const [cancellingRequestId, setCancellingRequestId] = useState<string | null>(null);
   const [selectedEndpointId, setSelectedEndpointId] = useState<string | null>(null);
   const authToken = useAuthStore((state) => state.token);
   const currentUser = useAuthStore((state) => state.user);
@@ -1148,6 +1150,35 @@ export const MapScreen: React.FC = () => {
     ]);
   };
 
+  const handleCancelServiceRequest = useCallback(
+    (serviceRequestId: string) => {
+      if (!serviceRequestId || cancellingRequestId) return;
+      Alert.alert('Hủy đơn chờ', 'Bạn có chắc muốn hủy đơn vận chuyển đang chờ trong hàng đợi?', [
+        { text: 'Quay lại', style: 'cancel' },
+        {
+          text: 'HỦY ĐƠN',
+          style: 'destructive',
+          onPress: async () => {
+            setCancellingRequestId(serviceRequestId);
+            try {
+              await dispatchApi.cancelServiceRequest(
+                serviceRequestId,
+                'Nhân viên y tế hủy đơn chờ từ Bản đồ'
+              );
+              Alert.alert('Thành công', 'Đã hủy đơn vận chuyển trong hàng đợi.');
+              await Promise.all([fetchDeliveryQueue(), fetchJobs()]);
+            } catch (err: any) {
+              Alert.alert('Lỗi', err?.message || 'Không thể hủy đơn vận chuyển');
+            } finally {
+              setCancellingRequestId(null);
+            }
+          },
+        },
+      ]);
+    },
+    [cancellingRequestId, fetchDeliveryQueue, fetchJobs]
+  );
+
   useEffect(() => {
     fetchRobot();
     fetchFacilityData();
@@ -1155,11 +1186,15 @@ export const MapScreen: React.FC = () => {
   }, [fetchRobot, fetchFacilityData, fetchJobs]);
 
   useEffect(() => {
-    if (showQueueSheet) {
-      fetchDeliveryQueue();
-      fetchJobs();
-    }
-  }, [showQueueSheet, fetchDeliveryQueue, fetchJobs]);
+    if (!showQueueSheet || !isFocused || appState !== 'active') return;
+    void fetchDeliveryQueue();
+    void fetchJobs();
+    const timer = setInterval(() => {
+      void fetchDeliveryQueue();
+      void fetchJobs();
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [showQueueSheet, isFocused, appState, fetchDeliveryQueue, fetchJobs]);
 
   const handleConfirmPause = useCallback(() => {
     setRobotStatus('paused');
@@ -1174,32 +1209,93 @@ export const MapScreen: React.FC = () => {
       && (!room.floorId || room.floorId === activeMap.floorId)
       && activeMapEndpoints.some(point => point.roomId === room.roomId && point.active !== false))
     : [];
+  const deliveriesByRequestId = useMemo(() => {
+    const map: Record<string, DeliveryResponse> = {};
+    for (const req of deliveryRequests) {
+      const reqId = resolveDeliveryRequestId(req);
+      if (reqId) map[reqId.toLowerCase()] = req;
+    }
+    return map;
+  }, [deliveryRequests]);
+
+  const queuePositions = useMemo(() => computeQueuePositions(jobs), [jobs]);
+
+  const sortedQueueJobs = useMemo(() => {
+    const weight = (job: JobResponse) => {
+      if (job.status === 'RUNNING') return 0;
+      if (job.status === 'ACCEPTED') return 1;
+      if (job.status === 'SUSPENDING' || job.status === 'SUSPENDED') return 2;
+      if (job.status === 'QUEUED') return 3;
+      if (job.status === 'RECOVERY_REQUIRED') return 4;
+      return 5;
+    };
+    return [...jobs].sort((a, b) => {
+      const wDiff = weight(a) - weight(b);
+      if (wDiff !== 0) return wDiff;
+      if (a.status === 'QUEUED' && b.status === 'QUEUED') {
+        const qa = queuePositions[a.jobId] ?? 9999;
+        const qb = queuePositions[b.jobId] ?? 9999;
+        if (qa !== qb) return qa - qb;
+      }
+      const ta = Date.parse(a.startedAt || a.queuedAt || a.endedAt || '') || 0;
+      const tb = Date.parse(b.startedAt || b.queuedAt || b.endedAt || '') || 0;
+      return tb - ta;
+    });
+  }, [jobs, queuePositions]);
+
+  const queueCounts = useMemo(() => {
+    const running = jobs.filter((j) => ['RUNNING', 'ACCEPTED', 'SUSPENDING', 'SUSPENDED'].includes(j.status)).length;
+    const queuedJobs = jobs.filter((j) => j.status === 'QUEUED' && !j.cancelRequestedAt).length;
+    return { running, queuedJobs };
+  }, [jobs]);
+
+  const timelineDelivery =
+    selectedTimelineDelivery ||
+    (selectedTimelineJob?.serviceRequestId
+      ? deliveriesByRequestId[selectedTimelineJob.serviceRequestId.toLowerCase()] || null
+      : null);
   const timelineDisplay = selectedTimelineJob
-    ? getJobDisplayInfo(selectedTimelineJob, endpoints)
+    ? getJobDisplayInfo(selectedTimelineJob, endpoints, timelineDelivery)
     : null;
-  const timelineTitle = selectedTimelineDelivery?.request?.title
-    || selectedTimelineDelivery?.items?.[0]?.itemName
-    || timelineDisplay?.title
-    || 'Chi tiết nhiệm vụ';
-  const timelineCode = selectedTimelineJob?.jobCode
-    || selectedTimelineDelivery?.request?.requestCode
-    || selectedTimelineDelivery?.request?.requestId
-    || '';
-  const timelineStatus = selectedTimelineJob?.status
-    || selectedTimelineDelivery?.request?.status
-    || 'CHƯA CÓ JOB';
-  const timelineOrigin = selectedTimelineDelivery?.pickupEndpointId
-    ? endpoints.find((endpoint) => endpoint.endpointId === selectedTimelineDelivery.pickupEndpointId)?.endpointName
+  const timelineTitle =
+    timelineDelivery?.items?.[0]?.itemName ||
+    timelineDelivery?.request?.requestNote ||
+    timelineDelivery?.request?.title ||
+    timelineDisplay?.title ||
+    'Chi tiết nhiệm vụ';
+  const timelineCode =
+    selectedTimelineJob?.jobCode ||
+    timelineDelivery?.request?.requestCode ||
+    resolveDeliveryRequestId(timelineDelivery) ||
+    '';
+  const timelineStatusBadge = selectedTimelineJob
+    ? formatJobStatusVi(selectedTimelineJob.status, {
+        cancelRequestedAt: selectedTimelineJob.cancelRequestedAt,
+        queuePosition: queuePositions[selectedTimelineJob.jobId],
+      })
+    : formatServiceRequestStatusVi(timelineDelivery?.request?.status);
+  const timelineStatus = timelineStatusBadge.label;
+  const timelineOrigin = timelineDelivery?.pickupEndpointId
+    ? endpoints.find((endpoint) => endpoint.endpointId === timelineDelivery.pickupEndpointId)?.endpointName
     : timelineDisplay?.originName;
-  const timelineDestination = selectedTimelineDelivery?.deliveryEndpointId
-    ? endpoints.find((endpoint) => endpoint.endpointId === selectedTimelineDelivery.deliveryEndpointId)?.endpointName
+  const timelineDestination = (timelineDelivery?.resolvedDeliveryEndpointId || timelineDelivery?.deliveryEndpointId)
+    ? endpoints.find(
+        (endpoint) =>
+          endpoint.endpointId ===
+          (timelineDelivery?.resolvedDeliveryEndpointId || timelineDelivery?.deliveryEndpointId)
+      )?.endpointName
     : timelineDisplay?.destinationName;
-  const timelineNote = selectedTimelineDelivery?.deliveryNote
+  const timelineNote = timelineDelivery?.deliveryNote
     || selectedTimelineJob?.inputJson?.note
     || selectedTimelineJob?.failureReason;
   const activeRobotJob = jobs.find((job) => job.status === 'RUNNING')
-    || jobs.find((job) => job.status === 'QUEUED')
+    || jobs.find((job) => job.status === 'ACCEPTED')
+    || jobs.find((job) => job.status === 'SUSPENDING' || job.status === 'SUSPENDED')
+    || sortedQueueJobs.find((job) => job.status === 'QUEUED')
     || null;
+  const activeRobotJobDelivery = activeRobotJob?.serviceRequestId
+    ? deliveriesByRequestId[activeRobotJob.serviceRequestId.toLowerCase()] || null
+    : null;
   const activeMapResolvedHash = resolveActiveMapAssetHash(activeMap, mapPresentation);
   const candidateSosRoute =
     sosRouteState.kind === 'AVAILABLE'
@@ -1266,7 +1362,7 @@ export const MapScreen: React.FC = () => {
             </Text>
             <Text style={styles.heroTitle} numberOfLines={2}>
               {activeRobotJob
-                ? getJobDisplayInfo(activeRobotJob, endpoints).title
+                ? getJobDisplayInfo(activeRobotJob, endpoints, activeRobotJobDelivery).title
                 : robotData?.status === 'BUSY'
                 ? 'Đang di chuyển'
                 : robotData?.status === 'IDLE'
@@ -1546,8 +1642,13 @@ export const MapScreen: React.FC = () => {
         <View style={styles.modalBackdrop}>
           <View style={[styles.sheetContainer, { maxHeight: SCREEN_HEIGHT * 0.82 }]}>
             <View style={styles.sheetHandle} />
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-              <Text style={styles.queueSheetTitle}>Hàng đợi & Nhiệm vụ Robot</Text>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.queueSheetTitle}>Hàng đợi & Nhiệm vụ Robot</Text>
+                <Text style={styles.queueSheetSubtitle}>
+                  Đang chạy: {queueCounts.running} · Đang xếp hàng: {queueCounts.queuedJobs}
+                </Text>
+              </View>
               {isLoadingQueue || isLoadingJobs ? (
                 <ActivityIndicator size="small" color={Colors.primary} />
               ) : (
@@ -1556,9 +1657,10 @@ export const MapScreen: React.FC = () => {
                     fetchDeliveryQueue();
                     fetchJobs();
                   }}
+                  style={styles.queueRefreshBtn}
                   hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                 >
-                  <RefreshCw size={14} color={Colors.primary} />
+                  <RefreshCw size={15} color={Colors.primaryDark} />
                 </TouchableOpacity>
               )}
             </View>
@@ -1571,7 +1673,7 @@ export const MapScreen: React.FC = () => {
                 activeOpacity={0.8}
               >
                 <Text style={[styles.queueTabText, queueTab === 'jobs' && styles.queueTabTextActive]}>
-                  Nhiệm vụ Robot ({jobs.length})
+                  Nhiệm vụ Robot ({sortedQueueJobs.length})
                 </Text>
               </TouchableOpacity>
               <TouchableOpacity
@@ -1589,42 +1691,26 @@ export const MapScreen: React.FC = () => {
               {queueTab === 'jobs' ? (
                 /* TAB 1: NHIỆM VỤ ROBOT (JOBS REALTIME TỪ BACKEND) */
                 <View style={styles.queueList}>
-                  {jobs.length > 0 ? (
-                    jobs.map((job) => {
-                      const isQueued = job.status === 'QUEUED';
-                      const isRunning = job.status === 'RUNNING';
-                      const isCancelled = job.status === 'CANCELLED';
+                  {sortedQueueJobs.length > 0 ? (
+                    sortedQueueJobs.map((job) => {
+                      const canCancelJob =
+                        ['QUEUED', 'ACCEPTED', 'RUNNING', 'SUSPENDING', 'SUSPENDED'].includes(job.status) &&
+                        !job.cancelRequestedAt;
                       const isCancelling = cancellingJobId === job.jobId;
-
-                      let badgeBg = '#E0F2FE';
-                      let badgeText = Colors.primary;
-                      let statusVi: string = job.status;
-
-                      if (isQueued) {
-                        badgeBg = '#FEF3C7';
-                        badgeText = '#D97706';
-                        statusVi = 'ĐANG XẾP HÀNG';
-                      } else if (isRunning) {
-                        badgeBg = '#D1FAE5';
-                        badgeText = '#059669';
-                        statusVi = 'ĐANG CHẠY';
-                      } else if (job.status === 'SUCCEEDED') {
-                        badgeBg = '#ECFDF5';
-                        badgeText = '#047857';
-                        statusVi = 'HOÀN TẤT';
-                      } else if (isCancelled) {
-                        badgeBg = '#FEE2E2';
-                        badgeText = '#DC2626';
-                        statusVi = 'ĐÃ HỦY';
-                      }
-
-                      const display = getJobDisplayInfo(job, endpoints);
+                      const statusBadge = formatJobStatusVi(job.status, {
+                        cancelRequestedAt: job.cancelRequestedAt,
+                        queuePosition: queuePositions[job.jobId],
+                      });
+                      const matchedDelivery = job.serviceRequestId
+                        ? deliveriesByRequestId[job.serviceRequestId.toLowerCase()] || null
+                        : null;
+                      const display = getJobDisplayInfo(job, endpoints, matchedDelivery);
 
                       return (
                         <TouchableOpacity
                           key={job.jobId}
                           style={styles.jobCard}
-                          onPress={() => openTimeline(job)}
+                          onPress={() => openTimeline(job, matchedDelivery)}
                           activeOpacity={0.8}
                         >
                           <View style={styles.jobCardTop}>
@@ -1636,8 +1722,8 @@ export const MapScreen: React.FC = () => {
                                 {display.category} · Mã: {job.jobCode}
                               </Text>
                             </View>
-                            <View style={[styles.jobBadge, { backgroundColor: badgeBg }]}>
-                              <Text style={[styles.jobBadgeText, { color: badgeText }]}>{statusVi}</Text>
+                            <View style={[styles.jobBadge, { backgroundColor: statusBadge.bg }]}>
+                              <Text style={[styles.jobBadgeText, { color: statusBadge.color }]}>{statusBadge.label}</Text>
                             </View>
                           </View>
 
@@ -1658,7 +1744,7 @@ export const MapScreen: React.FC = () => {
                             </View>
                           </View>
 
-                          {(isQueued || isRunning) && (
+                          {canCancelJob && (
                             <TouchableOpacity
                               style={styles.jobCancelBtn}
                               onPress={() => handleCancelJob(job.jobId)}
@@ -1696,31 +1782,95 @@ export const MapScreen: React.FC = () => {
                       </Text>
                     </View>
                   )}
-                  {deliveryRequests.map((req, idx) => (
-                        <TouchableOpacity
-                          key={req.request?.requestId || idx}
-                          style={styles.queueCard}
-                          onPress={() => {
-                            setShowQueueSheet(false);
-                            const linkedJob = jobs.find((job) => job.serviceRequestId === req.request?.requestId) || null;
-                            openTimeline(linkedJob, req);
-                          }}
-                          activeOpacity={0.75}
-                        >
-                          <View style={[styles.queueNumberBadge, { backgroundColor: Colors.actionSurface }]}>
-                            <Text style={styles.queueNumberText}>{idx + 1}</Text>
-                          </View>
-                          <View style={styles.queueCardContent}>
-                            <Text style={styles.queueItemTitle}>
-                              📦 {req.request?.title || req.items?.[0]?.itemName || 'Đơn vận chuyển'}
+                  {deliveryRequests.map((req, idx) => {
+                    const reqId = resolveDeliveryRequestId(req);
+                    const linkedJob = reqId
+                      ? jobs.find(
+                          (job) =>
+                            job.serviceRequestId &&
+                            job.serviceRequestId.toLowerCase() === reqId.toLowerCase()
+                        ) || null
+                      : null;
+                    const reqStatusBadge = linkedJob
+                      ? formatJobStatusVi(linkedJob.status, {
+                          cancelRequestedAt: linkedJob.cancelRequestedAt,
+                          queuePosition: queuePositions[linkedJob.jobId],
+                        })
+                      : formatServiceRequestStatusVi(req.request?.status);
+                    const pickupEpName = req.pickupEndpointId
+                      ? endpoints.find((e) => e.endpointId === req.pickupEndpointId)?.endpointName
+                      : undefined;
+                    const deliveryEpId = req.resolvedDeliveryEndpointId || req.deliveryEndpointId;
+                    const deliveryEpName = deliveryEpId
+                      ? endpoints.find((e) => e.endpointId === deliveryEpId)?.endpointName
+                      : undefined;
+                    const itemTitle =
+                      req.items?.[0]?.itemName ||
+                      req.request?.requestNote ||
+                      req.request?.title ||
+                      'Đơn vận chuyển';
+                    const canCancelPendingReq =
+                      !linkedJob &&
+                      Boolean(reqId) &&
+                      ['SUBMITTED', 'QUEUED'].includes(String(req.request?.status || '').toUpperCase()) &&
+                      !req.request?.cancelledAt;
+                    const isCancellingReq = Boolean(reqId && cancellingRequestId === reqId);
+
+                    return (
+                      <TouchableOpacity
+                        key={reqId || `delivery-${idx}`}
+                        style={styles.queueCard}
+                        onPress={() => {
+                          setShowQueueSheet(false);
+                          openTimeline(linkedJob, req);
+                        }}
+                        activeOpacity={0.75}
+                      >
+                        <View style={[styles.queueNumberBadge, { backgroundColor: Colors.actionSurface }]}>
+                          <Text style={styles.queueNumberText}>{idx + 1}</Text>
+                        </View>
+                        <View style={styles.queueCardContent}>
+                          <View style={styles.deliveryQueueHeaderRow}>
+                            <Text style={[styles.queueItemTitle, { flex: 1 }]} numberOfLines={1}>
+                              📦 {itemTitle}
                             </Text>
-                            <Text style={styles.queueItemSubtitle}>
-                              Đến: {req.recipientName || 'Nhân viên trực'} · Trạng thái: {req.request?.status || 'QUEUED'}
-                            </Text>
+                            <View style={[styles.jobBadge, { backgroundColor: reqStatusBadge.bg }]}>
+                              <Text style={[styles.jobBadgeText, { color: reqStatusBadge.color }]}>
+                                {reqStatusBadge.label}
+                              </Text>
+                            </View>
                           </View>
-                          <ArrowRight size={16} color={Colors.primary} />
-                        </TouchableOpacity>
-                      ))}
+                          <Text style={styles.queueItemSubtitle} numberOfLines={2}>
+                            {pickupEpName || deliveryEpName
+                              ? `${pickupEpName || 'Điểm lấy'} → ${deliveryEpName || req.recipientName || 'Điểm giao'}`
+                              : `Đến: ${req.recipientName || 'Nhân viên trực'}`}
+                            {req.recipientName ? ` · Nhận: ${req.recipientName}` : ''}
+                          </Text>
+                          {req.request?.requestCode && (
+                            <Text style={styles.queueReqCodeText}>#{req.request.requestCode}</Text>
+                          )}
+                          {canCancelPendingReq && reqId && (
+                            <TouchableOpacity
+                              style={[styles.jobCancelBtn, { marginTop: 6 }]}
+                              onPress={() => handleCancelServiceRequest(reqId)}
+                              activeOpacity={0.8}
+                              disabled={isCancellingReq}
+                            >
+                              {isCancellingReq ? (
+                                <ActivityIndicator size="small" color="#EF4444" />
+                              ) : (
+                                <>
+                                  <Trash2 size={13} color="#EF4444" />
+                                  <Text style={styles.jobCancelText}>Hủy đơn chờ</Text>
+                                </>
+                              )}
+                            </TouchableOpacity>
+                          )}
+                        </View>
+                        <ArrowRight size={16} color={Colors.primary} />
+                      </TouchableOpacity>
+                    );
+                  })}
                 </View>
               )}
             </ScrollView>
@@ -1747,8 +1897,12 @@ export const MapScreen: React.FC = () => {
             <ScrollView showsVerticalScrollIndicator={false}>
               {/* Task Header Box */}
               <View style={styles.taskDetailHeader}>
-                <View style={styles.taskDetailIconBox}>
-                  <Pill size={24} color="#EF4444" />
+                <View style={[styles.taskDetailIconBox, { backgroundColor: '#EDF5FA' }]}>
+                  {timelineDisplay?.isDelivery ? (
+                    <Package size={24} color={Colors.primaryDark} />
+                  ) : (
+                    <Navigation size={24} color={Colors.primaryDark} />
+                  )}
                 </View>
                 <View style={styles.taskDetailInfo}>
                   <Text style={styles.taskDetailCode}>{timelineCode ? `#${timelineCode}` : 'DỮ LIỆU TỪ MÁY CHỦ'}</Text>
@@ -1759,17 +1913,17 @@ export const MapScreen: React.FC = () => {
 
               {/* Thông tin thực tế từ job/delivery */}
               <View style={styles.badgesRow}>
-                <View style={styles.badgeBlue}>
-                  <Text style={styles.badgeBlueText}>{timelineStatus}</Text>
+                <View style={[styles.badgeBlue, { backgroundColor: timelineStatusBadge.bg }]}>
+                  <Text style={[styles.badgeBlueText, { color: timelineStatusBadge.color }]}>{timelineStatus}</Text>
                 </View>
                 {selectedTimelineJob && (
                   <View style={styles.badgeTeal}>
                     <Text style={styles.badgeTealText}>Ưu tiên {selectedTimelineJob.priority}</Text>
                   </View>
                 )}
-                {selectedTimelineDelivery?.requiresConfirmation && (
-                  <View style={styles.badgeRed}>
-                    <Text style={styles.badgeRedText}>Cần xác nhận giao nhận</Text>
+                {timelineDelivery?.requiresConfirmation && (
+                  <View style={[styles.badgeRed, { backgroundColor: '#EDF5FA' }]}>
+                    <Text style={[styles.badgeRedText, { color: Colors.primaryDark }]}>Cần xác nhận giao nhận</Text>
                   </View>
                 )}
               </View>
@@ -3324,6 +3478,31 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '600',
     color: '#EF4444',
+  },
+  queueSheetSubtitle: {
+    fontSize: 12,
+    color: Colors.textSecondary,
+    marginTop: 2,
+  },
+  queueRefreshBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    backgroundColor: '#EDF5FA',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  deliveryQueueHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  queueReqCodeText: {
+    fontSize: 11,
+    color: Colors.textMuted,
+    marginTop: 2,
+    fontWeight: '600',
   },
   // --- HOSPITAL SVG MAP & ROBOT INTERFACE STYLES ---
   viewModeBar: {

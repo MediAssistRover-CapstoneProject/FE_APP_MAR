@@ -27,6 +27,7 @@ export function DeliveryCancelAction({ snapshot, accountId, refresh, unavailable
     useAuthStore.getState().user?.accountId?.toLowerCase() === accountId.toLowerCase();
   const owner = ownsDelivery(snapshot, accountId);
   const allowed = canCancelDelivery(snapshot, accountId);
+  const isQueued = snapshot.job.status === 'QUEUED';
   const stateMessage = snapshot.job.cancelRequestedAt ||
     ['CANCELLED', 'RECOVERY_REQUIRED'].includes(snapshot.job.status) ||
     (receipt && ['SUCCEEDED', 'FAILED'].includes(snapshot.job.status)) ? cancellationMessage(snapshot) : receipt;
@@ -73,8 +74,14 @@ export function DeliveryCancelAction({ snapshot, accountId, refresh, unavailable
     </TouchableOpacity>}
     <Modal visible={open} transparent animationType="fade" onRequestClose={() => { if (!busy) setOpen(false); }}>
       <View style={styles.overlay}><View style={styles.dialog}>
-        <Text style={styles.title}>Hủy nhiệm vụ giao hàng?</Text>
-        <Text style={styles.note}>Gửi yêu cầu dừng nhiệm vụ tới BE. Việc hủy không tự mở thùng hoặc thu hồi hàng. Nếu đã đặt hàng vào robot, cần phối hợp người điều phối kiểm tra hàng.</Text>
+        <Text style={styles.title}>{isQueued ? 'Hủy đơn trong hàng đợi?' : 'Hủy nhiệm vụ giao hàng?'}</Text>
+        <View style={isQueued ? styles.queueNoteBox : styles.warnNoteBox}>
+          <Text style={styles.note}>
+            {isQueued
+              ? 'Đơn đang chờ trong hàng đợi — robot chưa xuất phát nên có thể hủy an toàn ngay.'
+              : 'Gửi yêu cầu dừng nhiệm vụ tới BE. Việc hủy không tự mở thùng hoặc thu hồi hàng. Nếu đã đặt hàng vào robot, cần phối hợp người điều phối kiểm tra hàng.'}
+          </Text>
+        </View>
         <TextInput accessibilityLabel="Lý do hủy nhiệm vụ" placeholder="Nhập lý do hủy" value={reason} onChangeText={setReason}
           multiline maxLength={1000} editable={!busy} style={styles.input} />
         <Text style={styles.count}>{reason.length}/1000</Text>
@@ -82,17 +89,27 @@ export function DeliveryCancelAction({ snapshot, accountId, refresh, unavailable
         <TouchableOpacity accessibilityRole="button" disabled={busy || !reason.trim()} style={[styles.submit, (busy || !reason.trim()) && styles.disabled]} onPress={() => { void confirm(); }}>
           {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.submitText}>Xác nhận gửi yêu cầu hủy</Text>}
         </TouchableOpacity>
-        <TouchableOpacity accessibilityRole="button" disabled={busy} style={styles.outline} onPress={() => setOpen(false)}><Text>Tiếp tục giao hàng</Text></TouchableOpacity>
+        <TouchableOpacity accessibilityRole="button" disabled={busy} style={styles.cancelDismiss} onPress={() => setOpen(false)}><Text style={styles.cancelDismissText}>Tiếp tục giao hàng</Text></TouchableOpacity>
       </View></View>
     </Modal>
   </View>;
 }
 
 const styles = StyleSheet.create({
-  section: { gap: 10 }, outline: { padding: 13, borderRadius: 10, borderWidth: 1, borderColor: '#d4dbe3', alignItems: 'center' },
-  danger: { color: '#b42318', fontSize: 14, fontWeight: '600' }, note: { fontSize: 14, lineHeight: 21, color: '#475569' },
-  disabled: { opacity: 0.5 }, overlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', alignItems: 'center', justifyContent: 'center', padding: 20 },
-  dialog: { backgroundColor: '#fff', borderRadius: 16, padding: 20, gap: 12, maxWidth: 480, width: '100%' },
-  title: { fontSize: 19, fontWeight: '700', color: '#172334' }, input: { minHeight: 85, maxHeight: 160, textAlignVertical: 'top', padding: 12, borderWidth: 1, borderColor: '#cbd5e1', borderRadius: 8, color: '#172334' },
-  count: { fontSize: 12, textAlign: 'right', color: '#64748b' }, submit: { backgroundColor: '#b42318', padding: 14, alignItems: 'center', borderRadius: 10 }, submitText: { color: '#fff', fontWeight: '700' },
+  section: { gap: 10 },
+  outline: { padding: 14, borderRadius: 12, borderWidth: 1, borderColor: '#FCA5A5', backgroundColor: '#FEF2F2', alignItems: 'center' },
+  danger: { color: '#b42318', fontSize: 14, fontWeight: '700' },
+  note: { fontSize: 13, lineHeight: 20, color: '#334155' },
+  queueNoteBox: { backgroundColor: '#FFFBEB', borderWidth: 1, borderColor: '#FDE68A', borderRadius: 10, padding: 12 },
+  warnNoteBox: { backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 10, padding: 12 },
+  disabled: { opacity: 0.5 },
+  overlay: { flex: 1, backgroundColor: 'rgba(15, 23, 42, 0.5)', alignItems: 'center', justifyContent: 'center', padding: 20 },
+  dialog: { backgroundColor: '#fff', borderRadius: 14, padding: 20, gap: 12, maxWidth: 480, width: '100%' },
+  title: { fontSize: 18, fontWeight: '800', color: '#132D41' },
+  input: { minHeight: 85, maxHeight: 160, textAlignVertical: 'top', padding: 12, borderWidth: 1, borderColor: '#CBD5E1', borderRadius: 10, color: '#132D41', backgroundColor: '#F8FAFC' },
+  count: { fontSize: 12, textAlign: 'right', color: '#64748b' },
+  submit: { backgroundColor: '#b42318', minHeight: 48, justifyContent: 'center', alignItems: 'center', borderRadius: 12, paddingHorizontal: 14 },
+  submitText: { color: '#fff', fontSize: 14, fontWeight: '700' },
+  cancelDismiss: { minHeight: 46, borderRadius: 12, borderWidth: 1, borderColor: '#CBD5E1', alignItems: 'center', justifyContent: 'center', backgroundColor: '#FFFFFF' },
+  cancelDismissText: { color: '#334155', fontSize: 14, fontWeight: '600' },
 });

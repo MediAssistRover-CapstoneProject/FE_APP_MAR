@@ -142,7 +142,7 @@ export function getMissionPollingPlan(input: {
     !input.isFocused ||
     input.isQrModalOpen ||
     !input.jobStatus ||
-    !['QUEUED', 'ACCEPTED', 'RUNNING'].includes(input.jobStatus)
+    !['QUEUED', 'ACCEPTED', 'RUNNING', 'SUSPENDING', 'SUSPENDED'].includes(input.jobStatus)
   ) {
     return { active: false, intervalMs: 0 };
   }
@@ -154,6 +154,29 @@ export function getMissionPollingPlan(input: {
   return {
     active: true,
     intervalMs: waitingForHardware ? MISSION_FAST_POLL_MS : MISSION_NORMAL_POLL_MS,
+  };
+}
+
+export const MISSION_QUEUE_LIST_POLL_MS = 4000;
+
+export function getMissionTrackingListPollingPlan(input: {
+  isFocused: boolean;
+  appState: AppLifecycleState;
+  isModalOpen?: boolean;
+  hasActiveOrQueuedItems: boolean;
+}): MissionPollingPlan {
+  if (
+    input.appState !== 'active' ||
+    !input.isFocused ||
+    Boolean(input.isModalOpen) ||
+    !input.hasActiveOrQueuedItems
+  ) {
+    return { active: false, intervalMs: 0 };
+  }
+
+  return {
+    active: true,
+    intervalMs: MISSION_QUEUE_LIST_POLL_MS,
   };
 }
 

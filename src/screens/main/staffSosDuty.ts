@@ -97,6 +97,8 @@ function normalizeId(value?: string | null): string {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
 
+const STAFF_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function parseIsoMs(iso?: string | null): number | null {
   if (!iso || typeof iso !== 'string') return null;
   const ms = Date.parse(iso);
@@ -607,7 +609,6 @@ export function buildNormalStaffDeliveryFeed(params: {
 
     if (
       Array.isArray(alert.recipients) &&
-      alert.recipients.length > 0 &&
       currentAccountId &&
       !alertRecipientsIncludesAccount(alert, currentAccountId)
     ) {
@@ -648,6 +649,26 @@ export function buildNormalStaffDeliveryFeed(params: {
       ? findByIdNormalized(deliveriesByRequestId, resolvedReqId)
       : undefined;
     const resolvedJobIdKey = normalizeId(rawJobId || job?.jobId);
+
+    const normalizedActorId = normalizeId(currentAccountId);
+    const jobInput = (job?.inputJson || {}) as Record<string, unknown>;
+    const expectedReceiver = normalizeId(
+      (delivery?.expectedReceiverAccountId as string | undefined) ||
+        (typeof jobInput.expected_receiver_account_id === 'string'
+          ? jobInput.expected_receiver_account_id
+          : undefined) ||
+        (typeof jobInput.expectedReceiverAccountId === 'string'
+          ? jobInput.expectedReceiverAccountId
+          : undefined)
+    );
+    if (
+      normalizedActorId &&
+      STAFF_UUID_PATTERN.test(normalizedActorId) &&
+      expectedReceiver &&
+      expectedReceiver !== normalizedActorId
+    ) {
+      continue;
+    }
 
     const statusUpper = String(alert.status || 'OPEN').trim().toUpperCase();
     const normalizedStatus: NormalDeliveryFeedItem['status'] =

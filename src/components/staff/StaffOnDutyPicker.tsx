@@ -193,6 +193,7 @@ export const StaffOnDutyPicker: React.FC<StaffOnDutyPickerProps> = ({
         }
         subtitle="Chọn nhân viên y tế đang nhận ca trực để giao hàng"
       >
+        {({ onScroll }) => (
         <View style={styles.sheetContent}>
           {/* Lọc theo phòng */}
           {roomId && (
@@ -247,6 +248,9 @@ export const StaffOnDutyPicker: React.FC<StaffOnDutyPickerProps> = ({
             style={styles.listContainer}
             contentContainerStyle={styles.listContent}
             keyboardShouldPersistTaps="handled"
+            bounces={false}
+            onScroll={onScroll}
+            scrollEventThrottle={16}
           >
             {error ? (
               <Text style={styles.errorText}>{error}</Text>
@@ -327,6 +331,7 @@ export const StaffOnDutyPicker: React.FC<StaffOnDutyPickerProps> = ({
               : ''}
           </Text>
         </View>
+        )}
       </MobileBottomSheet>
     </>
   );

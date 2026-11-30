@@ -14,9 +14,11 @@ import {
   AppStateStatus,
   Platform,
 } from 'react-native';
-import { RouteProp, useIsFocused, useRoute } from '@react-navigation/native';
+import { RouteProp, useIsFocused, useNavigation, useRoute } from '@react-navigation/native';
+import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 import { Colors, Spacing, BorderRadius, Shadows, Typography } from '../../constants/theme';
 import { StaffHeader } from '../../components/common/StaffHeader';
+import { SwipeableOverlaySheet } from '../../components/common/SwipeableOverlaySheet';
 import { robotApi, RobotPoseDto, RobotSnapshotResponse } from '../../api/modules/robot.api';
 import {
   BATTERY_SSE_REFRESH_INTERVAL_MS,
@@ -36,6 +38,7 @@ import { apiClient } from '../../api/client';
 import {
   RobotDto,
   RobotBatteryResponse,
+  RobotBatteryPolicyStatus,
   DeliveryResponse,
   MapResponse,
   MapPresentationPublishedResponse,
@@ -47,6 +50,12 @@ import {
   JobEventResponse,
   ZoneDto,
 } from '../../api/types';
+import { PatrolScheduleModal } from '../../components/patrol/PatrolScheduleModal';
+import {
+  OPEN_PATROL_JOB_STATUSES,
+  formatBatteryPolicySummary,
+} from './patrolScheduleHelper';
+import { isPatrolJob } from './staffPatrolMissionHelper';
 import { SOSCallModal } from '../../components/sos/SOSCallModal';
 import { SOSStreamModal } from '../../components/sos/SOSStreamModal';
 import { BackendHospitalMap } from '../../components/map/BackendHospitalMap';
@@ -147,7 +156,21 @@ const getJobDisplayInfo = (
   let category = '';
   let icon = '🚀';
 
-  if (isEscort) {
+  if (Array.isArray(input.checkpoints)) {
+    icon = '🛡️';
+    category = 'Tuần tra tự động';
+    title = `Tuần tra ${input.checkpoints.length} điểm`;
+  } else if (input.patrol_mission === true || input.patrol_mission === 'true' || typeof input.patrol_batch_id === 'string') {
+    icon = '🛡️';
+    category = 'Tuần tra khu vực';
+    const stopIdx = Number(input.patrol_stop_index);
+    const totalStops = Number(input.patrol_total_stops);
+    const stopLabel = input.patrol_stop_label || destinationName;
+    title =
+      stopIdx > 0 && totalStops > 0
+        ? `Tuần tra (${stopIdx}/${totalStops}): ${stopLabel}`
+        : input.patrol_title || `Tuần tra đến ${stopLabel}`;
+  } else if (isEscort) {
     icon = '🚶‍♂️';
     category = 'Dẫn đường bệnh nhân';
     title = `Dẫn đường đến ${destinationName}`;
@@ -179,6 +202,7 @@ const getJobDisplayInfo = (
 
 export const MapScreen: React.FC = () => {
   const route = useRoute<RouteProp<MainTabParamList, 'Home'>>();
+  const navigation = useNavigation<BottomTabNavigationProp<MainTabParamList>>();
   const isFocused = useIsFocused();
   const [appState, setAppState] = useState<AppStateStatus>(
     (AppState.currentState as AppStateStatus) || 'active'
@@ -198,6 +222,10 @@ export const MapScreen: React.FC = () => {
   const [showSOSCall, setShowSOSCall] = useState(false);
   const [showSOSStream, setShowSOSStream] = useState(false);
   const [showRobotMonitor, setShowRobotMonitor] = useState(false);
+  const [showPatrolModal, setShowPatrolModal] = useState(false);
+  const [patrolModalInitialTab, setPatrolModalInitialTab] = useState<'setup' | 'schedules' | 'live'>('setup');
+  const [robotBatteryPolicy, setRobotBatteryPolicy] = useState<RobotBatteryPolicyStatus | null>(null);
+  const [activeScheduleCount, setActiveScheduleCount] = useState<number>(0);
   const [isExpanded, setIsExpanded] = useState(true);
   const [robotStatus, setRobotStatus] = useState<'running' | 'paused'>('running');
 
@@ -594,6 +622,15 @@ export const MapScreen: React.FC = () => {
       } catch {
         // Giữ nguyên số pin gần nhất khi request phụ tạm lỗi
       }
+
+      robotApi
+        .getRobotBatteryPolicy(robotId)
+        .then((policy) => {
+          if (!cancelled && activeRobotIdRef.current === robotId && policy) {
+            setRobotBatteryPolicy(policy);
+          }
+        })
+        .catch(() => {});
     };
 
     void refreshBatteryIfStale();
@@ -1045,6 +1082,27 @@ export const MapScreen: React.FC = () => {
     }
   }, []);
 
+  const refreshPatrolSchedulesCount = useCallback(async () => {
+    if (!authToken) return;
+    try {
+      const page = await scheduleApi.getSchedules({ status: 'ACTIVE', page: 0, size: 50 });
+      setActiveScheduleCount(page.totalElements ?? (page.content || []).length);
+    } catch {
+      // Không chặn màn hình bản đồ khi request lịch tạm lỗi
+    }
+  }, [authToken]);
+
+  useEffect(() => {
+    if (!isFocused || !authToken || !robotData?.robotId) return;
+    void refreshPatrolSchedulesCount();
+    robotApi
+      .getRobotBatteryPolicy(robotData.robotId)
+      .then((policy) => {
+        if (policy) setRobotBatteryPolicy(policy);
+      })
+      .catch(() => {});
+  }, [isFocused, authToken, robotData?.robotId, refreshPatrolSchedulesCount]);
+
   const fetchJobs = useCallback(async () => {
     setIsLoadingJobs(true);
     try {
@@ -1296,6 +1354,19 @@ export const MapScreen: React.FC = () => {
   const activeRobotJobDelivery = activeRobotJob?.serviceRequestId
     ? deliveriesByRequestId[activeRobotJob.serviceRequestId.toLowerCase()] || null
     : null;
+  const hasOpenPatrolJob = jobs.some(
+    (j) =>
+      (Array.isArray(j.inputJson?.checkpoints) || isPatrolJob(j)) &&
+      OPEN_PATROL_JOB_STATUSES.has(String(j.status || ''))
+  );
+  const batteryPolicySummary = formatBatteryPolicySummary(
+    robotBatteryPolicy?.robotId === robotData?.robotId ? robotBatteryPolicy : null,
+    robotBatteryDisplay.normalized.percent
+  );
+  const showHeroLowBatteryStrip =
+    batteryPolicySummary.isAlert ||
+    (robotBatteryDisplay.normalized.percent !== null &&
+      robotBatteryDisplay.normalized.percent <= 15);
   const activeMapResolvedHash = resolveActiveMapAssetHash(activeMap, mapPresentation);
   const candidateSosRoute =
     sosRouteState.kind === 'AVAILABLE'
@@ -1374,6 +1445,22 @@ export const MapScreen: React.FC = () => {
             </Text>
           </View>
 
+          {showHeroLowBatteryStrip && (
+            <TouchableOpacity
+              style={styles.heroBatteryAlertStrip}
+              onPress={() => {
+                setPatrolModalInitialTab('live');
+                setShowPatrolModal(true);
+              }}
+              activeOpacity={0.85}
+            >
+              <AlertTriangle size={14} color="#FDE047" />
+              <Text style={styles.heroBatteryAlertText} numberOfLines={2}>
+                {batteryPolicySummary.headline} · Chạm xem trạm sạc
+              </Text>
+            </TouchableOpacity>
+          )}
+
           {/* Bottom: 4 Round Action Buttons */}
           <View style={styles.heroActionsRow}>
             {/* 1. Hàng đợi */}
@@ -1388,7 +1475,30 @@ export const MapScreen: React.FC = () => {
               <Text style={styles.heroActionLabel}>Hàng đợi</Text>
             </TouchableOpacity>
 
-            {/* 2. Camera & Đàm thoại */}
+            {/* 2. Tuần tra & Đặt lịch */}
+            <TouchableOpacity
+              style={styles.heroActionCol}
+              onPress={() => {
+                setPatrolModalInitialTab(hasOpenPatrolJob ? 'live' : 'setup');
+                setShowPatrolModal(true);
+              }}
+              activeOpacity={0.8}
+            >
+              <View style={styles.heroActionBtn}>
+                <Compass size={20} color="#FFFFFF" strokeWidth={2} />
+                {(hasOpenPatrolJob || activeScheduleCount > 0) && (
+                  <View
+                    style={[
+                      styles.heroActionBadgeDot,
+                      { backgroundColor: hasOpenPatrolJob ? '#22C55E' : '#38BDF8' },
+                    ]}
+                  />
+                )}
+              </View>
+              <Text style={styles.heroActionLabel}>Tuần tra</Text>
+            </TouchableOpacity>
+
+            {/* 3. Camera & Đàm thoại */}
             <TouchableOpacity
               style={styles.heroActionCol}
               onPress={() => setShowRobotMonitor(true)}
@@ -1400,7 +1510,7 @@ export const MapScreen: React.FC = () => {
               <Text style={styles.heroActionLabel}>Camera</Text>
             </TouchableOpacity>
 
-            {/* 3. Dừng khẩn */}
+            {/* 4. Dừng khẩn */}
             <TouchableOpacity
               style={styles.heroActionCol}
               onPress={() => {
@@ -1636,13 +1746,24 @@ export const MapScreen: React.FC = () => {
       </ScrollView>
 
       {/* ========================================================
-          MODAL 1: HÀNG ĐỢI NHIỆM VỤ (Hình 4)
+          MODAL 1: HÀNG ĐỢI NHIỆM VỤ (Hình 4) — Hỗ trợ kéo tay đóng & chạm ra ngoài đóng
       ======================================================== */}
-      <Modal visible={showQueueSheet} transparent animationType="slide">
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.sheetContainer, { maxHeight: SCREEN_HEIGHT * 0.82 }]}>
-            <View style={styles.sheetHandle} />
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+      <SwipeableOverlaySheet
+        visible={showQueueSheet}
+        onClose={() => setShowQueueSheet(false)}
+        dismissEnabled={!cancellingJobId && !cancellingRequestId}
+        variant="bottom"
+        backdropColor="rgba(0, 0, 0, 0.45)"
+        showHandle
+        handleColor="#CBD5E1"
+        sheetStyle={[styles.sheetContainer, { maxHeight: SCREEN_HEIGHT * 0.82, paddingTop: 4 }]}
+      >
+        {({ onScroll, headerPanHandlers, requestDismiss }) => (
+          <>
+            <View
+              {...headerPanHandlers}
+              style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}
+            >
               <View style={{ flex: 1 }}>
                 <Text style={styles.queueSheetTitle}>Hàng đợi & Nhiệm vụ Robot</Text>
                 <Text style={styles.queueSheetSubtitle}>
@@ -1666,7 +1787,7 @@ export const MapScreen: React.FC = () => {
             </View>
 
             {/* Tab Switcher: Nhiệm vụ Robot vs Đơn vận chuyển */}
-            <View style={styles.queueTabRow}>
+            <View {...headerPanHandlers} style={styles.queueTabRow}>
               <TouchableOpacity
                 style={[styles.queueTabBtn, queueTab === 'jobs' && styles.queueTabBtnActive]}
                 onPress={() => setQueueTab('jobs')}
@@ -1687,7 +1808,13 @@ export const MapScreen: React.FC = () => {
               </TouchableOpacity>
             </View>
 
-            <ScrollView showsVerticalScrollIndicator={false} style={{ marginVertical: 4 }}>
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              style={{ marginVertical: 4 }}
+              bounces={false}
+              onScroll={onScroll}
+              scrollEventThrottle={16}
+            >
               {queueTab === 'jobs' ? (
                 /* TAB 1: NHIỆM VỤ ROBOT (JOBS REALTIME TỪ BACKEND) */
                 <View style={styles.queueList}>
@@ -1877,24 +2004,34 @@ export const MapScreen: React.FC = () => {
 
             <TouchableOpacity
               style={styles.sheetCloseButton}
-              onPress={() => setShowQueueSheet(false)}
+              onPress={requestDismiss}
               activeOpacity={0.8}
             >
               <Text style={styles.sheetCloseButtonText}>Đóng</Text>
             </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
+          </>
+        )}
+      </SwipeableOverlaySheet>
 
       {/* ========================================================
           MODAL 2: TIẾN TRÌNH & CHI TIẾT NHIỆM VỤ (Hình 2 & 3)
       ======================================================== */}
-      <Modal visible={showTimelineSheet} transparent animationType="slide">
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.sheetContainer, { maxHeight: SCREEN_HEIGHT * 0.88 }]}>
-            <View style={styles.sheetHandle} />
-
-            <ScrollView showsVerticalScrollIndicator={false}>
+      <SwipeableOverlaySheet
+        visible={showTimelineSheet}
+        onClose={() => setShowTimelineSheet(false)}
+        variant="bottom"
+        backdropColor="rgba(0, 0, 0, 0.45)"
+        showHandle
+        handleColor="#CBD5E1"
+        sheetStyle={[styles.sheetContainer, { maxHeight: SCREEN_HEIGHT * 0.88, paddingTop: 4 }]}
+      >
+        {({ onScroll, requestDismiss }) => (
+          <ScrollView
+            showsVerticalScrollIndicator={false}
+            bounces={false}
+            onScroll={onScroll}
+            scrollEventThrottle={16}
+          >
               {/* Task Header Box */}
               <View style={styles.taskDetailHeader}>
                 <View style={[styles.taskDetailIconBox, { backgroundColor: '#EDF5FA' }]}>
@@ -2014,22 +2151,29 @@ export const MapScreen: React.FC = () => {
               {/* Close Button */}
               <TouchableOpacity
                 style={styles.sheetCloseButton}
-                onPress={() => setShowTimelineSheet(false)}
+                onPress={requestDismiss}
                 activeOpacity={0.8}
               >
                 <Text style={styles.sheetCloseButtonText}>Đóng</Text>
               </TouchableOpacity>
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
+          </ScrollView>
+        )}
+      </SwipeableOverlaySheet>
 
       {/* ========================================================
           MODAL 3: XÁC NHẬN TẠM DỪNG (Hình 1)
       ======================================================== */}
-      <Modal visible={showConfirmModal} transparent animationType="fade">
-        <View style={styles.confirmBackdrop}>
-          <View style={styles.confirmBox}>
+      <SwipeableOverlaySheet
+        visible={showConfirmModal}
+        onClose={() => setShowConfirmModal(false)}
+        variant="center"
+        backdropColor="rgba(0, 0, 0, 0.6)"
+        showHandle
+        handleColor="#E2E8F0"
+        sheetStyle={[styles.confirmBox, { paddingTop: 6 }]}
+      >
+        {({ requestDismiss }) => (
+          <>
             <View style={styles.warningIconCircle}>
               <AlertTriangle size={32} color="#D97706" strokeWidth={2.5} />
             </View>
@@ -2039,7 +2183,7 @@ export const MapScreen: React.FC = () => {
             <View style={styles.confirmBtnRow}>
               <TouchableOpacity
                 style={styles.confirmCancelBtn}
-                onPress={() => setShowConfirmModal(false)}
+                onPress={requestDismiss}
                 activeOpacity={0.8}
               >
                 <Text style={styles.confirmCancelText}>Hủy</Text>
@@ -2053,21 +2197,29 @@ export const MapScreen: React.FC = () => {
                 <Text style={styles.confirmAcceptText}>Xác nhận</Text>
               </TouchableOpacity>
             </View>
-          </View>
-        </View>
-      </Modal>
+          </>
+        )}
+      </SwipeableOverlaySheet>
 
       {/* ========================================================
           MODAL 4: ĐIỀU ROBOT ĐẾN PHÒNG (Room Selection)
       ======================================================== */}
-      <Modal visible={showRoomSheet} transparent animationType="slide">
-        <View style={styles.modalBackdrop}>
-          <View style={styles.sheetContainer}>
-            <View style={styles.sheetHandle} />
-            <Text style={styles.sheetLabel}>ĐIỀU ROBOT ĐẾN PHÒNG</Text>
-            <Text style={styles.sheetRoomName}>
-              {selectedRoom?.name}
-            </Text>
+      <SwipeableOverlaySheet
+        visible={showRoomSheet}
+        onClose={() => setShowRoomSheet(false)}
+        dismissEnabled={!isDispatching}
+        variant="bottom"
+        backdropColor="rgba(0, 0, 0, 0.45)"
+        showHandle
+        handleColor="#CBD5E1"
+        sheetStyle={[styles.sheetContainer, { paddingTop: 4 }]}
+      >
+        {({ headerPanHandlers, requestDismiss }) => (
+          <>
+            <View {...headerPanHandlers}>
+              <Text style={styles.sheetLabel}>ĐIỀU ROBOT ĐẾN PHÒNG</Text>
+              <Text style={styles.sheetRoomName}>{selectedRoom?.name}</Text>
+            </View>
 
             {/* Chế độ điều robot (Navigation vs Escort) */}
             <View style={styles.dispatchModeRow}>
@@ -2110,7 +2262,8 @@ export const MapScreen: React.FC = () => {
             <View style={styles.sheetButtons}>
               <TouchableOpacity
                 style={styles.cancelBtn}
-                onPress={() => setShowRoomSheet(false)}
+                onPress={requestDismiss}
+                disabled={isDispatching}
                 activeOpacity={0.8}
               >
                 <Text style={styles.cancelBtnText}>Hủy</Text>
@@ -2130,9 +2283,9 @@ export const MapScreen: React.FC = () => {
                 )}
               </TouchableOpacity>
             </View>
-          </View>
-        </View>
-      </Modal>
+          </>
+        )}
+      </SwipeableOverlaySheet>
 
       {/* ========================================================
           MODAL 5: CUỘC GỌI & STREAM SOS KHẨN CẤP
@@ -2160,15 +2313,26 @@ export const MapScreen: React.FC = () => {
       {/* ========================================================
           DROPDOWN CHỌN MAP TỪ BACKEND
       ======================================================== */}
-      <Modal visible={showMapPicker} transparent animationType="fade">
-        <View style={styles.modalBackdrop}>
-          <View style={styles.mapPickerModal}>
-            <View style={styles.mapPickerModalHeader}>
+      <SwipeableOverlaySheet
+        visible={showMapPicker}
+        onClose={() => setShowMapPicker(false)}
+        variant="bottom"
+        backdropColor="rgba(0, 0, 0, 0.45)"
+        showHandle
+        handleColor="#CBD5E1"
+        sheetStyle={[
+          styles.sheetContainer,
+          { maxHeight: SCREEN_HEIGHT * 0.78, paddingTop: 4 },
+        ]}
+      >
+        {({ onScroll, headerPanHandlers, requestDismiss }) => (
+          <>
+            <View {...headerPanHandlers} style={styles.mapPickerModalHeader}>
               <View>
                 <Text style={styles.sheetCategoryLabel}>BẢN ĐỒ TRÊN BACKEND</Text>
                 <Text style={styles.queueSheetTitle}>Chọn Map ID</Text>
               </View>
-              <TouchableOpacity onPress={() => setShowMapPicker(false)}>
+              <TouchableOpacity onPress={requestDismiss}>
                 <X size={20} color={Colors.textSecondary} />
               </TouchableOpacity>
             </View>
@@ -2177,7 +2341,13 @@ export const MapScreen: React.FC = () => {
               Có {availableMaps.length} map. Chọn một map để tải ảnh, zone và waypoint tương ứng.
             </Text>
 
-            <ScrollView style={styles.mapPickerList} showsVerticalScrollIndicator={false}>
+            <ScrollView
+              style={styles.mapPickerList}
+              showsVerticalScrollIndicator={false}
+              bounces={false}
+              onScroll={onScroll}
+              scrollEventThrottle={16}
+            >
               {availableMaps.map((map) => {
                 const selected = map.mapId === activeMap?.mapId;
                 const floor = backendFloors.find((item) => item.floorId === map.floorId);
@@ -2214,9 +2384,9 @@ export const MapScreen: React.FC = () => {
                 );
               })}
             </ScrollView>
-          </View>
-        </View>
-      </Modal>
+          </>
+        )}
+      </SwipeableOverlaySheet>
 
       {/* ========================================================
           MODAL 7: MÀN HÌNH CẢM ỨNG GẮN TRÊN ROBOT (ROBOT INTERFACE KIOSK)
@@ -2236,6 +2406,38 @@ export const MapScreen: React.FC = () => {
         robotPose={robotPose}
         isPoseLive={isPoseLive}
         plannedPath={robotSnapshot?.navigationPlan?.points || null}
+      />
+
+      {/* ========================================================
+          MODAL 8: TUẦN TRA, ĐẶT LỊCH, SSE JOB & CHÍNH SÁCH PIN <= 10%
+      ======================================================== */}
+      <PatrolScheduleModal
+        visible={showPatrolModal}
+        onClose={() => setShowPatrolModal(false)}
+        initialTab={patrolModalInitialTab}
+        activeMap={activeMap}
+        availableMaps={availableMaps}
+        endpoints={endpoints}
+        rooms={backendRooms}
+        primaryRobot={robotData}
+        primaryRobotSnapshot={robotSnapshot}
+        primaryRobotBattery={robotBattery}
+        primaryBatteryPolicy={robotBatteryPolicy}
+        authToken={authToken}
+        userRole={currentUser?.role}
+        accountScopeKey={`${currentServerUrl}::${currentAccountKey || 'anonymous'}`}
+        onPatrolStateChanged={() => {
+          void fetchJobs();
+          void refreshPatrolSchedulesCount();
+        }}
+        onOpenStaffPatrol={() => {
+          setShowPatrolModal(false);
+          navigation.navigate('Explore', {
+            openPatrol: true,
+            patrolMode: hasOpenPatrolJob ? 'monitor' : 'create',
+            focusJobNonce: Date.now(),
+          });
+        }}
       />
     </View>
   );
@@ -2332,6 +2534,34 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.darkRaised,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  heroActionBadgeDot: {
+    position: 'absolute',
+    top: 3,
+    right: 3,
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    borderWidth: 1.5,
+    borderColor: Colors.heroSurface,
+  },
+  heroBatteryAlertStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: 'rgba(239, 68, 68, 0.24)',
+    borderWidth: 1,
+    borderColor: 'rgba(252, 165, 165, 0.45)',
+    borderRadius: 12,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    marginBottom: 8,
+  },
+  heroBatteryAlertText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#FEF2F2',
   },
   heroActionLabel: {
     fontSize: 11,

@@ -64,7 +64,8 @@ export type BatteryUnit = 'UNKNOWN' | 'MILLIVOLT' | 'RAW_ADC';
 
 export interface RobotDto {
   robotId: string;
-  currentMapId?: string;
+  currentMapId?: string | null;
+  mapAssetHash?: string | null;
   robotCode: string;
   robotName: string;
   model: string;
@@ -241,7 +242,14 @@ export interface EndpointResponse {
   roomId?: string | null;
   endpointCode: string;
   endpointName: string;
-  endpointType: 'WAYPOINT' | 'CHARGING_STATION' | 'WAITING_AREA' | 'ROOM_ENTRANCE' | string;
+  endpointType:
+    | 'WAYPOINT'
+    | 'CHARGER'
+    | 'PARK'
+    | 'CHARGING_STATION'
+    | 'WAITING_AREA'
+    | 'ROOM_ENTRANCE'
+    | string;
   xM: number;
   yM: number;
   yawRad: number;
@@ -255,10 +263,29 @@ export interface EndpointResponse {
 
 export interface EndpointGroupResponse {
   endpointGroupId: string;
+  mapId?: string;
   groupCode: string;
   groupName: string;
+  selectionPolicy?: 'PRIORITY' | 'NEAREST_REACHABLE' | string;
+  allowFallback?: boolean;
+  description?: string | null;
   strategy?: string;
   active?: boolean;
+  roomId?: string | null;
+  fallbackRadiusM?: number | null;
+  fallbackTrigger?: string | null;
+  pathSearchBudgetSec?: number | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface EndpointGroupMemberResponse {
+  endpointGroupId: string;
+  endpointId: string;
+  mapId: string;
+  sequenceNo: number;
+  active: boolean;
+  createdAt?: string;
 }
 
 // ----- 5. Alert & Incident Types -----
@@ -563,6 +590,24 @@ export interface AuthVerificationResponse {
 }
 
 // ----- 8. Schedule Types (Staff Operations) -----
+export type ScheduleType = 'ONCE' | 'INTERVAL' | 'CRON';
+
+export interface ScheduleCreateRequest {
+  workflowId: string;
+  robotId?: string | null;
+  scheduleCode: string;
+  scheduleName: string;
+  scheduleType: ScheduleType;
+  timezone: string;
+  startsAt: string;
+  endsAt?: string | null;
+  intervalSec?: number | null;
+  cronExpression?: string | null;
+  inputTemplateJson: Record<string, any>;
+  priority?: number;
+  misfirePolicy: 'SKIP' | 'FIRE_ONCE';
+}
+
 export interface ScheduleResponse {
   scheduleId: string;
   workflowId: string;
@@ -570,7 +615,7 @@ export interface ScheduleResponse {
   createdByAccountId?: string;
   scheduleCode: string;
   scheduleName: string;
-  scheduleType: string;
+  scheduleType: ScheduleType | string;
   timezone: string;
   startsAt?: string | null;
   endsAt?: string | null;
@@ -589,6 +634,7 @@ export interface ScheduleResponse {
 
 export interface ScheduleQueryParams {
   status?: 'ACTIVE' | 'PAUSED' | 'RETIRED';
+  includeDeleted?: boolean;
   page?: number;
   size?: number;
 }
@@ -846,10 +892,32 @@ export interface JobTaskResponse {
   steps?: JobStepResponse[];
 }
 
+export interface SuspensionHoldResponse {
+  source: 'MANUAL' | 'VOICE' | 'MEDIA' | 'INCIDENT' | 'JOB' | string;
+  sourceId?: string | null;
+  createdAt?: string | null;
+}
+
+export interface PatrolJobState {
+  round?: number;
+  repeatCount?: number;
+  continuous?: boolean;
+  resumeRequested?: boolean;
+  suspendRequestedAt?: string | null;
+  suspendedAt?: string | null;
+  suspendedDurationMs?: number | null;
+  selectedStepId?: string | null;
+  targetEndpointId?: string | null;
+  phase?: string | null;
+  resumeBlockedReason?: string | null;
+  holds?: SuspensionHoldResponse[];
+}
+
 export interface JobDetailResponse {
   job: JobResponse;
   tasks?: JobTaskResponse[];
   steps?: JobStepResponse[];
+  patrol?: PatrolJobState | null;
 }
 
 export interface JobResponse {
@@ -903,7 +971,126 @@ export interface JobQueryParams {
   robotId?: string;
   from?: string;
   to?: string;
+  includeDeleted?: boolean;
   page?: number;
   size?: number;
+}
+
+// ----- 15. Published Workflows, Patrol Templates & Battery Policy Types -----
+export interface PublishedWorkflowSummaryResponse {
+  workflowId: string;
+  workflowCode: string;
+  versionNo: number;
+  workflowName: string;
+  serviceType: string;
+  description?: string | null;
+  requiredCapabilitiesJson?: any;
+  maxDurationSec?: number | null;
+  graphVersion?: number;
+  schemaVersion?: number;
+  publishedAt?: string | null;
+}
+
+export interface WorkflowResponse extends PublishedWorkflowSummaryResponse {
+  startStepId?: string | null;
+  publishedByAccountId?: string | null;
+  inputSchemaJson?: Record<string, any> | null;
+  inputUiJson?: Record<string, any> | null;
+  defaultInputsJson?: Record<string, any> | null;
+  outputMappingJson?: Record<string, any> | null;
+  maxTotalVisits?: number | null;
+  definitionHash?: string | null;
+  status: 'DRAFT' | 'VALIDATED' | 'PUBLISHED' | 'ARCHIVED' | string;
+  acceptsNewJobs?: boolean;
+  rowVersion?: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface WorkflowStepDefinitionResponse {
+  stepId: string;
+  workflowId: string;
+  taskId: string;
+  stepTypeCode: string;
+  stepCode: string;
+  stepName: string;
+  sequenceNo: number;
+  description?: string | null;
+  enabled: boolean;
+  paramsJson?: Record<string, any> | null;
+  inputMappingJson?: Record<string, any> | null;
+  timeoutSec?: number;
+}
+
+export interface WorkflowTransitionDefinitionResponse {
+  transitionId: string;
+  workflowId: string;
+  fromStepId: string;
+  toStepId?: string | null;
+  outcome: 'SUCCESS' | 'FAILURE' | 'TIMEOUT' | string;
+  conditionJson?: Record<string, any> | null;
+  priority?: number;
+  defaultTransition?: boolean;
+  terminalStatus?: string | null;
+}
+
+export interface WorkflowDetailResponse {
+  workflow: WorkflowResponse;
+  tasks?: any[];
+  steps?: WorkflowStepDefinitionResponse[];
+  transitions?: WorkflowTransitionDefinitionResponse[];
+  compiledDefinitionJson?: any;
+}
+
+export interface PatrolTemplateResult {
+  workflowId: string;
+  checkpointCount: number;
+  available: boolean;
+}
+
+export interface WorkflowJobCreateRequest {
+  robotId: string;
+  mapId?: string | null;
+  navigationSessionId?: string | null;
+  inputs: Record<string, any>;
+  priority?: number;
+}
+
+export interface WorkflowJobCreateResult {
+  jobId: string;
+  workflowId: string;
+  status: JobStatus | string;
+  replayed?: boolean;
+}
+
+export interface RobotChargerDto {
+  endpointId: string;
+  endpointCode: string;
+  endpointName: string;
+  mapId: string;
+}
+
+export interface RobotBatteryPolicyStatus {
+  robotId: string;
+  state: string;
+  episodeId?: string | null;
+  measuredPercent?: number | null;
+  measuredFresh?: boolean;
+  lowThreshold?: number;
+  criticalThreshold?: number;
+  rearmThreshold?: number;
+  foregroundBlocked?: boolean;
+  returnJobId?: string | null;
+  chargerEndpointId?: string | null;
+  blockedReason?: string | null;
+  lastEvaluatedAt?: string | null;
+  testMode?: boolean;
+  testExpiresAt?: string | null;
+  dryRun?: boolean;
+  requestedPercent?: number | null;
+  wouldAlert?: boolean;
+  wouldReturn?: boolean;
+  eligibleChargers?: RobotChargerDto[];
+  warningJobId?: string | null;
 }
 

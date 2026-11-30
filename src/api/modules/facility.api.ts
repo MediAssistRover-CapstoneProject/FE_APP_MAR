@@ -8,6 +8,7 @@ import {
   ZoneDto,
   EndpointResponse,
   EndpointGroupResponse,
+  EndpointGroupMemberResponse,
   JobEventResponse,
   PageResponse,
   HospitalInformationRequest,
@@ -137,11 +138,28 @@ export const facilityApi = {
     return getAllPages((page, size) => this.getEndpoints(page, size));
   },
 
-  // 6. Nhóm điểm đến (Endpoint Groups)
+  // 6. Nhóm điểm đến (Endpoint Groups & Room-Pair Fallback)
   async getEndpointGroups(page = 0, size = 10): Promise<PageResponse<EndpointGroupResponse>> {
     return apiClient.get<PageResponse<EndpointGroupResponse>>(
       `${ENDPOINTS.FACILITY.ENDPOINT_GROUPS}?page=${page}&size=${size}`
     );
+  },
+
+  async getAllEndpointGroups(): Promise<EndpointGroupResponse[]> {
+    return getAllPages((page, size) => this.getEndpointGroups(page, size));
+  },
+
+  async getEndpointGroupMembers(
+    page = 0,
+    size = 100
+  ): Promise<PageResponse<EndpointGroupMemberResponse>> {
+    return apiClient.get<PageResponse<EndpointGroupMemberResponse>>(
+      `${ENDPOINTS.FACILITY.ENDPOINT_GROUP_MEMBERS}?page=${page}&size=${size}`
+    );
+  },
+
+  async getAllEndpointGroupMembers(): Promise<EndpointGroupMemberResponse[]> {
+    return getAllPages((page, size) => this.getEndpointGroupMembers(page, size));
   },
 
   // 7. Lịch sử sự kiện tiến trình của nhiệm vụ (Job Events)

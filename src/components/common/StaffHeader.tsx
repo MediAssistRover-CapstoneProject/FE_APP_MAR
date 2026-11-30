@@ -11,6 +11,7 @@ import {
   Platform,
 } from 'react-native';
 import { Colors, Spacing, BorderRadius, Shadows } from '../../constants/theme';
+import { SwipeableOverlaySheet } from './SwipeableOverlaySheet';
 import {
   LogOut,
   ArrowLeft,
@@ -604,20 +605,22 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
       {/* ========================================================
           MODAL: HỒ SƠ NHÂN VIÊN, ĐĂNG KÝ KHUÔN MẶT & CA TRỰC (GET /staff/me)
       ======================================================== */}
-      <Modal
+      <SwipeableOverlaySheet
         visible={showProfileModal}
-        transparent
-        animationType="slide"
-        onRequestClose={() => {
+        onClose={() => {
           setIsCameraCaptureOpen(false);
           setShowProfileModal(false);
         }}
+        dismissEnabled={!isUploadingAvatar}
+        variant="bottom"
+        backdropColor="rgba(0, 0, 0, 0.45)"
+        showHandle
+        handleColor="#CBD5E1"
+        sheetStyle={[styles.profileSheetContainer, { paddingTop: 4 }]}
       >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.profileSheetContainer}>
-            <View style={styles.sheetHandle} />
-
-            <View style={styles.profileHeaderRow}>
+        {({ onScroll, headerPanHandlers, requestDismiss }) => (
+          <>
+            <View {...headerPanHandlers} style={styles.profileHeaderRow}>
               <View>
                 <Text style={styles.profileCategoryLabel}>HỆ THỐNG Y TẾ · STAFF PROFILE</Text>
                 <Text style={styles.profileModalTitle}>Hồ sơ nhân viên & Ca trực</Text>
@@ -636,7 +639,13 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
               </TouchableOpacity>
             </View>
 
-            <ScrollView showsVerticalScrollIndicator={false} style={{ marginVertical: 8 }}>
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              style={{ marginVertical: 8 }}
+              bounces={false}
+              onScroll={onScroll}
+              scrollEventThrottle={16}
+            >
               {/* Account Card với ảnh đại diện thật */}
               <View style={styles.profileCard}>
                 <View style={styles.profileAvatarBox}>
@@ -1020,17 +1029,15 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
 
             <TouchableOpacity
               style={styles.sheetCloseButton}
-              onPress={() => {
-                setIsCameraCaptureOpen(false);
-                setShowProfileModal(false);
-              }}
+              onPress={requestDismiss}
+              disabled={isUploadingAvatar}
               activeOpacity={0.8}
             >
               <Text style={styles.sheetCloseButtonText}>Đóng</Text>
             </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
+          </>
+        )}
+      </SwipeableOverlaySheet>
     </>
   );
 };

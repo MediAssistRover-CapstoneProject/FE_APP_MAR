@@ -17,7 +17,8 @@ import {
   Keyboard,
   RefreshControl,
 } from 'react-native';
-import { RouteProp, useIsFocused, useRoute } from '@react-navigation/native';
+import { RouteProp, useIsFocused, useNavigation, useRoute } from '@react-navigation/native';
+import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MainTabParamList } from '../../types/navigation';
 import { Colors, Spacing, BorderRadius, Typography, Shadows } from '../../constants/theme';
@@ -73,6 +74,7 @@ import {
   AlertCircle,
   UserCheck,
   Clock,
+  Compass,
   Truck,
   Trash2,
 } from 'lucide-react-native';
@@ -120,6 +122,11 @@ import {
   organizeMissionTrackingFeed,
   resolveDeliveryRequestId,
 } from './deliveryQueueHelper';
+import { StaffPatrolWorkspace } from '../../components/patrol/StaffPatrolWorkspace';
+import {
+  aggregatePatrolMissions,
+  isPatrolJob,
+} from './staffPatrolMissionHelper';
 
 interface JobSnapshot {
   job: JobResponse;
@@ -168,13 +175,14 @@ type TaskType =
   | 'dieu_robot_sos';
 
 type PriorityLevel = 'high' | 'normal' | 'low';
-type MissionSection = 'tracking' | 'create' | 'detail';
+type MissionSection = 'tracking' | 'create' | 'patrol' | 'detail';
 const CREATE_STEPS = ['route', 'auth', 'items', 'review'] as const;
 type CreateStep = (typeof CREATE_STEPS)[number];
 
 const MISSION_TABS = [
   { id: 'tracking', label: 'Theo dõi', icon: ClipboardList },
-  { id: 'create', label: 'Tạo giao nhận', icon: Plus },
+  { id: 'create', label: 'Giao nhận', icon: Plus },
+  { id: 'patrol', label: 'Tuần tra', icon: Compass },
 ] as const;
 
 const AUTH_MODE_OPTIONS = [
@@ -232,9 +240,12 @@ const STEP_LABELS: Record<string, string> = {
 
 export const MissionScreen: React.FC = () => {
   const route = useRoute<RouteProp<MainTabParamList, 'Explore'>>();
+  const navigation = useNavigation<BottomTabNavigationProp<MainTabParamList>>();
   const isFocused = useIsFocused();
   const insets = useSafeAreaInsets();
   const [section, setSection] = useState<MissionSection>('tracking');
+  const [patrolSubView, setPatrolSubView] = useState<'monitor' | 'create'>('monitor');
+  const [patrolViewNonce, setPatrolViewNonce] = useState(0);
   const [createStep, setCreateStep] = useState<CreateStep>('route');
   const [submitIssue, setSubmitIssue] = useState('');
   const createStepIndex = CREATE_STEPS.indexOf(createStep);
@@ -346,6 +357,7 @@ export const MissionScreen: React.FC = () => {
   const [deadline, setDeadline] = useState('');
   const [notes, setNotes] = useState('');
 
+  const [allServerJobs, setAllServerJobs] = useState<JobResponse[]>([]);
   const [recentJobs, setRecentJobs] = useState<JobResponse[]>([]);
   const [senderDeliveries, setSenderDeliveries] = useState<DeliveryResponse[]>([]);
   const [deliveriesMap, setDeliveriesMap] = useState<Record<string, DeliveryResponse>>({});
@@ -933,7 +945,7 @@ export const MissionScreen: React.FC = () => {
         if (scopeRef.current !== requestScope) return;
         const effectiveSenderId = (currentSenderAccount?.accountId || user?.accountId || '').trim().toLowerCase();
         const [page, senderPage] = await Promise.all([
-          dispatchApi.getJobs({ page: 0, size: 30 }),
+          dispatchApi.getJobs({ page: 0, size: 40 }),
           UUID_PATTERN.test(effectiveSenderId)
             ? deliveryApi
                 .getDeliveryRequests({ senderId: effectiveSenderId, page: 0, size: 25 })
@@ -943,12 +955,14 @@ export const MissionScreen: React.FC = () => {
         if (scopeRef.current !== requestScope) return;
 
         const allJobs = page?.content || [];
-        // Lọc các nhiệm vụ giao nhận mà tài khoản được BE cho phép xem
+        setAllServerJobs(allJobs);
+        // Lọc các nhiệm vụ giao nhận mà tài khoản được BE cho phép xem (loại trừ nhiệm vụ tuần tra)
         const deliveryJobs = allJobs.filter(
           (j) =>
-            j.serviceRequestId ||
-            Boolean((j.inputJson as any)?.items) ||
-            Boolean((j.inputJson as any)?.pickup_endpoint_id)
+            !isPatrolJob(j) &&
+            (j.serviceRequestId ||
+              Boolean((j.inputJson as any)?.items) ||
+              Boolean((j.inputJson as any)?.pickup_endpoint_id))
         );
         setRecentJobs(deliveryJobs);
         setJobsError('');
@@ -1129,6 +1143,7 @@ export const MissionScreen: React.FC = () => {
     setFaceMonitorContext(null);
     setRecentQrVerified(null);
     setRecentFaceVerified(null);
+    setAllServerJobs([]);
     setRecentJobs([]);
     setSenderDeliveries([]);
     setSubmissionBanner(null);
@@ -1171,14 +1186,75 @@ export const MissionScreen: React.FC = () => {
     void loadRecentJobsAndDetail();
   }, [scope, user?.accountId, loadRecentJobsAndDetail]);
 
+  const openPatrolSection = useCallback((mode: 'monitor' | 'create' = 'monitor') => {
+    Keyboard.dismiss();
+    setPatrolSubView(mode);
+    setPatrolViewNonce((n) => n + 1);
+    setSection('patrol');
+  }, []);
+
+  const quickPatrolSummaries = useMemo(
+    () =>
+      aggregatePatrolMissions({
+        jobs: allServerJobs,
+        endpoints: allEndpoints,
+        rooms,
+      }),
+    [allServerJobs, allEndpoints, rooms]
+  );
+
+  const activePatrolMissionsCount = useMemo(
+    () =>
+      quickPatrolSummaries.filter(
+        (m) =>
+          m.overallStatus === 'RUNNING' ||
+          m.overallStatus === 'PAUSED' ||
+          m.overallStatus === 'QUEUED'
+      ).length,
+    [quickPatrolSummaries]
+  );
+
+  useEffect(() => {
+    if (!isFocused || !route.params?.openPatrol) return;
+    const reqKey = JSON.stringify(['openPatrol', route.params.patrolMode, route.params.focusJobNonce]);
+    if (handledFocusRequest.current === reqKey) return;
+    handledFocusRequest.current = reqKey;
+    openPatrolSection(route.params.patrolMode || 'monitor');
+  }, [isFocused, openPatrolSection, route.params?.openPatrol, route.params?.patrolMode, route.params?.focusJobNonce]);
+
   useEffect(() => {
     const incomingJobId = route.params?.focusJobId;
     if (!isFocused || !incomingJobId || !currentSenderAccount?.accountId) return;
     const request = JSON.stringify([incomingJobId, route.params?.focusJobNonce]);
     if (handledFocusRequest.current === request) return;
     handledFocusRequest.current = request;
-    openJob(incomingJobId);
-  }, [currentSenderAccount?.accountId, isFocused, openJob, route.params?.focusJobId, route.params?.focusJobNonce]);
+
+    const matchedJob = allServerJobs.find((j) => j.jobId === incomingJobId);
+    if (matchedJob && isPatrolJob(matchedJob)) {
+      openPatrolSection('monitor');
+      return;
+    }
+    void dispatchApi
+      .getJobDetail(incomingJobId)
+      .then((detail) => {
+        if (isPatrolJob(detail)) {
+          openPatrolSection('monitor');
+        } else {
+          openJob(incomingJobId);
+        }
+      })
+      .catch(() => {
+        openJob(incomingJobId);
+      });
+  }, [
+    allServerJobs,
+    currentSenderAccount?.accountId,
+    isFocused,
+    openJob,
+    openPatrolSection,
+    route.params?.focusJobId,
+    route.params?.focusJobNonce,
+  ]);
 
   // Kiểm tra trạng thái khuôn mặt của người nhận khi chọn chế độ Face hoặc đổi người nhận
   useEffect(() => {
@@ -1904,12 +1980,20 @@ export const MissionScreen: React.FC = () => {
       ) : (
         <View style={styles.missionHeader}>
           <View style={styles.shell}>
-            {section === 'tracking' && <View style={styles.missionTitleRow}>
+            {(section === 'tracking' || section === 'patrol') && <View style={styles.missionTitleRow}>
               <View style={styles.flex}>
                 <Text style={styles.title} accessibilityRole="header">Nhiệm vụ</Text>
-                <Text style={styles.missionSubtitle}>Giao nhận bằng robot</Text>
+                <Text style={styles.missionSubtitle}>
+                  {section === 'patrol' ? 'Tuần tra & giám sát bản đồ robot' : 'Giao nhận & tuần tra bằng robot'}
+                </Text>
               </View>
-              <View style={styles.missionIcon}><Truck size={24} color={Colors.primaryDark} strokeWidth={1.8} /></View>
+              <View style={styles.missionIcon}>
+                {section === 'patrol' ? (
+                  <Compass size={24} color={Colors.primaryDark} strokeWidth={1.8} />
+                ) : (
+                  <Truck size={24} color={Colors.primaryDark} strokeWidth={1.8} />
+                )}
+              </View>
             </View>}
             <View style={styles.missionTabs}>
               {MISSION_TABS.map(({ id, label, icon: Icon }) => {
@@ -1920,11 +2004,25 @@ export const MissionScreen: React.FC = () => {
                     style={[styles.missionTab, selected && styles.missionTabSelected]}
                     accessibilityRole="tab"
                     accessibilityState={{ selected }}
-                    onPress={() => id === 'tracking' ? showTracking() : setSection('create')}
+                    onPress={() => {
+                      if (id === 'tracking') showTracking();
+                      else if (id === 'patrol') openPatrolSection('monitor');
+                      else setSection('create');
+                    }}
                     activeOpacity={0.8}
                   >
-                    <Icon size={17} color={selected ? Colors.primaryDark : Colors.textMuted} />
-                    <Text style={[styles.missionTabLabel, selected && styles.missionTabLabelSelected]}>{label}</Text>
+                    <Icon size={16} color={selected ? Colors.primaryDark : Colors.textMuted} />
+                    <Text
+                      style={[styles.missionTabLabel, selected && styles.missionTabLabelSelected]}
+                      numberOfLines={1}
+                    >
+                      {label}
+                    </Text>
+                    {id === 'patrol' && activePatrolMissionsCount > 0 && (
+                      <View style={styles.patrolTabCountBadge}>
+                        <Text style={styles.patrolTabCountText}>{activePatrolMissionsCount}</Text>
+                      </View>
+                    )}
                   </TouchableOpacity>
                 );
               })}
@@ -2051,6 +2149,67 @@ export const MissionScreen: React.FC = () => {
                 </View>
                 <Text style={styles.queueKpiValue}>{organizedFeed.summary.completedCount}</Text>
               </View>
+            </View>
+          </View>
+
+          {/* Thẻ nhanh Tuần tra khu vực — gắn liền trạng thái & bản đồ robot */}
+          <View style={styles.patrolQuickCard}>
+            <TouchableOpacity
+              style={styles.patrolQuickMain}
+              onPress={() =>
+                openPatrolSection(quickPatrolSummaries.length > 0 ? 'monitor' : 'create')
+              }
+              activeOpacity={0.85}
+            >
+              <View style={styles.patrolQuickIconBox}>
+                <Compass size={20} color="#0284C7" />
+              </View>
+              <View style={styles.flex}>
+                <View style={styles.patrolQuickHeaderRow}>
+                  <Text style={styles.patrolQuickTitle}>Nhiệm vụ tuần tra</Text>
+                  {quickPatrolSummaries[0] && (
+                    <View
+                      style={[
+                        styles.patrolQuickStatusPill,
+                        { backgroundColor: quickPatrolSummaries[0].statusBg },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.patrolQuickStatusText,
+                          { color: quickPatrolSummaries[0].statusColor },
+                        ]}
+                      >
+                        {quickPatrolSummaries[0].statusLabel}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+                <Text style={styles.patrolQuickDesc} numberOfLines={1}>
+                  {quickPatrolSummaries[0]
+                    ? `${quickPatrolSummaries[0].statusDetail} · Xem vị trí trên bản đồ`
+                    : 'Giao robot tuần tra các phòng & theo dõi vị trí trực tiếp trên bản đồ'}
+                </Text>
+              </View>
+            </TouchableOpacity>
+
+            <View style={styles.patrolQuickActionsRow}>
+              <TouchableOpacity
+                style={styles.patrolQuickSecondaryBtn}
+                onPress={() => openPatrolSection('monitor')}
+                activeOpacity={0.82}
+              >
+                <MapPin size={14} color={Colors.primaryDark} />
+                <Text style={styles.patrolQuickSecondaryText}>Tiến độ & Bản đồ</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.patrolQuickPrimaryBtn}
+                onPress={() => openPatrolSection('create')}
+                activeOpacity={0.85}
+              >
+                <Plus size={14} color="#FFFFFF" />
+                <Text style={styles.patrolQuickPrimaryText}>Giao tuần tra</Text>
+              </TouchableOpacity>
             </View>
           </View>
           {deliveryNotifications.length > 0 && (
@@ -3099,6 +3258,22 @@ export const MissionScreen: React.FC = () => {
           </>}
         </View>
         ))}
+
+        {section === 'patrol' && (
+          <StaffPatrolWorkspace
+            key={`patrol-${patrolViewNonce}`}
+            activeMap={activeMap}
+            availableMaps={availableMaps}
+            onSelectMap={handleSelectMap}
+            allEndpoints={allEndpoints}
+            rooms={rooms}
+            allJobs={allServerJobs}
+            isScreenFocused={isFocused && section === 'patrol'}
+            initialSubView={patrolSubView}
+            onRefreshParentJobs={() => loadRecentJobsAndDetail(undefined, { silent: true })}
+            onOpenFullMap={() => navigation.navigate('Home')}
+          />
+        )}
       </ScrollView>
       {showCreateFooter && (
         <View style={[styles.actionFooter, { paddingBottom: dockClearance }]}>
@@ -3234,32 +3409,40 @@ export const MissionScreen: React.FC = () => {
         title="Chọn bản đồ bệnh viện"
         subtitle="Danh sách các bản đồ đang hoạt động trong hệ thống"
       >
-        <ScrollView style={{ maxHeight: 340 }} keyboardShouldPersistTaps="handled">
-          <View style={styles.sheetContent}>
-            {availableMaps.map((map) => {
-              const isSelected = activeMap?.mapId === map.mapId;
-              return (
-                <TouchableOpacity
-                  key={map.mapId}
-                  style={[styles.sheetRadioItem, isSelected && styles.sheetRadioItemSelected]}
-                  onPress={() => {
-                    handleSelectMap(map);
-                    setShowMapSheet(false);
-                  }}
-                  activeOpacity={0.75}
-                >
-                  <View style={styles.flex}>
-                    <Text style={styles.sheetRadioTitle}>{map.mapName}</Text>
-                    <Text style={styles.sheetRadioSub}>
-                      Mã bản đồ: {map.mapId.slice(0, 8)} · Trạng thái: {map.status}
-                    </Text>
-                  </View>
-                  {isSelected && <CheckCircle2 size={20} color="#059669" />}
-                </TouchableOpacity>
-              );
-            })}
-          </View>
-        </ScrollView>
+        {({ onScroll }) => (
+          <ScrollView
+            style={{ maxHeight: 340 }}
+            keyboardShouldPersistTaps="handled"
+            bounces={false}
+            onScroll={onScroll}
+            scrollEventThrottle={16}
+          >
+            <View style={styles.sheetContent}>
+              {availableMaps.map((map) => {
+                const isSelected = activeMap?.mapId === map.mapId;
+                return (
+                  <TouchableOpacity
+                    key={map.mapId}
+                    style={[styles.sheetRadioItem, isSelected && styles.sheetRadioItemSelected]}
+                    onPress={() => {
+                      handleSelectMap(map);
+                      setShowMapSheet(false);
+                    }}
+                    activeOpacity={0.75}
+                  >
+                    <View style={styles.flex}>
+                      <Text style={styles.sheetRadioTitle}>{map.mapName}</Text>
+                      <Text style={styles.sheetRadioSub}>
+                        Mã bản đồ: {map.mapId.slice(0, 8)} · Trạng thái: {map.status}
+                      </Text>
+                    </View>
+                    {isSelected && <CheckCircle2 size={20} color="#059669" />}
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </ScrollView>
+        )}
       </MobileBottomSheet>
 
       {/* Bottom Sheet chọn phòng trực của người gửi (Điểm A) */}
@@ -3269,36 +3452,44 @@ export const MissionScreen: React.FC = () => {
         title="Chọn phòng trực của bạn"
         subtitle={`Bạn có nhiều phòng trực trên bản đồ ${activeMap?.mapName || 'hiện tại'}`}
       >
-        <ScrollView style={{ maxHeight: 360 }} keyboardShouldPersistTaps="handled">
-          <View style={styles.sheetContent}>
-            {senderDutyRooms.map((duty) => {
-              const isSel = selectedPickupDuty?.shift.shiftId === duty.shift.shiftId;
-              return (
-                <TouchableOpacity
-                  key={duty.shift.shiftId}
-                  style={[styles.sheetRadioItem, isSel && styles.sheetRadioItemSelected]}
-                  onPress={() => {
-                    setSelectedPickupDuty(duty);
-                    setPickupEndpoint(duty.endpoint);
-                    setShowPickupRoomModal(false);
-                  }}
-                  activeOpacity={0.75}
-                >
-                  <MapPin size={18} color={isSel ? Colors.hero : Colors.textSecondary} />
-                  <View style={styles.flex}>
-                    <Text style={styles.sheetRadioTitle}>
-                      {duty.room.roomName} ({duty.room.roomCode})
-                    </Text>
-                    <Text style={styles.sheetRadioSub}>
-                      Điểm robot đón: {duty.endpoint.endpointName} · Ca: {duty.shift.shiftName || 'Đang trực'}
-                    </Text>
-                  </View>
-                  {isSel && <CheckCircle2 size={18} color="#059669" />}
-                </TouchableOpacity>
-              );
-            })}
-          </View>
-        </ScrollView>
+        {({ onScroll }) => (
+          <ScrollView
+            style={{ maxHeight: 360 }}
+            keyboardShouldPersistTaps="handled"
+            bounces={false}
+            onScroll={onScroll}
+            scrollEventThrottle={16}
+          >
+            <View style={styles.sheetContent}>
+              {senderDutyRooms.map((duty) => {
+                const isSel = selectedPickupDuty?.shift.shiftId === duty.shift.shiftId;
+                return (
+                  <TouchableOpacity
+                    key={duty.shift.shiftId}
+                    style={[styles.sheetRadioItem, isSel && styles.sheetRadioItemSelected]}
+                    onPress={() => {
+                      setSelectedPickupDuty(duty);
+                      setPickupEndpoint(duty.endpoint);
+                      setShowPickupRoomModal(false);
+                    }}
+                    activeOpacity={0.75}
+                  >
+                    <MapPin size={18} color={isSel ? Colors.hero : Colors.textSecondary} />
+                    <View style={styles.flex}>
+                      <Text style={styles.sheetRadioTitle}>
+                        {duty.room.roomName} ({duty.room.roomCode})
+                      </Text>
+                      <Text style={styles.sheetRadioSub}>
+                        Điểm robot đón: {duty.endpoint.endpointName} · Ca: {duty.shift.shiftName || 'Đang trực'}
+                      </Text>
+                    </View>
+                    {isSel && <CheckCircle2 size={18} color="#059669" />}
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </ScrollView>
+        )}
       </MobileBottomSheet>
 
       {/* Bottom Sheet chọn phòng giao hàng (Điểm B) */}
@@ -3308,55 +3499,63 @@ export const MissionScreen: React.FC = () => {
         title="Chọn phòng giao hàng (Điểm B)"
         subtitle={`Danh sách phòng trên bản đồ ${activeMap?.mapName || 'hiện tại'}`}
       >
-        <ScrollView style={{ maxHeight: 360 }} keyboardShouldPersistTaps="handled">
-          <View style={styles.sheetContent}>
-            {availableDeliveryRooms.length === 0 ? (
-              <Text style={styles.emptyJobsText}>Không có phòng nào trên bản đồ này.</Text>
-            ) : (
-              availableDeliveryRooms.map((room) => {
-                const ep = availableEndpoints.find(
-                  (e) => e.roomId === room.roomId && e.active !== false
-                );
-                const isSel = deliveryRoom?.roomId === room.roomId;
-                const hasEndpoint = !!ep;
-                return (
-                  <TouchableOpacity
-                    key={room.roomId}
-                    style={[
-                      styles.sheetRadioItem,
-                      isSel && styles.sheetRadioItemSelected,
-                      !hasEndpoint && { opacity: 0.5 },
-                    ]}
-                    disabled={!hasEndpoint}
-                    onPress={() => handleSelectDeliveryRoom(room)}
-                    activeOpacity={0.75}
-                  >
-                    <MapPin
-                      size={18}
-                      color={hasEndpoint ? (isSel ? Colors.hero : Colors.textPrimary) : Colors.textMuted}
-                    />
-                    <View style={styles.flex}>
-                      <Text
-                        style={[
-                          styles.sheetRadioTitle,
-                          !hasEndpoint && { color: Colors.textMuted },
-                        ]}
-                      >
-                        {room.roomName} ({room.roomCode})
-                      </Text>
-                      <Text style={styles.sheetRadioSub}>
-                        {hasEndpoint
-                          ? `Điểm robot đón trả: ${ep.endpointName}`
-                          : 'Chưa có điểm đón robot trên bản đồ này'}
-                      </Text>
-                    </View>
-                    {isSel && <CheckCircle2 size={18} color="#059669" />}
-                  </TouchableOpacity>
-                );
-              })
-            )}
-          </View>
-        </ScrollView>
+        {({ onScroll }) => (
+          <ScrollView
+            style={{ maxHeight: 360 }}
+            keyboardShouldPersistTaps="handled"
+            bounces={false}
+            onScroll={onScroll}
+            scrollEventThrottle={16}
+          >
+            <View style={styles.sheetContent}>
+              {availableDeliveryRooms.length === 0 ? (
+                <Text style={styles.emptyJobsText}>Không có phòng nào trên bản đồ này.</Text>
+              ) : (
+                availableDeliveryRooms.map((room) => {
+                  const ep = availableEndpoints.find(
+                    (e) => e.roomId === room.roomId && e.active !== false
+                  );
+                  const isSel = deliveryRoom?.roomId === room.roomId;
+                  const hasEndpoint = !!ep;
+                  return (
+                    <TouchableOpacity
+                      key={room.roomId}
+                      style={[
+                        styles.sheetRadioItem,
+                        isSel && styles.sheetRadioItemSelected,
+                        !hasEndpoint && { opacity: 0.5 },
+                      ]}
+                      disabled={!hasEndpoint}
+                      onPress={() => handleSelectDeliveryRoom(room)}
+                      activeOpacity={0.75}
+                    >
+                      <MapPin
+                        size={18}
+                        color={hasEndpoint ? (isSel ? Colors.hero : Colors.textPrimary) : Colors.textMuted}
+                      />
+                      <View style={styles.flex}>
+                        <Text
+                          style={[
+                            styles.sheetRadioTitle,
+                            !hasEndpoint && { color: Colors.textMuted },
+                          ]}
+                        >
+                          {room.roomName} ({room.roomCode})
+                        </Text>
+                        <Text style={styles.sheetRadioSub}>
+                          {hasEndpoint
+                            ? `Điểm robot đón trả: ${ep.endpointName}`
+                            : 'Chưa có điểm đón robot trên bản đồ này'}
+                        </Text>
+                      </View>
+                      {isSel && <CheckCircle2 size={18} color="#059669" />}
+                    </TouchableOpacity>
+                  );
+                })
+              )}
+            </View>
+          </ScrollView>
+        )}
       </MobileBottomSheet>
     </KeyboardAvoidingView>
   );
@@ -3405,14 +3604,15 @@ const styles = StyleSheet.create({
   },
   missionTabs: {
     flexDirection: 'row',
-    gap: 16,
-    paddingHorizontal: 20,
+    gap: 6,
+    paddingHorizontal: 12,
   },
   missionTab: {
     flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
-    gap: 7,
-    paddingHorizontal: 3,
+    gap: 5,
+    paddingHorizontal: 4,
     paddingVertical: 10,
     minHeight: 48,
     borderBottomWidth: 3,
@@ -3426,8 +3626,8 @@ const styles = StyleSheet.create({
   missionTabLabel: {
     flexShrink: 1,
     textAlign: 'center',
-    fontSize: 14,
-    lineHeight: 20,
+    fontSize: 13.5,
+    lineHeight: 19,
     fontWeight: '700',
     color: '#526478',
   },
@@ -4979,5 +5179,101 @@ const styles = StyleSheet.create({
     lineHeight: 17,
     fontWeight: '600',
     color: '#0369A1',
+  },
+  patrolTabCountBadge: {
+    minWidth: 18,
+    height: 18,
+    paddingHorizontal: 5,
+    borderRadius: 9,
+    backgroundColor: '#0284C7',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  patrolTabCountText: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  patrolQuickCard: {
+    backgroundColor: Colors.surface,
+    borderRadius: BorderRadius.card,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: '#BAE6FD',
+    gap: 10,
+    ...Shadows.card,
+  },
+  patrolQuickMain: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+  },
+  patrolQuickIconBox: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    backgroundColor: '#E0F2FE',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  patrolQuickHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  patrolQuickTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: Colors.textPrimary,
+  },
+  patrolQuickStatusPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  patrolQuickStatusText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  patrolQuickDesc: {
+    fontSize: 12.5,
+    color: Colors.textSecondary,
+    marginTop: 2,
+  },
+  patrolQuickActionsRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  patrolQuickSecondaryBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 9,
+    borderRadius: 11,
+    backgroundColor: '#F0F9FF',
+    borderWidth: 1,
+    borderColor: '#BAE6FD',
+  },
+  patrolQuickSecondaryText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: Colors.primaryDark,
+  },
+  patrolQuickPrimaryBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 9,
+    borderRadius: 11,
+    backgroundColor: Colors.heroSurface,
+  },
+  patrolQuickPrimaryText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#FFFFFF',
   },
 });

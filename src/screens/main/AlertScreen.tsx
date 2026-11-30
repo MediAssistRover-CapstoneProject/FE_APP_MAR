@@ -43,6 +43,7 @@ import { useIsFocused, useNavigation } from '@react-navigation/native';
 import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 import { Colors, Spacing, BorderRadius, Shadows } from '../../constants/theme';
 import { StaffHeader } from '../../components/common/StaffHeader';
+import { SwipeableOverlaySheet } from '../../components/common/SwipeableOverlaySheet';
 import { incidentApi } from '../../api/modules/incident.api';
 import { alertApi } from '../../api/modules/alert.api';
 import { deliveryApi, type DeliveryResponse } from '../../api/modules/delivery.api';
@@ -4606,19 +4607,21 @@ export const AlertScreen: React.FC = () => {
         );
       })()}
 
-      <Modal
+      <SwipeableOverlaySheet
         visible={activeCall === null && falseAlarmTarget !== null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => {
+        onClose={() => {
           if (!decisionInFlightIncidentId) setFalseAlarmTarget(null);
         }}
+        dismissEnabled={!decisionInFlightIncidentId}
+        variant="center"
+        backdropColor="rgba(15, 23, 42, 0.55)"
+        showHandle
+        handleColor="#CBD5E1"
+        keyboardAvoiding
+        sheetStyle={[styles.falseAlarmSheet, { paddingTop: 6 }]}
       >
-        <KeyboardAvoidingView
-          style={styles.falseAlarmBackdrop}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        >
-          <View style={styles.falseAlarmSheet}>
+        {({ requestDismiss: dismissFalseAlarm }) => (
+          <>
             {(() => {
               const targetIsCameraOnly = falseAlarmTarget
                 ? isCameraViewOnlyEmergency(falseAlarmTarget.alertItem, falseAlarmTarget.incident)
@@ -4667,7 +4670,7 @@ export const AlertScreen: React.FC = () => {
             <View style={styles.btnRow}>
               <TouchableOpacity
                 style={[styles.tealBtn, { flex: 1 }]}
-                onPress={() => setFalseAlarmTarget(null)}
+                onPress={dismissFalseAlarm}
                 disabled={
                   Boolean(falseAlarmTarget) &&
                   decisionInFlightIncidentId === falseAlarmTarget?.incident.incidentId
@@ -4697,23 +4700,25 @@ export const AlertScreen: React.FC = () => {
                 )}
               </TouchableOpacity>
             </View>
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
+          </>
+        )}
+      </SwipeableOverlaySheet>
 
-      <Modal
+      <SwipeableOverlaySheet
         visible={activeCall === null && falseAlarmTarget === null && completeTarget !== null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => {
+        onClose={() => {
           if (!decisionInFlightIncidentId) setCompleteTarget(null);
         }}
+        dismissEnabled={!decisionInFlightIncidentId}
+        variant="center"
+        backdropColor="rgba(15, 23, 42, 0.55)"
+        showHandle
+        handleColor="#CBD5E1"
+        keyboardAvoiding
+        sheetStyle={[styles.falseAlarmSheet, { paddingTop: 6 }]}
       >
-        <KeyboardAvoidingView
-          style={styles.falseAlarmBackdrop}
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        >
-          <View style={styles.falseAlarmSheet}>
+        {({ requestDismiss: dismissComplete }) => (
+          <>
             {(() => {
               const targetIsCameraOnly = completeTarget
                 ? isCameraViewOnlyEmergency(completeTarget.alertItem, completeTarget.incident)
@@ -4757,7 +4762,7 @@ export const AlertScreen: React.FC = () => {
             <View style={styles.btnRow}>
               <TouchableOpacity
                 style={[styles.tealBtn, { flex: 1 }]}
-                onPress={() => setCompleteTarget(null)}
+                onPress={dismissComplete}
                 disabled={
                   Boolean(completeTarget) &&
                   decisionInFlightIncidentId === completeTarget?.incident.incidentId
@@ -4788,9 +4793,9 @@ export const AlertScreen: React.FC = () => {
                 )}
               </TouchableOpacity>
             </View>
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
+          </>
+        )}
+      </SwipeableOverlaySheet>
     </View>
   );
 };

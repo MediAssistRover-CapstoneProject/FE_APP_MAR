@@ -25,6 +25,27 @@ export const dispatchApi = {
   async getServiceRequest(serviceRequestId: string): Promise<ServiceRequestResponse> {
     return apiClient.get<ServiceRequestResponse>(`/service-requests/${serviceRequestId}`);
   },
+
+  async getServiceRequests(params?: {
+    status?: string;
+    requestType?: string;
+    robotId?: string;
+    from?: string;
+    to?: string;
+    page?: number;
+    size?: number;
+  }): Promise<PageResponse<ServiceRequestResponse>> {
+    const { status, requestType, robotId, from, to, page = 0, size = 30 } = params || {};
+    const queryParts: string[] = [`page=${page}`, `size=${size}`];
+    if (status) queryParts.push(`status=${encodeURIComponent(status)}`);
+    if (requestType) queryParts.push(`requestType=${encodeURIComponent(requestType)}`);
+    if (robotId) queryParts.push(`robotId=${encodeURIComponent(robotId)}`);
+    if (from) queryParts.push(`from=${encodeURIComponent(from)}`);
+    if (to) queryParts.push(`to=${encodeURIComponent(to)}`);
+    return apiClient.get<PageResponse<ServiceRequestResponse>>(
+      `${ENDPOINTS.SERVICE_REQUESTS.LIST}?${queryParts.join('&')}`
+    );
+  },
   /**
    * 1. Tạo yêu cầu điều robot di chuyển đến điểm đích (Navigation Request)
    * Endpoint: POST /api/v1/navigation-requests

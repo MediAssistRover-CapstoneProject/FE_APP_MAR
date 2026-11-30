@@ -1,6 +1,12 @@
 import { apiClient } from '../client';
 import { ENDPOINTS } from '../endpoints';
-import { RobotDto, RobotBatteryResponse, PageResponse } from '../types';
+import {
+  RobotDto,
+  RobotBatteryResponse,
+  RobotBatteryPolicyStatus,
+  RobotChargerDto,
+  PageResponse,
+} from '../types';
 
 export interface RobotPoseDto {
   locationId?: string;
@@ -80,6 +86,25 @@ export const robotApi = {
   // Thông số pin mới nhất & % pin ước lượng của robot (GET /robots/{id}/battery)
   async getRobotBattery(id: string): Promise<RobotBatteryResponse> {
     return apiClient.get<RobotBatteryResponse>(ENDPOINTS.ROBOTS.BATTERY(id));
+  },
+
+  // Chính sách pin tự động (<=10% hủy hàng đợi & quay về trạm sạc) (GET /robots/{id}/battery-policy)
+  async getRobotBatteryPolicy(id: string): Promise<RobotBatteryPolicyStatus> {
+    return apiClient.get<RobotBatteryPolicyStatus>(ENDPOINTS.ROBOTS.BATTERY_POLICY(id));
+  },
+
+  // Danh sách trạm sạc khả dụng của robot (GET /robots/{id}/chargers)
+  async getRobotChargers(id: string): Promise<RobotChargerDto[]> {
+    return apiClient.get<RobotChargerDto[]>(ENDPOINTS.ROBOTS.CHARGERS(id));
+  },
+
+  // Điều robot quay về trạm sạc (POST /robots/{id}/return-to-charger)
+  async returnRobotToCharger(
+    id: string,
+    endpointId?: string | null
+  ): Promise<RobotBatteryPolicyStatus> {
+    const body = endpointId ? { endpointId } : {};
+    return apiClient.post<RobotBatteryPolicyStatus>(ENDPOINTS.ROBOTS.RETURN_TO_CHARGER(id), body);
   },
 
   // Lấy snapshot trạng thái + tọa độ định vị AMCL/Nav2 thời gian thực (GET /robots/{id}/snapshot)

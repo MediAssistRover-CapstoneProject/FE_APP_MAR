@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Modal, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import { apiClient } from '../../api/client';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -7,6 +7,7 @@ import {
   canCancelDelivery, cancellationMessage, cancellationReason, ownsDelivery,
   requestDeliveryCancellation, type CancellationSnapshot,
 } from '../../screens/main/deliveryCancellation';
+import { SwipeableOverlaySheet } from '../common/SwipeableOverlaySheet';
 
 export function DeliveryCancelAction({ snapshot, accountId, refresh, unavailable = false }: {
   snapshot: CancellationSnapshot;
@@ -72,26 +73,38 @@ export function DeliveryCancelAction({ snapshot, accountId, refresh, unavailable
       onPress={() => { setReason(''); setError(''); setOpen(true); }}>
       <Text style={styles.danger}>Hủy nhiệm vụ giao hàng</Text>
     </TouchableOpacity>}
-    <Modal visible={open} transparent animationType="fade" onRequestClose={() => { if (!busy) setOpen(false); }}>
-      <View style={styles.overlay}><View style={styles.dialog}>
-        <Text style={styles.title}>{isQueued ? 'Hủy đơn trong hàng đợi?' : 'Hủy nhiệm vụ giao hàng?'}</Text>
-        <View style={isQueued ? styles.queueNoteBox : styles.warnNoteBox}>
-          <Text style={styles.note}>
-            {isQueued
-              ? 'Đơn đang chờ trong hàng đợi — robot chưa xuất phát nên có thể hủy an toàn ngay.'
-              : 'Gửi yêu cầu dừng nhiệm vụ tới BE. Việc hủy không tự mở thùng hoặc thu hồi hàng. Nếu đã đặt hàng vào robot, cần phối hợp người điều phối kiểm tra hàng.'}
-          </Text>
-        </View>
-        <TextInput accessibilityLabel="Lý do hủy nhiệm vụ" placeholder="Nhập lý do hủy" value={reason} onChangeText={setReason}
-          multiline maxLength={1000} editable={!busy} style={styles.input} />
-        <Text style={styles.count}>{reason.length}/1000</Text>
-        {!!error && <Text accessibilityRole="alert" style={styles.danger}>{error}</Text>}
-        <TouchableOpacity accessibilityRole="button" disabled={busy || !reason.trim()} style={[styles.submit, (busy || !reason.trim()) && styles.disabled]} onPress={() => { void confirm(); }}>
-          {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.submitText}>Xác nhận gửi yêu cầu hủy</Text>}
-        </TouchableOpacity>
-        <TouchableOpacity accessibilityRole="button" disabled={busy} style={styles.cancelDismiss} onPress={() => setOpen(false)}><Text style={styles.cancelDismissText}>Tiếp tục giao hàng</Text></TouchableOpacity>
-      </View></View>
-    </Modal>
+    <SwipeableOverlaySheet
+      visible={open}
+      onClose={() => { if (!busy) setOpen(false); }}
+      dismissEnabled={!busy}
+      variant="center"
+      backdropColor="rgba(15, 23, 42, 0.5)"
+      showHandle
+      handleColor="#CBD5E1"
+      keyboardAvoiding
+      sheetStyle={[styles.dialog, { paddingTop: 6 }]}
+    >
+      {({ requestDismiss }) => (
+        <>
+          <Text style={styles.title}>{isQueued ? 'Hủy đơn trong hàng đợi?' : 'Hủy nhiệm vụ giao hàng?'}</Text>
+          <View style={isQueued ? styles.queueNoteBox : styles.warnNoteBox}>
+            <Text style={styles.note}>
+              {isQueued
+                ? 'Đơn đang chờ trong hàng đợi — robot chưa xuất phát nên có thể hủy an toàn ngay.'
+                : 'Gửi yêu cầu dừng nhiệm vụ tới BE. Việc hủy không tự mở thùng hoặc thu hồi hàng. Nếu đã đặt hàng vào robot, cần phối hợp người điều phối kiểm tra hàng.'}
+            </Text>
+          </View>
+          <TextInput accessibilityLabel="Lý do hủy nhiệm vụ" placeholder="Nhập lý do hủy" value={reason} onChangeText={setReason}
+            multiline maxLength={1000} editable={!busy} style={styles.input} />
+          <Text style={styles.count}>{reason.length}/1000</Text>
+          {!!error && <Text accessibilityRole="alert" style={styles.danger}>{error}</Text>}
+          <TouchableOpacity accessibilityRole="button" disabled={busy || !reason.trim()} style={[styles.submit, (busy || !reason.trim()) && styles.disabled]} onPress={() => { void confirm(); }}>
+            {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.submitText}>Xác nhận gửi yêu cầu hủy</Text>}
+          </TouchableOpacity>
+          <TouchableOpacity accessibilityRole="button" disabled={busy} style={styles.cancelDismiss} onPress={requestDismiss}><Text style={styles.cancelDismissText}>Tiếp tục giao hàng</Text></TouchableOpacity>
+        </>
+      )}
+    </SwipeableOverlaySheet>
   </View>;
 }
 

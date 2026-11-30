@@ -17,6 +17,7 @@ import { useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../../types/navigation';
 import { Colors, Spacing, BorderRadius, Typography, Shadows } from '../../constants/theme';
+import { SwipeableOverlaySheet } from '../../components/common/SwipeableOverlaySheet';
 import {
   Eye,
   EyeOff,
@@ -437,16 +438,26 @@ export const LoginScreen: React.FC = () => {
       {/* ========================================================
           MODAL CẤU HÌNH ĐỊA CHỈ MÁY CHỦ (SERVER SWITCHER)
       ======================================================== */}
-      <Modal visible={showServerModal} transparent animationType="fade">
-        <View style={styles.modalOverlay}>
-          <View style={styles.serverModalContent}>
-            <View style={styles.serverModalHeader}>
+      <SwipeableOverlaySheet
+        visible={showServerModal}
+        onClose={() => setShowServerModal(false)}
+        dismissEnabled={!isTesting}
+        variant="center"
+        backdropColor="rgba(15, 23, 42, 0.55)"
+        showHandle
+        handleColor="#CBD5E1"
+        keyboardAvoiding
+        sheetStyle={[styles.serverModalContent, { paddingTop: 6 }]}
+      >
+        {({ headerPanHandlers, requestDismiss }) => (
+          <>
+            <View {...headerPanHandlers} style={styles.serverModalHeader}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Server size={20} color={Colors.primary} />
                 <Text style={styles.serverModalTitle}>Cấu hình máy chủ Backend</Text>
               </View>
               <TouchableOpacity
-                onPress={() => setShowServerModal(false)}
+                onPress={requestDismiss}
                 hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
               >
                 <X size={20} color={Colors.textSecondary} />
@@ -546,9 +557,9 @@ export const LoginScreen: React.FC = () => {
                 <Text style={styles.applyBtnText}>Lưu & Sử dụng</Text>
               </TouchableOpacity>
             </View>
-          </View>
-        </View>
-      </Modal>
+          </>
+        )}
+      </SwipeableOverlaySheet>
 
       <Modal
         visible={showPasswordChangeModal && mustChangePassword}

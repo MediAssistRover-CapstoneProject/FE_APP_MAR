@@ -25,6 +25,7 @@ import {
   ChevronUp,
   ClipboardList,
   Clock,
+  Lock,
   MapPin,
   Navigation,
   Pause,
@@ -35,11 +36,13 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
+  Workflow,
   X,
 } from 'lucide-react-native';
 import { Colors, Shadows } from '../../constants/theme';
 import { SwipeableOverlaySheet } from '../common/SwipeableOverlaySheet';
 import { apiClient } from '../../api/client';
+import { userMessage } from '../../api/userMessage';
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import { facilityApi } from '../../api/modules/facility.api';
 import { patrolApi } from '../../api/modules/patrol.api';
@@ -53,6 +56,7 @@ import {
   JobDetailResponse,
   JobResponse,
   MapResponse,
+  PatrolTemplateResult,
   PublishedWorkflowSummaryResponse,
   RobotBatteryPolicyStatus,
   RobotBatteryResponse,
@@ -60,16 +64,19 @@ import {
   RobotDto,
   RoomDto,
   ScheduleResponse,
+  WorkflowDetailResponse,
 } from '../../api/types';
 import {
   DAILY_CRON_PRESETS,
   INTERVAL_PRESETS_SEC,
   ONCE_OFFSET_PRESETS_MIN,
   OPEN_PATROL_JOB_STATUSES,
+  PATROL_PRIORITY_PRESETS,
   PatrolCheckpointDraft,
   PatrolRunDraft,
   PatrolSubmissionAttempt,
   PatrolTimingMode,
+  checkStaffPatrolRetry,
   continuePatrolSubmission,
   evaluatePatrolImmediateReadiness,
   extractPatrolJobCheckpoints,
@@ -77,26 +84,31 @@ import {
   filterPatrolRoomPairGroups,
   formatBatteryPolicySummary,
   formatPatrolJobStatusVi,
+  dailyPatrolCron,
+  formatPatrolStart,
+  parsePatrolStart,
   formatScheduleRecurrenceVi,
   generatePatrolIdempotencyUuid,
   isPatrolJobStopPending,
   isPatrolWorkflow,
   listPublishedTemplateCounts,
-  pickBestPatrolTemplate,
+  prepareAdminFlowPatrolAttempt,
   preparePatrolAttempt,
+  resolvePatrolTemplateWorkflowId,
   summarizePatrolHolds,
   validatePatrolDraft,
+  validateStaffAdminFlowSelection,
 } from '../../screens/main/patrolScheduleHelper';
 import {
   loadPatrolAttempt,
   savePatrolAttempt,
 } from '../../screens/main/patrolAttemptStorage';
 import {
+  AdminPatrolFlowItem,
+  buildAdminPatrolFlowCatalog,
   buildStaffPatrolCheckpointCatalog,
   isPatrolJob,
-  prepareStaffPatrolAttempt,
-  StaffPatrolCheckpointOption,
-  submitStaffPatrolAttempt,
+  listOtherMapAdminPatrolWorkflows,
 } from '../../screens/main/staffPatrolMissionHelper';
 import { JobRealtimeStream, pickNewerJobDetail } from './jobStateStream';
 
@@ -133,33 +145,40 @@ function makeCheckpointDraft(index: number): PatrolCheckpointDraft {
   };
 }
 
-function formatLocalInputDateTime(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
-    date.getHours()
-  )}:${pad(date.getMinutes())}`;
-}
-
-function parseLocalInputToIso(input: string): string {
-  const trimmed = input.trim();
-  const normalized = trimmed.includes('T') ? trimmed : trimmed.replace(/\s+/, 'T');
-  const ms = Date.parse(normalized);
-  if (Number.isFinite(ms)) {
-    return new Date(ms).toISOString();
-  }
-  return trimmed;
-}
-
 function formatDateTimeVi(iso?: string | null): string {
   if (!iso) return 'Chưa ghi nhận';
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return 'Chưa ghi nhận';
   return new Date(ms).toLocaleString('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
     day: '2-digit',
     month: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+function formatRobotStatusLabelVi(status?: string | null): string {
+  switch (String(status || '').toUpperCase()) {
+    case 'IDLE':
+      return 'Sẵn sàng';
+    case 'BUSY':
+      return 'Đang bận';
+    case 'STARTING':
+      return 'Đang khởi động';
+    case 'OFFLINE':
+      return 'Ngoại tuyến';
+    case 'MAINTENANCE':
+      return 'Đang bảo trì';
+    case 'EMERGENCY_STOP':
+      return 'Đang dừng khẩn cấp';
+    case 'ERROR':
+      return 'Cần kiểm tra';
+    case 'RETIRED':
+      return 'Ngừng hoạt động';
+    default:
+      return 'Đang cập nhật';
+  }
 }
 
 export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
@@ -186,18 +205,24 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
     420,
     Math.min(windowHeight * 0.88, windowHeight - Math.max(insets.top + 14, 36))
   );
-  const isAdmin = String(userRole || '').toUpperCase() === 'ADMIN';
+  const isAdmin = String(userRole || '').toUpperCase().replace(/^ROLE_/, '') === 'ADMIN';
   const [tab, setTab] = useState<ModalTab>(initialTab);
 
   // Catalog & runtime data
   const [isLoadingCatalog, setIsLoadingCatalog] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [robots, setRobots] = useState<RobotDto[]>([]);
+  const [adminTemplates, setAdminTemplates] = useState<PatrolTemplateResult[]>([]);
   const [workflows, setWorkflows] = useState<PublishedWorkflowSummaryResponse[]>([]);
+  const [workflowDetailsById, setWorkflowDetailsById] = useState<
+    Record<string, WorkflowDetailResponse>
+  >({});
+  const [selectedStaffFlowId, setSelectedStaffFlowId] = useState<string>('');
   const [groups, setGroups] = useState<EndpointGroupResponse[]>([]);
   const [groupMembers, setGroupMembers] = useState<EndpointGroupMemberResponse[]>([]);
   const [schedules, setSchedules] = useState<ScheduleResponse[]>([]);
   const [patrolJobs, setPatrolJobs] = useState<JobResponse[]>([]);
+  const [allServerMaps, setAllServerMaps] = useState<MapResponse[]>([]);
 
   // Selected robot telemetry & battery policy
   const [selectedRobotSnapshot, setSelectedRobotSnapshot] =
@@ -218,11 +243,13 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
   );
   const [repeatCount, setRepeatCount] = useState<number>(1);
   const [maxSpeedMps, setMaxSpeedMps] = useState<number>(0.25);
-  const [timing, setTiming] = useState<PatrolTimingMode>(() => (isAdmin ? 'ONCE' : 'NOW'));
+  const [patrolPriority, setPatrolPriority] = useState<number>(5);
+  const [timing, setTiming] = useState<PatrolTimingMode>('NOW');
   const [startsAtText, setStartsAtText] = useState<string>(() =>
-    formatLocalInputDateTime(defaultFuture)
+    formatPatrolStart(defaultFuture)
   );
   const [intervalMinutesText, setIntervalMinutesText] = useState<string>('60');
+  const [dailyTime, setDailyTime] = useState('07:00');
   const [cronExpression, setCronExpression] = useState<string>('0 0 7 * * *');
   const [scheduleName, setScheduleName] = useState<string>('');
   const [formErrors, setFormErrors] = useState<string[]>([]);
@@ -294,28 +321,57 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
     return source.filter((r) => String(r.model || '').toUpperCase() !== 'VIRTUAL_AI');
   }, [robots, primaryRobot]);
 
+  const primaryRobotRef = useRef(primaryRobot);
+  useEffect(() => {
+    primaryRobotRef.current = primaryRobot;
+  }, [primaryRobot]);
+
   const loadAllPatrolData = useCallback(async () => {
     if (!authToken) return;
     setIsLoadingCatalog(true);
     setCatalogError(null);
 
     try {
-      const [wfList, robotList, groupList, memberList, scheduleList, jobList] =
+      const fallbackRobot = primaryRobotRef.current ? [primaryRobotRef.current] : [];
+      const [tplList, wfList, robotList, groupList, memberList, scheduleList, jobList, mapsList] =
         await Promise.all([
+          isAdmin ? patrolApi.listAdminPatrolTemplates().catch(() => []) : Promise.resolve([]),
           patrolApi.getPublishedPatrolWorkflows().catch(() => []),
-          robotApi.getAllRobots().catch(() => (primaryRobot ? [primaryRobot] : [])),
+          robotApi.getAllRobots().catch(() => fallbackRobot),
           facilityApi.getAllEndpointGroups().catch(() => []),
           facilityApi.getAllEndpointGroupMembers().catch(() => []),
           scheduleApi.getAllSchedules(undefined, false).catch(() => []),
           dispatchApi.getAllJobs().catch(() => []),
+          facilityApi.getAllMaps().catch(() => []),
         ]);
 
+      setAdminTemplates(tplList);
       setWorkflows(wfList);
       setRobots(robotList);
       setGroups(groupList);
       setGroupMembers(memberList);
+      if (mapsList.length > 0) setAllServerMaps(mapsList);
 
-      const patrolWfIds = new Set(wfList.filter(isPatrolWorkflow).map((w) => w.workflowId));
+      const patrolWfSummaries = wfList.filter(isPatrolWorkflow);
+      const patrolWfIds = new Set(patrolWfSummaries.map((w) => w.workflowId));
+
+      const detailEntries = await Promise.all(
+        patrolWfSummaries.map(async (w) => {
+          try {
+            const detail = await patrolApi.getPublishedWorkflowDetail(w.workflowId);
+            return [w.workflowId, detail] as const;
+          } catch {
+            return null;
+          }
+        })
+      );
+      const nextDetailsById: Record<string, WorkflowDetailResponse> = {};
+      for (const entry of detailEntries) {
+        if (entry) {
+          nextDetailsById[entry[0]] = entry[1];
+        }
+      }
+      setWorkflowDetailsById(nextDetailsById);
       const filteredSchedules = scheduleList
         .filter(
           (s) =>
@@ -350,39 +406,39 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
         return openJob?.jobId || filteredJobs[0]?.jobId || null;
       });
     } catch (err: any) {
-      setCatalogError(err?.message || 'Không thể đồng bộ dữ liệu tuần tra từ máy chủ.');
+      setCatalogError(userMessage(err, 'Không thể đồng bộ dữ liệu tuần tra từ máy chủ.'));
     } finally {
       setIsLoadingCatalog(false);
     }
-  }, [authToken, primaryRobot]);
+  }, [authToken, isAdmin]);
 
   useEffect(() => {
     if (!visible) return;
     void loadAllPatrolData();
   }, [visible, loadAllPatrolData]);
 
-  // Đồng bộ snapshot, battery-policy và danh sách trạm sạc cho robot đang chọn
+  // Đồng bộ snapshot, battery-policy và danh sách trạm sạc (chargers chỉ nạp 1 lần khi mở/đổi robot)
   const refreshSelectedRobotStatus = useCallback(
-    async (targetRobotId: string) => {
+    async (targetRobotId: string, includeChargers = false) => {
       if (!targetRobotId || !authToken) return;
       const [snap, pol, chg] = await Promise.all([
         robotApi.getRobotSnapshot(targetRobotId).catch(() => null),
         robotApi.getRobotBatteryPolicy(targetRobotId).catch(() => null),
-        robotApi.getRobotChargers(targetRobotId).catch(() => []),
+        includeChargers ? robotApi.getRobotChargers(targetRobotId).catch(() => []) : Promise.resolve(null),
       ]);
       if (snap) setSelectedRobotSnapshot(snap);
       if (pol) setBatteryPolicy(pol);
-      setChargers(Array.isArray(chg) ? chg : []);
+      if (Array.isArray(chg)) setChargers(chg);
     },
     [authToken]
   );
 
   useEffect(() => {
     if (!visible || !robotId) return;
-    void refreshSelectedRobotStatus(robotId);
+    void refreshSelectedRobotStatus(robotId, true);
     const timer = setInterval(() => {
-      void refreshSelectedRobotStatus(robotId);
-    }, 10_000);
+      void refreshSelectedRobotStatus(robotId, false);
+    }, 20_000);
     return () => clearInterval(timer);
   }, [visible, robotId, refreshSelectedRobotStatus]);
 
@@ -457,13 +513,13 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
   );
 
   const publishedCounts = useMemo(
-    () => listPublishedTemplateCounts(workflows),
-    [workflows]
+    () => listPublishedTemplateCounts(workflows, adminTemplates),
+    [workflows, adminTemplates]
   );
 
   const availableCheckpointCounts = useMemo(() => {
     if (isAdmin) return [3, 4, 5, 6, 8, 10];
-    return publishedCounts.length > 0 ? publishedCounts : [3];
+    return publishedCounts.length > 0 ? publishedCounts : [3, 4];
   }, [isAdmin, publishedCounts]);
 
   const handleChangeCheckpointCount = (nextCount: number) => {
@@ -477,6 +533,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
 
   const handleChangeMap = (nextMapId: string) => {
     setMapId(nextMapId);
+    setSelectedStaffFlowId('');
     setCheckpoints((prev) =>
       prev.map((cp) => ({
         ...cp,
@@ -542,6 +599,76 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
     [availableMaps, mapId, activeMap]
   );
 
+  const staffCheckpointCatalog = useMemo(
+    () =>
+      buildStaffPatrolCheckpointCatalog({
+        activeMap: selectedMapObj || activeMap,
+        endpoints: propEndpoints,
+        rooms: propRooms,
+        endpointGroups: groups,
+        groupMembers,
+      }),
+    [selectedMapObj, activeMap, propEndpoints, propRooms, groups, groupMembers]
+  );
+
+  const staffAdminFlows = useMemo(
+    () =>
+      buildAdminPatrolFlowCatalog({
+        activeMap: selectedMapObj || activeMap,
+        publishedWorkflows: workflows,
+        workflowDetailsById,
+        schedules: isAdmin ? schedules : [],
+        checkpointCatalog: staffCheckpointCatalog,
+        endpoints: propEndpoints,
+      }),
+    [
+      selectedMapObj,
+      activeMap,
+      workflows,
+      workflowDetailsById,
+      schedules,
+      isAdmin,
+      staffCheckpointCatalog,
+      propEndpoints,
+    ]
+  );
+
+  const otherMapStaffWorkflows = useMemo(
+    () =>
+      listOtherMapAdminPatrolWorkflows({
+        activeMap: selectedMapObj || activeMap,
+        publishedWorkflows: workflows,
+        workflowDetailsById,
+        maps: allServerMaps.length > 0 ? allServerMaps : availableMaps,
+      }).filter((item) => availableMaps.some((map) => map.mapId === item.mapId)),
+    [selectedMapObj, activeMap, workflows, workflowDetailsById, allServerMaps, availableMaps]
+  );
+
+  const selectedStaffFlow: AdminPatrolFlowItem | null = useMemo(
+    () =>
+      staffAdminFlows.find((f) => f.flowId === selectedStaffFlowId) ||
+      (staffAdminFlows.length === 1 ? staffAdminFlows[0] : null),
+    [staffAdminFlows, selectedStaffFlowId]
+  );
+
+  const handleSelectStaffFlow = (flow: AdminPatrolFlowItem) => {
+    setSelectedStaffFlowId(flow.flowId);
+    setCheckpointCount(flow.checkpointCount);
+    setRepeatCount(flow.repeatCountSetting ?? flow.lockedRounds);
+    setMaxSpeedMps(flow.lockedSpeedMps);
+    setCheckpoints(
+      flow.fixedCheckpoints.map((opt, idx) => ({
+        key: `fixed_${flow.flowId}_${idx}`,
+        targetType: opt.targetMode === 'ENDPOINT_GROUP' ? 'group' : 'endpoint',
+        endpointId:
+          opt.targetMode === 'ENDPOINT' ? opt.endpointId || opt.primaryEndpointId : '',
+        endpointGroupId: opt.targetMode === 'ENDPOINT_GROUP' ? opt.endpointGroupId || '' : '',
+      }))
+    );
+    setFormErrors([]);
+    setSubmitError(null);
+  };
+
   const immediateReadiness = useMemo(
     () =>
       evaluatePatrolImmediateReadiness(
@@ -555,12 +682,12 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
 
   const applyOnceOffsetMinutes = (minutes: number) => {
     const target = new Date(Date.now() + minutes * 60_000);
-    setStartsAtText(formatLocalInputDateTime(target));
+    setStartsAtText(formatPatrolStart(target));
     setFormErrors([]);
   };
 
   const buildCurrentDraft = (): PatrolRunDraft => {
-    const parsedMinutes = Math.max(1, Math.round(Number(intervalMinutesText) || 60));
+    const parsedMinutes = Number(intervalMinutesText);
     return {
       mapId,
       robotId,
@@ -568,19 +695,24 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
       checkpoints,
       repeatCount,
       maxSpeedMps,
+      priority: patrolPriority,
       timing,
-      startsAtIso: parseLocalInputToIso(startsAtText),
+      startsAtIso: parsePatrolStart(startsAtText),
       intervalSec: parsedMinutes * 60,
-      cronExpression: cronExpression.trim(),
+      cronExpression: isAdmin ? cronExpression.trim() : dailyPatrolCron(dailyTime),
       timezone: 'Asia/Ho_Chi_Minh',
       scheduleName: scheduleName.trim() || undefined,
     };
   };
 
   const resolveWorkflowIdForCount = async (count: number): Promise<string> => {
-    const publishedMatch = pickBestPatrolTemplate(workflows, count);
-    if (publishedMatch?.workflowId) {
-      return publishedMatch.workflowId;
+    const resolvedId = resolvePatrolTemplateWorkflowId({
+      checkpointCount: count,
+      adminTemplates,
+      workflows,
+    });
+    if (resolvedId) {
+      return resolvedId;
     }
     if (isAdmin) {
       const prepared = await patrolApi.prepareAdminPatrolTemplate(count);
@@ -591,9 +723,9 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
     throw new Error(
       isAdmin
         ? `Máy chủ chưa khởi tạo được mẫu tuần tra ${count} điểm.`
-        : `Trên máy chủ hiện mới xuất bản mẫu ${
-            publishedCounts.join(', ') || '3'
-          } điểm. Cần tài khoản ADMIN để khởi tạo mẫu ${count} điểm mới.`
+        : `Trên máy chủ hiện mới có mẫu ${
+            publishedCounts.join(', ') || '3, 4'
+          } điểm. Vui lòng chọn số điểm thuộc danh sách mẫu khả dụng.`
     );
   };
 
@@ -602,104 +734,34 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
     setSubmitError(null);
     setSubmitNotice(null);
 
-    let attemptToRun = existingAttempt || pendingAttempt;
+    if (pendingAttempt && !existingAttempt) return;
+    let attemptToRun = existingAttempt || null;
     if (!attemptToRun) {
       const draft = buildCurrentDraft();
 
-      // Luồng STAFF phát lệnh tuần tra ngay (qua Navigation Request FIFO được cấp quyền cho STAFF)
-      if (!isAdmin && draft.timing === 'NOW') {
-        const staffCatalog = buildStaffPatrolCheckpointCatalog({
-          activeMap: selectedMapObj || activeMap,
-          endpoints: propEndpoints,
-          rooms: propRooms,
-          endpointGroups: groups,
-          groupMembers,
-        });
-
-        const pickedOptions: StaffPatrolCheckpointOption[] = [];
-        for (const cp of checkpoints) {
-          if (cp.targetType === 'group' && cp.endpointGroupId) {
-            const grpOpt = staffCatalog.find((o) => o.endpointGroupId === cp.endpointGroupId);
-            if (grpOpt) pickedOptions.push(grpOpt);
-          } else if (cp.endpointId) {
-            const epOpt = staffCatalog.find((o) => o.primaryEndpointId === cp.endpointId);
-            if (epOpt) {
-              pickedOptions.push(epOpt);
-            } else {
-              const rawEp = propEndpoints.find((e) => e.endpointId === cp.endpointId);
-              if (rawEp) {
-                pickedOptions.push({
-                  id: rawEp.endpointId,
-                  targetMode: 'ENDPOINT',
-                  endpointId: rawEp.endpointId,
-                  primaryEndpointId: rawEp.endpointId,
-                  roomId: null,
-                  label: rawEp.endpointName || rawEp.endpointCode,
-                  code: rawEp.endpointCode,
-                  subtitle: 'Điểm tuần tra',
-                  category: 'WAYPOINT',
-                  xM: Number(rawEp.xM) || 0,
-                  yM: Number(rawEp.yM) || 0,
-                  yawRad: Number(rawEp.yawRad) || 0,
-                });
-              }
-            }
-          }
-        }
-
-        if (pickedOptions.length < 2) {
-          setFormErrors(['Hãy chọn ít nhất 2 điểm ghé tuần tra (có thể bấm "Điền nhanh").']);
-          return;
-        }
-        const uniqueCheck = new Set(pickedOptions.map((o) => o.id));
-        if (uniqueCheck.size !== pickedOptions.length) {
-          setFormErrors(['Các điểm trong cùng 1 vòng tuần tra không được trùng nhau.']);
-          return;
-        }
-
-        setFormErrors([]);
-        submitLockRef.current = true;
-        setIsSubmitting(true);
-        try {
-          const safeRounds = repeatCount <= 0 ? 3 : Math.min(3, Math.max(1, repeatCount));
-          const safeSpeed = Math.min(0.35, Math.max(0.15, maxSpeedMps));
-          const staffAttempt = prepareStaffPatrolAttempt({
+      const validationErrors = isAdmin
+        ? validatePatrolDraft(draft, {
+            maps: availableMaps,
+            robots: physicalRobots,
+            endpoints: propEndpoints,
+            groups,
+            groupMembers,
+            rooms: propRooms,
+            workflows,
+          })
+        : validateStaffAdminFlowSelection({
+            adminFlow: selectedStaffFlow,
             mapId: draft.mapId,
-            checkpoints: pickedOptions.slice(0, 6),
-            rounds: safeRounds,
-            speedMps: safeSpeed,
-            priority: 'normal',
+            robotId: draft.robotId,
+            priority: draft.priority,
+            timing: draft.timing,
+            startsAtIso: draft.startsAtIso,
+            intervalSec: draft.intervalSec,
+            cronExpression: draft.cronExpression,
+            timezone: draft.timezone,
+            maps: availableMaps,
+            robots: physicalRobots,
           });
-          const res = await submitStaffPatrolAttempt(staffAttempt, dispatchApi);
-          await loadAllPatrolData();
-          onPatrolStateChanged?.();
-          if (res.jobs[0]?.jobId) {
-            setMonitoredJobId(res.jobs[0].jobId);
-          }
-          setSubmitNotice(
-            `Đã giao lộ trình tuần tra (${staffAttempt.stops.length} chặng) cho robot! Bạn có thể xem tiến độ và vị trí ngay bên dưới.`
-          );
-          setTab('live');
-        } catch (staffErr: any) {
-          setSubmitError(
-            staffErr?.message || 'Không thể gửi nhiệm vụ tuần tra. Vui lòng thử lại.'
-          );
-        } finally {
-          submitLockRef.current = false;
-          setIsSubmitting(false);
-        }
-        return;
-      }
-
-      const validationErrors = validatePatrolDraft(draft, {
-        maps: availableMaps,
-        robots: physicalRobots,
-        endpoints: propEndpoints,
-        groups,
-        groupMembers,
-        rooms: propRooms,
-        workflows,
-      });
 
       if (draft.timing === 'NOW' && !immediateReadiness.ready) {
         validationErrors.push(...immediateReadiness.reasons);
@@ -718,14 +780,39 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
     try {
       if (!attemptToRun) {
         const draft = buildCurrentDraft();
-        const wfId = await resolveWorkflowIdForCount(draft.checkpointCount);
-        attemptToRun = preparePatrolAttempt({
-          draft,
-          workflowId: wfId,
-          mapName: selectedMapObj?.mapName,
-          navigationSessionId: immediateReadiness.navigationSessionId,
-          idempotencyUuid: generatePatrolIdempotencyUuid(),
-        });
+        if (isAdmin) {
+          const wfId = await resolveWorkflowIdForCount(draft.checkpointCount);
+          attemptToRun = preparePatrolAttempt({
+            draft,
+            workflowId: wfId,
+            mapName: selectedMapObj?.mapName,
+            navigationSessionId: immediateReadiness.navigationSessionId,
+            idempotencyUuid: generatePatrolIdempotencyUuid(),
+            actorRole: userRole,
+          });
+        } else {
+          if (!selectedStaffFlow) {
+            setFormErrors([
+              'Admin chưa tạo workflow tuần tra cố định nào cho bản đồ này. Staff chỉ được chọn và chạy workflow có sẵn của Admin.',
+            ]);
+            return;
+          }
+          attemptToRun = prepareAdminFlowPatrolAttempt({
+            adminFlow: selectedStaffFlow,
+            mapId: draft.mapId,
+            robotId: draft.robotId,
+            priority: draft.priority,
+            timing: draft.timing,
+            startsAtIso: draft.startsAtIso,
+            intervalSec: draft.intervalSec,
+            cronExpression: draft.cronExpression,
+            timezone: draft.timezone,
+            scheduleName: draft.scheduleName,
+            navigationSessionId: immediateReadiness.navigationSessionId,
+            idempotencyUuid: generatePatrolIdempotencyUuid(),
+            actorRole: userRole,
+          });
+        }
         await persistAttempt(attemptToRun);
       }
 
@@ -736,7 +823,13 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
         findScheduleByCode: (code) => scheduleApi.findScheduleByCode(code, true),
         createSchedule: scheduleApi.createSchedule,
         activateSchedule: scheduleApi.activateSchedule,
-        onPersistAttempt: persistAttempt,
+        checkRetry: existingAttempt && !isAdmin
+          ? () => checkStaffPatrolRetry(existingAttempt, staffAdminFlows, mapId)
+          : undefined,
+        onPersistAttempt: async (next) => {
+          if (next) attemptToRun = next;
+          await persistAttempt(next);
+        },
       });
 
       await loadAllPatrolData();
@@ -746,25 +839,29 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
         setMonitoredJobId(outcome.jobId);
         setSubmitNotice(
           outcome.status === 'QUEUED'
-            ? 'Đã đưa lượt tuần tra vào hàng đợi (QUEUED). Robot sẽ tự chạy khi hoàn tất việc trước đó.'
+            ? 'Đã đưa tuyến tuần tra vào hàng đợi (QUEUED). Robot sẽ tự chạy khi hoàn tất việc trước đó.'
             : 'Đã phát lệnh tuần tra thành công. Đang theo dõi trực tiếp qua SSE.'
         );
         setTab('live');
       } else {
-        setSubmitNotice('Đã tạo và kích hoạt lịch tuần tra thành công!');
+        setSubmitNotice(outcome.schedule.status === 'ACTIVE' ? 'Đã bật lịch tuần tra.' : 'Lịch đã kết thúc và không còn lượt chạy.');
         setScheduleName('');
         setTab('schedules');
       }
     } catch (err: any) {
       if (err?.status === 403) {
-        await persistAttempt(null);
-        setSubmitError(
-          'Máy chủ từ chối quyền (403): Tạo lịch hoặc phát lệnh tuần tra hiện yêu cầu đăng nhập tài khoản Quản trị viên (ADMIN).'
+        const savedSchedule = attemptToRun?.kind === 'schedule' && attemptToRun.scheduleId;
+        if (!savedSchedule) await persistAttempt(null);
+        setSubmitError(savedSchedule
+          ? 'Lịch đã lưu. Tài khoản chưa được cấp quyền kích hoạt lịch.'
+          : 'Tài khoản chưa được cấp quyền thực hiện thao tác này.'
         );
       } else {
         setSubmitError(
-          err?.message ||
-            'Chưa xác nhận được phản hồi từ máy chủ. Bấm "Kiểm tra lại lượt gửi" để đối soát an toàn không tạo trùng.'
+          userMessage(
+            err,
+            'Chưa xác nhận được phản hồi từ máy chủ. Bấm "Kiểm tra lại" để đối soát an toàn không tạo trùng.'
+          )
         );
       }
     } finally {
@@ -789,7 +886,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
         'Không thể đổi trạng thái lịch',
         err?.status === 403
           ? 'Tài khoản hiện tại không có quyền thay đổi lịch trình này (yêu cầu người tạo hoặc ADMIN).'
-          : err?.message || 'Vui lòng làm mới danh sách và thử lại.'
+          : userMessage(err, 'Vui lòng làm mới danh sách và thử lại.')
       );
     } finally {
       setBusyScheduleId(null);
@@ -817,7 +914,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
             } catch (err: any) {
               Alert.alert(
                 'Lỗi kết thúc lịch',
-                err?.message || 'Không thể kết thúc lịch trình.'
+                userMessage(err, 'Không thể kết thúc lịch trình.')
               );
             } finally {
               setBusyScheduleId(null);
@@ -866,8 +963,8 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
       Alert.alert(
         'Thao tác chưa thành công',
         err?.status === 403
-          ? 'Máy chủ yêu cầu quyền ADMIN để điều khiển trực tiếp lượt tuần tra này.'
-          : err?.message || 'Vui lòng kiểm tra trạng thái mới nhất của robot.'
+          ? 'Tài khoản hiện tại không thuộc phạm vi điều khiển lượt tuần tra này (yêu cầu người tạo lịch/được phân công hoặc ADMIN).'
+          : userMessage(err, 'Vui lòng kiểm tra trạng thái mới nhất của robot.')
       );
     } finally {
       setIsSendingControl(false);
@@ -875,7 +972,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
   };
 
   const handleReturnToCharger = (chargerEndpointId?: string) => {
-    if (!robotId || returningToCharger) return;
+    if (!isAdmin || !robotId || returningToCharger) return;
     Alert.alert(
       'Đưa robot về trạm sạc?',
       'Robot sẽ được điều phối quay về điểm trạm sạc đã cấu hình trên bản đồ.',
@@ -896,7 +993,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                 'Không thể gọi về trạm sạc',
                 err?.status === 403
                   ? 'Thao tác đưa robot về trạm sạc thủ công yêu cầu quyền ADMIN.'
-                  : err?.message || 'Kiểm tra điểm sạc CHARGER trên bản đồ và trạng thái robot.'
+                  : userMessage(err, 'Kiểm tra điểm sạc trên bản đồ và trạng thái robot.')
               );
             } finally {
               setReturningToCharger(false);
@@ -922,8 +1019,8 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
   );
 
   const batteryPolicyInfo = useMemo(
-    () => formatBatteryPolicySummary(batteryPolicy, batteryDisplay.normalized.percent),
-    [batteryPolicy, batteryDisplay.normalized.percent]
+    () => formatBatteryPolicySummary(batteryPolicy),
+    [batteryPolicy]
   );
 
   const currentMonitoredDetail =
@@ -978,11 +1075,15 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
       wrapperStyle={[styles.sheetWrapper, { height: sheetHeight }]}
       sheetStyle={styles.sheet}
     >
-      {({ onScroll, headerPanHandlers, requestDismiss }) => (
+      {({ onScroll, handlePanHandlers, headerPanHandlers, requestDismiss }) => (
         <>
           {/* HERO HEADER — Kéo xuống để đóng trực tiếp */}
           <View {...headerPanHandlers} style={styles.heroHeader}>
-            <View style={styles.heroDragHandleWrap}>
+            <View
+              {...handlePanHandlers}
+              hitSlop={{ top: 14, bottom: 12, left: 48, right: 48 }}
+              style={styles.heroDragHandleWrap}
+            >
               <View style={styles.heroDragPill} />
             </View>
             <View style={styles.heroTopRow}>
@@ -1016,9 +1117,12 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
               <View style={styles.heroInfoPill}>
                 <Text style={styles.heroInfoPillText}>
                   🤖{' '}
-                  {selectedRobot?.robotName && selectedRobot.robotName !== 'string'
-                    ? selectedRobot.robotName
-                    : selectedRobot?.robotCode || 'Chưa chọn robot'}
+                  {userMessage(
+                    selectedRobot?.robotName && selectedRobot.robotName !== 'string'
+                      ? selectedRobot.robotName
+                      : selectedRobot?.robotCode,
+                    'Chưa chọn robot'
+                  )}
                 </Text>
               </View>
               <View style={styles.heroInfoPill}>
@@ -1031,7 +1135,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                 ]}
               >
                 <Text style={styles.heroInfoPillText}>
-                  {isAdmin ? 'ADMIN · Toàn quyền' : 'STAFF · Giao tuần tra'}
+                  {isAdmin ? 'ADMIN · Toàn quyền' : 'STAFF · Chạy & Đặt lịch'}
                 </Text>
               </View>
             </View>
@@ -1044,7 +1148,11 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
               onPress={() => setTab('setup')}
               activeOpacity={0.8}
             >
-              <Plus size={14} color={tab === 'setup' ? '#FFFFFF' : Colors.textSecondary} />
+              {isAdmin ? (
+                <Plus size={14} color={tab === 'setup' ? '#FFFFFF' : Colors.textSecondary} />
+              ) : (
+                <Workflow size={14} color={tab === 'setup' ? '#FFFFFF' : Colors.textSecondary} />
+              )}
               <Text
                 style={[styles.tabText, tab === 'setup' && styles.tabTextActive]}
                 numberOfLines={1}
@@ -1115,44 +1223,18 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
               ) : null}
 
               {/* =========================================================
-                  TAB 1: THIẾT LẬP LỊCH TUẦN TRA HOẶC CHẠY NGAY
+                  TAB 1: THIẾT LẬP LỊCH TUẦN TRA HOẶC TUẦN TRA LUÔN
               ========================================================= */}
               {tab === 'setup' && (
                 <>
-                  {!isAdmin && (
-                    <View style={styles.roleInfoCard}>
-                      <ShieldCheck size={17} color="#0369A1" style={{ marginTop: 2 }} />
-                      <View style={{ flex: 1, gap: 8 }}>
-                        <Text style={styles.roleInfoText}>
-                          Nhân viên (<Text style={{ fontWeight: '700' }}>STAFF</Text>) có thể chọn{' '}
-                          <Text style={{ fontWeight: '700' }}>⚡ Chạy ngay</Text> để giao lộ trình
-                          tuần tra vào hàng đợi robot ngay tại đây, hoặc mở bảng Tuần tra gọn nhanh
-                          kèm bản đồ trực tiếp. (Đặt lịch hẹn giờ định kỳ dành cho ADMIN).
-                        </Text>
-                        {onOpenStaffPatrol && (
-                          <TouchableOpacity
-                            style={styles.openStaffWorkspaceBtn}
-                            onPress={onOpenStaffPatrol}
-                            activeOpacity={0.85}
-                          >
-                            <Navigation size={14} color="#FFFFFF" />
-                            <Text style={styles.openStaffWorkspaceText}>
-                              Mở Giao tuần tra & Bản đồ gọn nhanh
-                            </Text>
-                          </TouchableOpacity>
-                        )}
-                      </View>
-                    </View>
-                  )}
-
                   {pendingAttempt && (
                     <View style={styles.pendingBanner}>
                       <View style={{ flex: 1 }}>
                         <Text style={styles.pendingTitle}>
-                          Đang giữ yêu cầu chống tạo trùng ({pendingAttempt.key.slice(0, 16)}…)
+                          Đang xác minh yêu cầu trước đó để tránh tạo trùng.
                         </Text>
                         <Text style={styles.pendingDesc}>
-                          Bấm kiểm tra lại để đối soát qua Idempotency-Key / mã lịch mà không sinh
+                          Bấm kiểm tra lại để đối soát trạng thái mà không sinh
                           thêm bản ghi trùng.
                         </Text>
                       </View>
@@ -1177,7 +1259,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
 
                   {/* BƯỚC 1: BẢN ĐỒ & ROBOT */}
                   <View style={styles.card}>
-                    <Text style={styles.sectionLabel}>1 · BẢN ĐỒ & ROBOT THỰC HIỆN</Text>
+                    <Text style={styles.sectionLabel}>{isAdmin || timing === 'NOW' ? 'Bản đồ và robot' : 'Bản đồ tuần tra'}</Text>
 
                     <Text style={styles.fieldCaption}>Bản đồ hoạt động</Text>
                     <ScrollView
@@ -1206,37 +1288,83 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                       })}
                     </ScrollView>
 
-                    <Text style={[styles.fieldCaption, { marginTop: 12 }]}>Robot tuần tra</Text>
-                    <ScrollView
-                      horizontal
-                      showsHorizontalScrollIndicator={false}
-                      contentContainerStyle={styles.horizontalPills}
-                    >
-                      {physicalRobots.map((r) => {
-                        const selected = r.robotId === robotId;
-                        return (
-                          <TouchableOpacity
-                            key={r.robotId}
-                            style={[styles.choicePill, selected && styles.choicePillSelected]}
-                            onPress={() => setRobotId(r.robotId)}
-                          >
-                            <Text
-                              style={[
-                                styles.choicePillText,
-                                selected && styles.choicePillTextSelected,
-                              ]}
-                            >
-                              🤖 {r.robotName && r.robotName !== 'string' ? r.robotName : r.robotCode}{' '}
-                              · {r.status}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-                    </ScrollView>
+                    {(isAdmin || timing === 'NOW') && (
+                      <>
+                        <Text style={[styles.fieldCaption, { marginTop: 12 }]}>Robot tuần tra</Text>
+                        <ScrollView
+                          horizontal
+                          showsHorizontalScrollIndicator={false}
+                          contentContainerStyle={styles.horizontalPills}
+                        >
+                          {physicalRobots.map((r) => {
+                            const selected = r.robotId === robotId;
+                            return (
+                              <TouchableOpacity
+                                key={r.robotId}
+                                style={[styles.choicePill, selected && styles.choicePillSelected]}
+                                onPress={() => setRobotId(r.robotId)}
+                              >
+                                <Text
+                                  style={[
+                                    styles.choicePillText,
+                                    selected && styles.choicePillTextSelected,
+                                  ]}
+                                >
+                                  🤖 {userMessage(
+                                    r.robotName && r.robotName !== 'string' ? r.robotName : r.robotCode,
+                                    'Robot'
+                                  )}{' '}
+                                  · {formatRobotStatusLabelVi(r.status)}
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </ScrollView>
+                      </>
+                    )}
+                    {!isAdmin && timing !== 'NOW' && (
+                      <Text style={styles.permissionHint}>
+                        Robot sẽ được phân công khi đến giờ chạy.
+                      </Text>
+                    )}
                   </View>
 
-                  {/* BƯỚC 2: SỐ ĐIỂM & LỘ TRÌNH GHÉ (HỖ TRỢ NÉ CỬA ĐÓNG) */}
-                  <View style={styles.card}>
+                  {isAdmin ? (
+                    <>
+                      {/* Gợi ý áp dụng nhanh lộ trình cố định của Admin nếu có */}
+                      {staffAdminFlows.length > 0 && (
+                        <View style={styles.card}>
+                          <Text style={styles.sectionLabel}>MẪU LỘ TRÌNH CÓ SẴN TRÊN BẢN ĐỒ</Text>
+                          <ScrollView
+                            horizontal
+                            showsHorizontalScrollIndicator={false}
+                            contentContainerStyle={styles.horizontalPills}
+                          >
+                            {staffAdminFlows.map((flow) => {
+                              const selected = selectedStaffFlowId === flow.flowId;
+                              return (
+                                <TouchableOpacity
+                                  key={flow.flowId}
+                                  style={[styles.choicePill, selected && styles.choicePillSelected]}
+                                  onPress={() => handleSelectStaffFlow(flow)}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.choicePillText,
+                                      selected && styles.choicePillTextSelected,
+                                    ]}
+                                  >
+                                    ⚡ {flow.flowName} ({flow.checkpointCount} điểm)
+                                  </Text>
+                                </TouchableOpacity>
+                              );
+                            })}
+                          </ScrollView>
+                        </View>
+                      )}
+
+                      {/* BƯỚC 2: SỐ ĐIỂM & LỘ TRÌNH GHÉ (HỖ TRỢ NÉ CỬA ĐÓNG) */}
+                      <View style={styles.card}>
                     <View style={styles.cardHeaderBetween}>
                       <Text style={styles.sectionLabel}>
                         2 · LỘ TRÌNH TUẦN TRA ({checkpointCount} ĐIỂM)
@@ -1414,50 +1542,236 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                       })}
                     </View>
                   </View>
+                    </>
+                  ) : (
+                    <View style={styles.card}>
+                      <View style={styles.cardHeaderBetween}>
+                        <Text style={styles.sectionLabel}>
+                          2 · WORKFLOW TUẦN TRA CỦA ADMIN (CHỈ ĐỌC)
+                        </Text>
+                        <View
+                          style={[
+                            styles.staffFlowBadge,
+                            { backgroundColor: '#E0F2FE' },
+                          ]}
+                        >
+                          <Text style={[styles.staffFlowBadgeText, { color: '#0369A1' }]}>
+                            KHÓA TUYẾN
+                          </Text>
+                        </View>
+                      </View>
 
-                  {/* BƯỚC 3: VÒNG LẶP, TỐC ĐỘ & LỊCH CHẠY */}
-                  <View style={styles.card}>
-                    <Text style={styles.sectionLabel}>3 · CHẾ ĐỘ VÒNG LẶP & LỊCH CHẠY</Text>
+                      {staffAdminFlows.length > 0 ? (
+                        <>
+                          <View style={styles.staffFlowList}>
+                            {staffAdminFlows.map((flow) => {
+                              const selected = selectedStaffFlow?.flowId === flow.flowId;
+                              const repeatVal = flow.repeatCountSetting ?? flow.lockedRounds;
+                              const repeatLabel =
+                                repeatVal === 0
+                                  ? 'Chạy liên tục'
+                                  : `${repeatVal} vòng`;
+                              return (
+                                <TouchableOpacity
+                                  key={flow.flowId}
+                                  style={[
+                                    styles.staffFlowCard,
+                                    selected && styles.staffFlowCardSelected,
+                                  ]}
+                                  onPress={() => handleSelectStaffFlow(flow)}
+                                  activeOpacity={0.85}
+                                >
+                                  <View style={styles.staffFlowTopRow}>
+                                    <Text style={styles.staffFlowTitle} numberOfLines={1}>
+                                      {selected ? '✓ ' : ''}
+                                      {flow.flowName}
+                                    </Text>
+                                    <View
+                                      style={[
+                                        styles.staffFlowBadge,
+                                        {
+                                          backgroundColor: selected ? '#0284C7' : '#E2E8F0',
+                                        },
+                                      ]}
+                                    >
+                                      <Text
+                                        style={[
+                                          styles.staffFlowBadgeText,
+                                          { color: selected ? '#FFFFFF' : '#475569' },
+                                        ]}
+                                      >
+                                        {flow.checkpointCount} điểm
+                                      </Text>
+                                    </View>
+                                  </View>
 
-                    <Text style={styles.fieldCaption}>Số vòng tuần tra mỗi lượt</Text>
-                    <View style={styles.wrapPills}>
-                      {[
-                        { label: '1 vòng', value: 1 },
-                        { label: '2 vòng', value: 2 },
-                        { label: '3 vòng', value: 3 },
-                        { label: '5 vòng', value: 5 },
-                        { label: 'Liên tục', value: 0 },
-                      ].map((opt) => {
-                        const active = repeatCount === opt.value;
-                        return (
-                          <TouchableOpacity
-                            key={opt.value}
-                            style={[styles.smallPill, active && styles.smallPillActive]}
-                            onPress={() => setRepeatCount(opt.value)}
-                          >
-                            <Text
-                              style={[styles.smallPillText, active && styles.smallPillTextActive]}
-                            >
-                              {opt.label}
+                                  <View style={styles.staffFlowMetaRow}>
+                                    <Workflow size={13} color="#0369A1" />
+                                    <Text style={styles.staffFlowMetaText} numberOfLines={1}>
+                                      {repeatLabel} · {flow.lockedSpeedMps.toFixed(2)} m/s
+                                    </Text>
+                                  </View>
+
+                                  <View style={styles.staffFlowMetaRow}>
+                                    <MapPin size={13} color="#64748B" />
+                                    <Text style={styles.pickerRowSub} numberOfLines={2}>
+                                      {flow.fixedCheckpoints.map((cp) => cp.label).join(' → ') ||
+                                        flow.description}
+                                    </Text>
+                                  </View>
+                                </TouchableOpacity>
+                              );
+                            })}
+                          </View>
+
+                          {selectedStaffFlow && (
+                            <>
+                              <View style={styles.staffLockedSummaryBox}>
+                                <Lock size={14} color="#0F766E" />
+                                <Text style={styles.staffLockedSummaryText}>
+                                  Lộ trình do quản trị viên xuất bản.
+                                </Text>
+                              </View>
+                              <View style={styles.checkpointList}>
+                                {selectedStaffFlow.fixedCheckpoints.map((cp, idx) => (
+                                  <View
+                                    key={`${selectedStaffFlow.flowId}_ro_${idx}`}
+                                    style={styles.checkpointRow}
+                                  >
+                                    <View style={styles.checkpointIndexCircle}>
+                                      <Text style={styles.checkpointIndexText}>{idx + 1}</Text>
+                                    </View>
+                                    <View style={{ flex: 1 }}>
+                                      <Text style={styles.checkpointSelectText} numberOfLines={1}>
+                                        {cp.label}
+                                      </Text>
+                                      <Text style={styles.pickerRowSub} numberOfLines={1}>
+                                        {cp.targetMode === 'ENDPOINT_GROUP'
+                                          ? 'Nhóm phòng'
+                                          : 'Điểm đơn'}{' '}
+                                        · {cp.subtitle}
+                                      </Text>
+                                    </View>
+                                    <Lock size={13} color="#94A3B8" />
+                                  </View>
+                                ))}
+                              </View>
+                            </>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <View style={styles.roleInfoCard}>
+                            <Lock size={15} color="#0369A1" />
+                            <Text style={styles.roleInfoText}>
+                              Admin chưa tạo workflow tuần tra cố định nào cho bản đồ{' '}
+                              {selectedMapObj?.mapName || 'đang chọn'}. Staff chỉ được lấy workflow tuần tra do Admin đã xuất bản để chạy hoặc đặt lịch, không có quyền tạo workflow mới.
                             </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
+                          </View>
+                          {otherMapStaffWorkflows.length > 0 && (
+                            <View style={styles.staffFlowList}>
+                              <Text style={[styles.fieldCaption, { marginTop: 6 }]}>
+                                Bản đồ khác đã có workflow tuần tra của Admin:
+                              </Text>
+                              {otherMapStaffWorkflows.map((item) => (
+                                <View key={item.workflowId} style={styles.staffFlowCard}>
+                                  <View style={styles.staffFlowTopRow}>
+                                    <Text style={styles.staffFlowTitle} numberOfLines={1}>
+                                      {item.workflowName} ({item.mapName})
+                                    </Text>
+                                    <TouchableOpacity
+                                      style={[styles.smallPill, styles.smallPillActive]}
+                                      onPress={() => handleChangeMap(item.mapId)}
+                                    >
+                                      <Text style={[styles.smallPillText, styles.smallPillTextActive]}>
+                                        Chuyển
+                                      </Text>
+                                    </TouchableOpacity>
+                                  </View>
+                                </View>
+                              ))}
+                            </View>
+                          )}
+                        </>
+                      )}
                     </View>
+                  )}
 
-                    <Text style={[styles.fieldCaption, { marginTop: 12 }]}>Tốc độ di chuyển</Text>
+                  {/* BƯỚC 3: VÒNG LẶP, ƯU TIÊN & LỊCH CHẠY */}
+                  <View style={styles.card}>
+                    <Text style={styles.sectionLabel}>
+                      {isAdmin
+                        ? '3 · CHẾ ĐỘ VÒNG LẶP & LỊCH CHẠY'
+                        : '3 · ĐỘ ƯU TIÊN & LỊCH CHẠY'}
+                    </Text>
+
+                    {isAdmin && (
+                      <>
+                        <Text style={styles.fieldCaption}>Số vòng tuần tra mỗi lượt</Text>
+                        <View style={styles.wrapPills}>
+                          {[
+                            { label: '1 vòng', value: 1 },
+                            { label: '2 vòng', value: 2 },
+                            { label: '3 vòng', value: 3 },
+                            { label: '5 vòng', value: 5 },
+                            { label: 'Liên tục', value: 0 },
+                          ].map((opt) => {
+                            const active = repeatCount === opt.value;
+                            return (
+                              <TouchableOpacity
+                                key={opt.value}
+                                style={[styles.smallPill, active && styles.smallPillActive]}
+                                onPress={() => setRepeatCount(opt.value)}
+                              >
+                                <Text
+                                  style={[styles.smallPillText, active && styles.smallPillTextActive]}
+                                >
+                                  {opt.label}
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </View>
+
+                        <Text style={[styles.fieldCaption, { marginTop: 12 }]}>
+                          Tốc độ di chuyển
+                        </Text>
+                        <View style={styles.wrapPills}>
+                          {[
+                            { label: '0.20 m/s · Êm', value: 0.2 },
+                            { label: '0.25 m/s · Chuẩn', value: 0.25 },
+                            { label: '0.35 m/s · Nhanh', value: 0.35 },
+                          ].map((opt) => {
+                            const active = Math.abs(maxSpeedMps - opt.value) < 0.005;
+                            return (
+                              <TouchableOpacity
+                                key={opt.value}
+                                style={[styles.smallPill, active && styles.smallPillActive]}
+                                onPress={() => setMaxSpeedMps(opt.value)}
+                              >
+                                <Text
+                                  style={[styles.smallPillText, active && styles.smallPillTextActive]}
+                                >
+                                  {opt.label}
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </View>
+                      </>
+                    )}
+
+                    <Text style={[styles.fieldCaption, isAdmin ? { marginTop: 12 } : undefined]}>
+                      Độ ưu tiên tuyến (Priority 0–10)
+                    </Text>
                     <View style={styles.wrapPills}>
-                      {[
-                        { label: '0.20 m/s · Êm', value: 0.2 },
-                        { label: '0.25 m/s · Chuẩn', value: 0.25 },
-                        { label: '0.35 m/s · Nhanh', value: 0.35 },
-                      ].map((opt) => {
-                        const active = Math.abs(maxSpeedMps - opt.value) < 0.005;
+                      {PATROL_PRIORITY_PRESETS.map((opt) => {
+                        const active = patrolPriority === opt.value;
                         return (
                           <TouchableOpacity
                             key={opt.value}
                             style={[styles.smallPill, active && styles.smallPillActive]}
-                            onPress={() => setMaxSpeedMps(opt.value)}
+                            onPress={() => setPatrolPriority(opt.value)}
                           >
                             <Text
                               style={[styles.smallPillText, active && styles.smallPillTextActive]}
@@ -1470,12 +1784,12 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                     </View>
 
                     <Text style={[styles.fieldCaption, { marginTop: 14 }]}>
-                      Hình thức kích hoạt
+                      Hình thức kích hoạt (Tuần tra luôn hoặc Đặt lịch hẹn)
                     </Text>
                     <View style={styles.timingModeGrid}>
                       {(
                         [
-                          { id: 'NOW', label: '⚡ Chạy ngay' },
+                          { id: 'NOW', label: '⚡ Tuần tra luôn' },
                           { id: 'ONCE', label: '🕒 Hẹn 1 lần' },
                           { id: 'INTERVAL', label: '🔁 Định kỳ' },
                           { id: 'CRON', label: '📅 Hằng ngày' },
@@ -1505,17 +1819,6 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                     </View>
 
                     {timing === 'NOW' ? (
-                      !isAdmin ? (
-                        <View style={[styles.readinessBox, styles.readinessBoxReady]}>
-                          <Text style={[styles.readinessTitle, { color: '#166534' }]}>
-                            ✓ Chế độ Nhân viên: Tự động đưa lộ trình vào hàng đợi Robot (FIFO)
-                          </Text>
-                          <Text style={[styles.readinessReason, { color: '#15803D' }]}>
-                            • Kể cả khi robot đang bận, robot sẽ tự lần lượt đi qua từng điểm tuần
-                            tra và cập nhật vị trí trực tiếp trên bản đồ.
-                          </Text>
-                        </View>
-                      ) : (
                       <View
                         style={[
                           styles.readinessBox,
@@ -1541,7 +1844,6 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                             </Text>
                           ))}
                       </View>
-                      )
                     ) : (
                       <View style={styles.scheduleSubForm}>
                         {timing === 'ONCE' && (
@@ -1604,12 +1906,13 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                             <Text style={styles.fieldCaption}>Khung giờ cố định mỗi ngày</Text>
                             <View style={styles.wrapPills}>
                               {DAILY_CRON_PRESETS.map((p) => {
-                                const active = cronExpression.trim() === p.cron;
+                                const time = p.time;
+                                const active = isAdmin ? cronExpression.trim() === p.cron : dailyTime === time;
                                 return (
                                   <TouchableOpacity
                                     key={p.id}
                                     style={[styles.smallPill, active && styles.smallPillActive]}
-                                    onPress={() => setCronExpression(p.cron)}
+                                    onPress={() => isAdmin ? setCronExpression(p.cron) : setDailyTime(time)}
                                   >
                                     <Text
                                       style={[
@@ -1624,26 +1927,27 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                               })}
                             </View>
                             <Text style={[styles.fieldCaption, { marginTop: 8 }]}>
-                              Biểu thức Cron 6 trường (giây phút giờ ngày tháng thứ)
+                              {isAdmin ? 'Biểu thức Cron (6 trường)' : 'Giờ chạy hằng ngày (HH:mm)'}
                             </Text>
                             <TextInput
                               style={styles.textInput}
-                              value={cronExpression}
-                              onChangeText={setCronExpression}
+                              value={isAdmin ? cronExpression : dailyTime}
+                              onChangeText={isAdmin ? setCronExpression : setDailyTime}
+                              accessibilityLabel={isAdmin ? 'Biểu thức Cron' : 'Giờ chạy hằng ngày'}
                               autoCapitalize="none"
-                              placeholder="0 0 7 * * *"
+                              placeholder={isAdmin ? '0 0 7 * * *' : '07:30'}
                             />
                           </>
                         )}
 
                         <Text style={[styles.fieldCaption, { marginTop: 10 }]}>
-                          Thời điểm bắt đầu hiệu lực (YYYY-MM-DD HH:mm · Asia/Ho_Chi_Minh)
+                          Thời điểm bắt đầu hiệu lực (ngày/tháng/năm giờ:phút · giờ Việt Nam)
                         </Text>
                         <TextInput
                           style={styles.textInput}
                           value={startsAtText}
                           onChangeText={setStartsAtText}
-                          placeholder="2026-11-28 08:00"
+                          placeholder="DD/MM/YYYY HH:mm"
                         />
 
                         <Text style={[styles.fieldCaption, { marginTop: 10 }]}>
@@ -1653,9 +1957,15 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                           style={styles.textInput}
                           value={scheduleName}
                           onChangeText={setScheduleName}
-                          placeholder={`Tuần tra ${checkpointCount} điểm · ${
-                            selectedMapObj?.mapName || 'Bệnh viện'
-                          }`}
+                          placeholder={
+                            !isAdmin && selectedStaffFlow
+                              ? `${selectedStaffFlow.flowName} · ${
+                                  selectedMapObj?.mapName || 'Bệnh viện'
+                                }`
+                              : `Tuần tra ${checkpointCount} điểm · ${
+                                  selectedMapObj?.mapName || 'Bệnh viện'
+                                }`
+                          }
                         />
                       </View>
                     )}
@@ -1682,9 +1992,12 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                   )}
 
                   <TouchableOpacity
-                    style={[styles.primarySubmitBtn, isSubmitting && { opacity: 0.65 }]}
+                    style={[
+                      styles.primarySubmitBtn,
+                      (isSubmitting || !!pendingAttempt || (!isAdmin && !selectedStaffFlow)) && { opacity: 0.6 },
+                    ]}
                     onPress={() => void executeSubmission(null)}
-                    disabled={isSubmitting}
+                    disabled={isSubmitting || !!pendingAttempt || (!isAdmin && !selectedStaffFlow)}
                     activeOpacity={0.85}
                   >
                     {isSubmitting ? (
@@ -1698,8 +2011,8 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                         )}
                         <Text style={styles.primarySubmitText}>
                           {timing === 'NOW'
-                            ? 'Phát lệnh tuần tra / Đưa vào hàng đợi'
-                            : 'Tạo & Kích hoạt lịch tuần tra'}
+                            ? 'Tuần tra luôn / Xếp hàng tuyến'
+                            : 'Đặt & Kích hoạt lịch hẹn tuần tra'}
                         </Text>
                       </>
                     )}
@@ -1715,10 +2028,10 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                   {activeSchedules.length === 0 ? (
                     <View style={styles.emptyCard}>
                       <Clock size={28} color={Colors.textMuted} />
-                      <Text style={styles.emptyTitle}>Chưa có lịch tuần tra đang mở</Text>
+                      <Text style={styles.emptyTitle}>Chưa có lịch hẹn tuần tra đang mở</Text>
                       <Text style={styles.emptyDesc}>
-                        Chuyển sang tab Thiết lập để hẹn lịch tuần tra một lần, định kỳ hoặc hằng
-                        ngày cho robot.
+                        Chuyển sang tab Thiết lập để hẹn lịch tuần tra 1 lần, định kỳ hoặc hằng ngày
+                        (múi giờ Asia/Ho_Chi_Minh).
                       </Text>
                     </View>
                   ) : (
@@ -1729,9 +2042,11 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                       const mapName =
                         availableMaps.find((m) => m.mapId === inputs.map_id)?.mapName ||
                         'Bản đồ đã lưu';
-                      const rName =
-                        physicalRobots.find((r) => r.robotId === sch.robotId)?.robotCode ||
-                        'Robot đã gán';
+                      const scheduleRobot = physicalRobots.find((r) => r.robotId === sch.robotId);
+                      const rName = userMessage(
+                        scheduleRobot?.robotName || scheduleRobot?.robotCode,
+                        sch.robotId ? 'Robot đã gán' : 'Phân công khi đến giờ'
+                      );
                       const cpLen = Array.isArray(inputs.checkpoints)
                         ? inputs.checkpoints.length
                         : null;
@@ -1817,13 +2132,15 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                               )}
                             </TouchableOpacity>
 
-                            <TouchableOpacity
-                              style={styles.scheduleRetireBtn}
-                              disabled={isBusy}
-                              onPress={() => handleRetireSchedule(sch)}
-                            >
-                              <Trash2 size={14} color="#B91C1C" />
-                            </TouchableOpacity>
+                            {isAdmin && (
+                              <TouchableOpacity
+                                style={styles.scheduleRetireBtn}
+                                disabled={isBusy}
+                                onPress={() => handleRetireSchedule(sch)}
+                              >
+                                <Trash2 size={14} color="#B91C1C" />
+                              </TouchableOpacity>
+                            )}
                           </View>
                         </View>
                       );
@@ -1837,7 +2154,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
               ========================================================= */}
               {tab === 'live' && (
                 <>
-                  {/* PHẦN A: CHÍNH SÁCH PIN <= 10% & TRẠM SẠC / PARK */}
+                  {/* PHẦN A: TRẠNG THÁI PIN & TRẠM SẠC */}
                   <View
                     style={[
                       styles.card,
@@ -1850,14 +2167,26 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                         style={[
                           styles.statusBadge,
                           {
-                            backgroundColor: batteryPolicyInfo.isAlert ? '#FEE2E2' : '#EAF6EC',
+                            backgroundColor:
+                              batteryPolicyInfo.tone === 'urgent'
+                                ? '#FEE2E2'
+                                : batteryPolicyInfo.tone === 'warning'
+                                  ? '#FFF4DE'
+                                  : '#EAF6EC',
                           },
                         ]}
                       >
                         <Text
                           style={[
                             styles.statusBadgeText,
-                            { color: batteryPolicyInfo.isAlert ? '#B91C1C' : '#166534' },
+                            {
+                              color:
+                                batteryPolicyInfo.tone === 'urgent'
+                                  ? '#B91C1C'
+                                  : batteryPolicyInfo.tone === 'warning'
+                                    ? '#92400E'
+                                    : '#166534',
+                            },
                           ]}
                         >
                           {batteryDisplay.badgeText}
@@ -1870,13 +2199,13 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
 
                     <View style={styles.thresholdRow}>
                       <View style={styles.thresholdChip}>
-                        <Text style={styles.thresholdLabel}>Tự hủy chờ & về sạc</Text>
+                        <Text style={styles.thresholdLabel}>Cảnh báo pin yếu</Text>
                         <Text style={styles.thresholdVal}>
                           &lt;= {batteryPolicyInfo.lowThreshold}%
                         </Text>
                       </View>
                       <View style={styles.thresholdChip}>
-                        <Text style={styles.thresholdLabel}>Pin khẩn cấp</Text>
+                        <Text style={styles.thresholdLabel}>Tự động về sạc</Text>
                         <Text style={styles.thresholdVal}>
                           &lt;= {batteryPolicyInfo.criticalThreshold}%
                         </Text>
@@ -1982,7 +2311,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                                     selected && styles.choicePillTextSelected,
                                   ]}
                                 >
-                                  #{j.jobCode || j.jobId.slice(0, 6)} · {badge.label}
+                                  Tuần tra {patrolJobs.indexOf(j) + 1} · {badge.label}
                                 </Text>
                               </TouchableOpacity>
                             );
@@ -2021,7 +2350,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                                   <View style={styles.cardHeaderBetween}>
                                     <View>
                                       <Text style={styles.jobCodeTitle}>
-                                        #{j.jobCode || j.jobId.slice(0, 8)}
+                                        Lượt tuần tra
                                       </Text>
                                       <Text style={styles.scheduleMetaLine}>
                                         {p
@@ -2047,6 +2376,15 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                                       </Text>
                                     </View>
                                   </View>
+
+                                  {!isAdmin &&
+                                  !stopPending &&
+                                  !j.cancelRequestedAt &&
+                                  ['QUEUED', 'ACCEPTED', 'RUNNING', 'SUSPENDED'].includes(j.status) ? (
+                                    <Text style={styles.permissionHint}>
+                                      Staff điều khiển được các lượt thuộc phạm vi lịch trình/phân công của mình.
+                                    </Text>
+                                  ) : null}
 
                                   {monitoredHolds.labels.length > 0 && (
                                     <View style={styles.holdWarningBox}>
@@ -2919,6 +3257,16 @@ const styles = StyleSheet.create({
     color: Colors.textSecondary,
     marginTop: 2,
   },
+  permissionHint: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: '#92400E',
+    backgroundColor: '#FFFBEB',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginTop: 8,
+  },
   statusBadge: {
     paddingHorizontal: 10,
     paddingVertical: 4,
@@ -3191,5 +3539,71 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: Colors.textSecondary,
     marginTop: 2,
+  },
+  staffFlowList: {
+    gap: 8,
+    marginTop: 4,
+  },
+  staffFlowCard: {
+    padding: 11,
+    borderRadius: 12,
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    gap: 5,
+  },
+  staffFlowCardSelected: {
+    backgroundColor: '#F0F9FF',
+    borderColor: '#0284C7',
+  },
+  staffFlowTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  staffFlowTitle: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '700',
+    color: Colors.textPrimary,
+  },
+  staffFlowBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  staffFlowBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  staffFlowMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  staffFlowMetaText: {
+    flex: 1,
+    fontSize: 11,
+    color: '#475569',
+    fontWeight: '600',
+  },
+  staffLockedSummaryBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: '#ECFDF5',
+    borderWidth: 1,
+    borderColor: '#A7F3D0',
+  },
+  staffLockedSummaryText: {
+    flex: 1,
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#0F766E',
   },
 });

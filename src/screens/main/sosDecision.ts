@@ -178,6 +178,17 @@ export type SosAlertLike = Partial<
   Pick<AlertResponse, 'notificationType' | 'message' | 'incidentId' | 'dataJson'>
 >;
 
+export function isBatteryAlert(alert?: SosAlertLike | null): boolean {
+  const data = alert?.dataJson;
+  return [
+    alert?.notificationType,
+    data?.source_event_type,
+    data?.sourceEventType,
+    data?.event_type,
+    data?.eventType,
+  ].some((type) => typeof type === 'string' && /(?:^|[^a-z])battery(?:$|[^a-z])/i.test(type));
+}
+
 function hasGestureSosToken(value: string): boolean {
   if (!value) return false;
   return (
@@ -194,6 +205,7 @@ export function classifyEmergencyAlertKind(
   alertItem?: SosAlertLike | null,
   incident?: Partial<Pick<IncidentResponse, 'incidentType' | 'incidentId'>> | null
 ): EmergencyAlertKind {
+  if (isBatteryAlert(alertItem)) return 'OTHER';
   const incidentType = (incident?.incidentType || '').toUpperCase().trim();
   const notifType = (alertItem?.notificationType || '').toUpperCase().trim();
   const data = (alertItem?.dataJson || {}) as Record<string, unknown>;

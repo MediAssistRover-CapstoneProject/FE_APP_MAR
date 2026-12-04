@@ -5,6 +5,7 @@ import type {
   JobResponse,
   RoomDto,
 } from '../../api/types';
+import { userMessage } from '../../api/userMessage';
 import { UUID_PATTERN } from './deliveryHandoff';
 
 export interface VerifiedDeliveryNotification {
@@ -238,7 +239,7 @@ export function verifyAndDedupeDeliveryAlerts(params: {
       jobId: job.jobId || jobId,
       serviceRequestId: serviceRequestId || undefined,
       title: resolveDeliveryTitle(job, delivery),
-      message: alert.message || 'Có đơn giao hàng mới dành cho bạn.',
+      message: userMessage(alert.message, 'Có đơn giao hàng mới dành cho bạn.'),
       routeSummary: resolveDeliveryRouteSummary(job, delivery, roomsById, endpointsById),
       jobStatus: jobStatusUpper,
       createdAt: alert.createdAt,
@@ -586,14 +587,24 @@ export function createDeliveryNotificationController(
           return [];
         }
 
+        const PERMANENT_TERMINAL_JOB_STATUSES = new Set(['SUCCEEDED', 'CANCELLED', 'FAILED']);
         const candidateJobIds = Array.from(
           new Set(
             candidateAlerts
               .map((a) => extractJobIdFromAlert(a))
-              .filter(
-                (id): id is string =>
-                  typeof id === 'string' && id.length > 0 && !missingJobIds.has(id.toLowerCase())
-              )
+              .filter((id): id is string => {
+                if (typeof id !== 'string' || id.length === 0) return false;
+                const lower = id.toLowerCase();
+                if (missingJobIds.has(lower)) return false;
+                const cachedJob = findByIdNormalized(state.jobsById, lower);
+                if (cachedJob) {
+                  const cachedStatus = String(cachedJob.status || '').toUpperCase().trim();
+                  if (PERMANENT_TERMINAL_JOB_STATUSES.has(cachedStatus)) {
+                    return false;
+                  }
+                }
+                return true;
+              })
           )
         );
 

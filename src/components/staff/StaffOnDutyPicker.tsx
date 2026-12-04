@@ -18,6 +18,7 @@ import {
 } from 'react-native';
 import { Colors, BorderRadius, Shadows } from '../../constants/theme';
 import { staffApi } from '../../api/modules/staff.api';
+import { userMessage } from '../../api/userMessage';
 import { OnDutyStaffResponse } from '../../api/types';
 import {
   User,
@@ -40,6 +41,8 @@ interface StaffOnDutyPickerProps {
   onSelect: (staff: OnDutyStaffResponse) => void;
   onClear?: () => void;
   disabled?: boolean;
+  /** Người gửi hàng hiện tại: không được xuất hiện trong danh sách người nhận */
+  excludeAccountId?: string | null;
 }
 
 export const StaffOnDutyPicker: React.FC<StaffOnDutyPickerProps> = ({
@@ -50,6 +53,7 @@ export const StaffOnDutyPicker: React.FC<StaffOnDutyPickerProps> = ({
   onSelect,
   onClear,
   disabled = false,
+  excludeAccountId,
 }) => {
   const [showModal, setShowModal] = useState(false);
   const [staffList, setStaffList] = useState<OnDutyStaffResponse[]>([]);
@@ -73,14 +77,19 @@ export const StaffOnDutyPicker: React.FC<StaffOnDutyPickerProps> = ({
         page: 0,
         size: 100,
       });
-      setStaffList(res.content || []);
+      const excludeId = (excludeAccountId || '').trim().toLowerCase();
+      setStaffList(
+        (res.content || []).filter(
+          (s) => !excludeId || String(s.accountId || '').trim().toLowerCase() !== excludeId
+        )
+      );
     } catch (err: any) {
-      setError(err?.message || 'Không tải được danh sách nhân viên trực.');
+      setError(userMessage(err, 'Không tải được danh sách nhân viên trực.'));
       setStaffList([]);
     } finally {
       setIsLoading(false);
     }
-  }, [mapId, roomId, filterByRoom]);
+  }, [mapId, roomId, filterByRoom, excludeAccountId]);
 
   useEffect(() => {
     if (showModal) {

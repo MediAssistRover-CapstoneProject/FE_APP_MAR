@@ -7,7 +7,13 @@ function load(name, imports = {}) {
   const filename = path.resolve(__dirname, '../src/screens/main/' + name + '.ts');
   const js = ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   const module = { exports: {} };
-  new Function('require', 'module', 'exports', js)(key => imports[key] ?? require(key), module, module.exports);
+  new Function('require', 'module', 'exports', js)(key => {
+    if (key in imports) return imports[key];
+    if (key === '../../api/userMessage') {
+      return { userMessage: (_value, fallback) => fallback };
+    }
+    return require(key);
+  }, module, module.exports);
   return module.exports;
 }
 const h = load('deliveryHandoff');
@@ -1468,7 +1474,8 @@ test('A5: Post-upload BE status rendering, cache sync with MissionScreen readine
   assert.equal(pending.badgeLabel, 'Chờ duyệt');
   assert.equal(pending.needsAdminReview, true);
   assert.equal(pending.isReadyForFaceDelivery, false);
-  assert.match(pending.adminReviewGuidance, /quản trị viên.*ADMIN.*face-review/i);
+  assert.match(pending.adminReviewGuidance, /quản trị viên duyệt ảnh/i);
+  assert.doesNotMatch([pending.badgeLabel, pending.description, pending.adminReviewGuidance].join(' '), /rev-1111|ADMIN|face-review/i);
 
   const ready = avatar.formatOwnFaceEnrollmentStatus({
     accountId: actor,
@@ -1587,6 +1594,7 @@ test('A5: Post-upload BE status rendering, cache sync with MissionScreen readine
   assert.equal(headerSrc.includes('picked.canceled'), true);
   assert.equal(headerSrc.includes('ADMIN_FACE_REVIEW'), false);
   assert.equal(headerSrc.includes('/face-review'), false);
+  assert.doesNotMatch(headerSrc, /Avatar revision|\{faceEnrollmentDisplay\.avatarVersion\}/);
 });
 
 test('A6: Native FormData attaches non-enumerable bytes() for Expo SDK 58 expo/fetch, and ApiClient classifies client/abort errors accurately', async () => {

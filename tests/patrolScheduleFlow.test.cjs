@@ -359,13 +359,24 @@ test('5. parseJobRealtimeSseChunk, pickNewerJobDetail, extractPatrolJobCheckpoin
   assert.equal(checkpoints[0].resolvedEndpointName, 'Cửa phụ B2');
   assert.equal(checkpoints[1].current, true);
 
-  const batteryAlert = patrolHelper.formatBatteryPolicySummary(
-    { robotId: 'r-1', state: 'RETURNING', lowThreshold: 10, criticalThreshold: 5, rearmThreshold: 15, returnJobId: 'ret-1' },
-    9
-  );
+  const batteryAlert = patrolHelper.formatBatteryPolicySummary({
+    robotId: 'r-1',
+    state: 'LOW',
+    measuredFresh: true,
+    measuredPercent: 9,
+    lowThreshold: 10,
+    criticalThreshold: 5,
+    rearmThreshold: 15,
+  });
   assert.equal(batteryAlert.isAlert, true);
-  assert.equal(batteryAlert.isReturningToCharger, true);
-  assert.match(batteryAlert.headline, /<= 10%/);
+  assert.equal(batteryAlert.isReturningToCharger, false);
+  assert.match(batteryAlert.headline, /9%/);
+  assert.match(batteryAlert.detail, /≤ 10%/);
+  assert.match(batteryAlert.detail, /≤ 5%/);
+
+  const returning = patrolHelper.formatBatteryPolicySummary({ robotId: 'r-1', state: 'RETURNING' });
+  assert.equal(returning.isReturningToCharger, true);
+  assert.match(returning.headline, /đang về trạm sạc/);
 });
 
 test('6. Static guards: endpoints.ts, schedule.api.ts, patrol.api.ts, PatrolScheduleModal.tsx & MapScreen.tsx', () => {

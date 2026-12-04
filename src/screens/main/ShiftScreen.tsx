@@ -2,6 +2,7 @@
  * ShiftScreen – Màn hình Check-in / Check-out Ca Trực cho Staff
  * Hiển thị danh sách ca trực, cho phép check-in và check-out theo API server.
  */
+import { userMessage } from '../../api/userMessage';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
@@ -250,7 +251,7 @@ export function ShiftScreen() {
       });
       setShifts(sorted);
     } catch (err: any) {
-      const msg = err?.response?.data?.message || err?.message || 'Không thể tải danh sách ca trực';
+      const msg = userMessage(err, 'Không thể tải danh sách ca trực.');
       setError(msg);
     } finally {
       setLoading(false);
@@ -278,7 +279,7 @@ export function ShiftScreen() {
       Alert.alert('✅ Check-in thành công', 'Bạn đã check-in ca trực thành công!', [{ text: 'OK' }]);
       await loadShifts(true);
     } catch (err: any) {
-      const msg = err?.response?.data?.message || err?.message || 'Check-in thất bại';
+      const msg = userMessage(err, 'Chưa thể ghi nhận vào ca.');
       Alert.alert('❌ Check-in thất bại', msg, [{ text: 'Đóng' }]);
     } finally {
       setLoadingId(null);
@@ -305,7 +306,7 @@ export function ShiftScreen() {
               Alert.alert('✅ Check-out thành công', 'Bạn đã check-out ca trực thành công!', [{ text: 'OK' }]);
               await loadShifts(true);
             } catch (err: any) {
-              const msg = err?.response?.data?.message || err?.message || 'Check-out thất bại';
+              const msg = userMessage(err, 'Chưa thể ghi nhận kết thúc ca.');
               Alert.alert('❌ Check-out thất bại', msg, [{ text: 'Đóng' }]);
             } finally {
               setLoadingId(null);

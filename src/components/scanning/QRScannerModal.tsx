@@ -28,6 +28,7 @@ import {
 } from 'lucide-react-native';
 import { BorderRadius, Colors, Spacing, Typography } from '../../constants/theme';
 import { deliveryApi, type AuthVerificationPurpose, type StaffPhoneQrResponse } from '../../api/modules/delivery.api';
+import { userMessage } from '../../api/userMessage';
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import { QR_JOB_POLL_MS, QR_WAITING_POLL_MS } from '../../api/pollingPolicy';
 import type { JobResponse } from '../../api/types';
@@ -38,7 +39,6 @@ import { playWebSuccessChime, QR_SUCCESS_AUDIO_HTML } from './qrSuccessSound';
 
 interface QRScannerModalProps {
   jobId: string;
-  jobCode: string;
   purpose: AuthVerificationPurpose;
   stepId?: string;
   assignedAccountId?: string;
@@ -56,7 +56,6 @@ const QR_VERIFIED_REDIRECT_DELAY_MS = 1200;
 
 export const QRScannerModal = ({
   jobId,
-  jobCode,
   purpose,
   stepId,
   assignedAccountId,
@@ -236,7 +235,7 @@ export const QRScannerModal = ({
       }
       if (res.purpose && res.purpose !== purpose) {
         throw new Error(
-          `Chặng xác thực từ máy chủ (${res.purpose}) không khớp với chặng được chọn (${purpose}).`
+          'Chặng giao nhận đã thay đổi. Hãy làm mới nhiệm vụ.'
         );
       }
 
@@ -276,7 +275,7 @@ export const QRScannerModal = ({
         setQrData(null);
       } else {
         setIsWaitingForRobot(false);
-        setQrError(rawMsg || 'Chưa thể tạo mã QR. Hãy đảm bảo robot đang ở bước xác thực.');
+        setQrError(userMessage(err, 'Chưa tạo được mã QR. Hãy kiểm tra robot đã tới bước xác thực.'));
         setQrData(null);
       }
     } finally {
@@ -361,7 +360,7 @@ export const QRScannerModal = ({
       }
     } catch (err: any) {
       if (!mounted.current) return;
-      setCameraError(err?.message || 'Không thể xác thực mã QR giao nhận.');
+      setCameraError(userMessage(err, 'Không thể xác thực mã QR giao nhận.'));
       setScanState('error');
     }
   };
@@ -426,7 +425,7 @@ export const QRScannerModal = ({
 
           <View style={styles.headerText}>
             <Text style={styles.title}>Xác thực mã QR với Robot</Text>
-            <Text style={styles.subtitle}>{jobCode || jobId.slice(0, 8)} · {phaseLabel}</Text>
+            <Text style={styles.subtitle}>{phaseLabel}</Text>
           </View>
         </View>
 

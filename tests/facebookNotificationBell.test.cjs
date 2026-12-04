@@ -25,7 +25,34 @@ function loadTsModule(relPath, mocks = {}) {
 
 const readWorkspaceFile = (rel) => fs.readFileSync(path.resolve(__dirname, '..', rel), 'utf8');
 
-const fbFeed = loadTsModule('src/screens/main/facebookNotificationFeed.ts');
+const userMessages = loadTsModule('src/api/userMessage.ts');
+const fbFeed = loadTsModule('src/screens/main/facebookNotificationFeed.ts', {
+  '../../api/userMessage': userMessages,
+  './sosDecision': loadTsModule('src/screens/main/sosDecision.ts'),
+});
+
+test('cảnh báo pin nằm trong thông báo chung và không chiếm thẻ của sự cố SOS', () => {
+  const battery = {
+    alertId: 'battery-1',
+    incidentId: 'incident-1',
+    notificationType: 'LOW_BATTERY',
+    status: 'OPEN',
+    severity: 'CRITICAL',
+    dataJson: { battery: 5 },
+  };
+  const sos = { ...battery, alertId: 'sos-1', notificationType: 'SOS', dataJson: {} };
+  const data = { emergencyAlerts: [battery, sos], incidents: [], deliveryItems: [], readKeys: [] };
+  const all = fbFeed.buildSosUnifiedFacebookFeed(data);
+  assert.equal(all.sosCount, 1);
+  assert.equal(all.unreadCount, 2);
+  assert.deepEqual(all.newEntries.map((entry) => entry.kind), ['SOS', 'SYSTEM']);
+  assert.equal(all.newEntries[1].title, 'Cảnh báo pin robot');
+  assert.equal(all.newEntries[1].incidentId, undefined);
+  assert.deepEqual(
+    fbFeed.buildSosUnifiedFacebookFeed({ ...data, filter: 'sos' }).newEntries.map((entry) => entry.alertId),
+    ['sos-1']
+  );
+});
 
 test('1. formatFacebookRelativeTime định dạng giống Facebook (Vừa xong / phút / giờ / ngày / DD/MM lúc HH:mm)', () => {
   const nowMs = Date.parse('2026-11-24T12:00:00Z');

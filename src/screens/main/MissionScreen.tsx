@@ -46,6 +46,7 @@ import { useAuthStore } from '../../store/useAuthStore';
 import { useStaffProfileStore } from '../../store/useStaffProfileStore';
 import { useDeliveryNotificationStore } from '../../store/useDeliveryNotificationStore';
 import { apiClient } from '../../api/client';
+import { userMessage } from '../../api/userMessage';
 import { StaffOnDutyPicker } from '../../components/staff/StaffOnDutyPicker';
 import { DeliveryCancelAction } from '../../components/delivery/DeliveryCancelAction';
 
@@ -126,7 +127,12 @@ import { StaffPatrolWorkspace } from '../../components/patrol/StaffPatrolWorkspa
 import {
   aggregatePatrolMissions,
   isPatrolJob,
+  type PausedPatrolBatchState,
 } from './staffPatrolMissionHelper';
+import {
+  loadDismissedPatrolMissionIds,
+  loadPausedPatrolBatches,
+} from './staffPatrolStateStorage';
 
 interface JobSnapshot {
   job: JobResponse;
@@ -470,7 +476,7 @@ export const MissionScreen: React.FC = () => {
           const cachedProfile = await useStaffProfileStore.getState().ensureLoaded(false);
           staffMe = cachedProfile.staffMe;
         } catch (meErr) {
-          console.log('Error fetching staffMe for duty rooms:', meErr);
+          console.warn('Unable to load staff profile for duty rooms.');
         }
 
         const activeShifts = staffMe?.activeShifts || [];
@@ -540,7 +546,7 @@ export const MissionScreen: React.FC = () => {
           return validRooms[0].endpoint;
         });
       } catch (err: any) {
-        console.log('Error resolving sender duty rooms:', err);
+        console.warn('Unable to resolve sender duty rooms.');
         setSenderDutyReason('Không thể xác thực ca trực của bạn.');
         setSenderDutyRooms([]);
         setSelectedPickupDuty(null);
@@ -551,33 +557,48 @@ export const MissionScreen: React.FC = () => {
   );
 
   // Chọn nhân viên trực -> Tự động điền phòng đang trực của người đó vào Điểm giao hàng (B)
-  const handleStaffSelect = useCallback((staff: OnDutyStaffResponse) => {
-    roomDutyRequestId.current += 1;
-    setIsResolvingRoomDuty(false);
-    setSubmitIssue('');
-    const matchedRoom = availableDeliveryRooms.find(room => room.roomId === staff.roomId);
-    if (!matchedRoom) {
-      setDeliveryRoom(null); setDeliveryEndpoint(null);
-      setRoomDutyWarning('Phòng trực không còn thuộc bản đồ đang hoạt động. Vui lòng chọn lại người nhận.');
-      return;
-    }
-    setSelectedReceiverStaff(staff);
-    setReceiver(staff.fullName);
-    setReceiverAccountId(staff.accountId);
-    setReceiverShiftId(staff.shiftId);
-    setUseManualReceiver(false);
-    setRoomDutyWarning(null);
+  const handleStaffSelect = useCallback(
+    (staff: OnDutyStaffResponse) => {
+      roomDutyRequestId.current += 1;
+      setIsResolvingRoomDuty(false);
+      setSubmitIssue('');
+      const senderIdLower = (currentSenderAccount?.accountId || user?.accountId || '')
+        .trim()
+        .toLowerCase();
+      if (senderIdLower && String(staff.accountId || '').trim().toLowerCase() === senderIdLower) {
+        setRoomDutyWarning(
+          'Người gửi không thể đồng thời là người nhận hàng. Vui lòng chọn nhân viên khác.'
+        );
+        return;
+      }
+      const matchedRoom = availableDeliveryRooms.find((room) => room.roomId === staff.roomId);
+      if (!matchedRoom) {
+        setDeliveryRoom(null);
+        setDeliveryEndpoint(null);
+        setRoomDutyWarning(
+          'Phòng trực không còn thuộc bản đồ đang hoạt động. Vui lòng chọn lại người nhận.'
+        );
+        return;
+      }
+      setSelectedReceiverStaff(staff);
+      setReceiver(staff.fullName);
+      setReceiverAccountId(staff.accountId);
+      setReceiverShiftId(staff.shiftId);
+      setUseManualReceiver(false);
+      setRoomDutyWarning(null);
 
-    if (staff.roomId) {
-      setDeliveryRoom(matchedRoom);
+      if (staff.roomId) {
+        setDeliveryRoom(matchedRoom);
 
-      const ep =
-        (staff.endpointId && availableEndpoints.find((e) => e.endpointId === staff.endpointId)) ||
-        availableEndpoints.find((e) => e.roomId === staff.roomId && e.active !== false) ||
-        null;
-      setDeliveryEndpoint(ep);
-    }
-  }, [availableDeliveryRooms, availableEndpoints]);
+        const ep =
+          (staff.endpointId && availableEndpoints.find((e) => e.endpointId === staff.endpointId)) ||
+          availableEndpoints.find((e) => e.roomId === staff.roomId && e.active !== false) ||
+          null;
+        setDeliveryEndpoint(ep);
+      }
+    },
+    [availableDeliveryRooms, availableEndpoints, currentSenderAccount?.accountId, user?.accountId]
+  );
 
   const handleClearStaff = useCallback(() => {
     roomDutyRequestId.current += 1;
@@ -622,10 +643,21 @@ export const MissionScreen: React.FC = () => {
             roomId: room.roomId,
           });
           if (!isCurrent()) return;
-          const staffInRoom = (res.content || []).filter((staff) => staff.roomId === room.roomId);
+          const senderIdLower = (currentSenderAccount?.accountId || user?.accountId || '')
+            .trim()
+            .toLowerCase();
+          const allStaffInRoom = (res.content || []).filter((staff) => staff.roomId === room.roomId);
+          const staffInRoom = allStaffInRoom.filter(
+            (staff) =>
+              !senderIdLower || String(staff.accountId || '').trim().toLowerCase() !== senderIdLower
+          );
 
           if (staffInRoom.length === 0) {
-            setRoomDutyWarning('Phòng này chưa có nhân viên đang trực.');
+            setRoomDutyWarning(
+              allStaffInRoom.length > 0
+                ? 'Phòng này chỉ có bạn đang trực (người gửi không thể tự nhận hàng). Vui lòng chọn phòng hoặc người nhận khác.'
+                : 'Phòng này chưa có nhân viên đang trực.'
+            );
             setSelectedReceiverStaff(null);
             setReceiver('');
             setReceiverAccountId('');
@@ -657,13 +689,13 @@ export const MissionScreen: React.FC = () => {
             }
           }
         } catch (err) {
-          console.log('Error loading staff for room:', err);
+          console.warn('Unable to load staff for selected room.');
         } finally {
           if (isCurrent()) setIsResolvingRoomDuty(false);
         }
       }
     },
-    [availableEndpoints, selectedReceiverStaff, activeMap]
+    [availableEndpoints, selectedReceiverStaff, activeMap, currentSenderAccount?.accountId, user?.accountId]
   );
 
   // Đổi bản đồ -> Cập nhật lại các lựa chọn theo bản đồ mới
@@ -718,7 +750,7 @@ export const MissionScreen: React.FC = () => {
         void resolveSenderDutyRooms(map, roomList, mapEndpoints);
       } catch (err: any) {
         if (mounted) {
-          Alert.alert('Không tải được danh mục', err?.message || 'Không thể lấy map và điểm đến từ Backend.');
+          Alert.alert('Không tải được danh mục', userMessage(err, 'Không thể lấy bản đồ và điểm đến.'));
         }
       } finally {
         if (mounted) setIsLoadingFacility(false);
@@ -795,7 +827,7 @@ export const MissionScreen: React.FC = () => {
       await refreshSelectedJob(target, { forceDeliveryRefresh: true });
     } catch (error) {
       if (scopeRef.current === requestScope && selectedJobId.current === target) {
-        setJobError((error as { message?: string })?.message || 'Không tải được nhiệm vụ đã chọn.');
+        setJobError(userMessage(error, 'Không tải được nhiệm vụ đã chọn.'));
       }
     }
   }, [refreshSelectedJob]);
@@ -865,7 +897,7 @@ export const MissionScreen: React.FC = () => {
       if (d?.items && d.items.length > 0 && d.items[0]?.itemName) {
         title = d.items[0].itemName;
       } else if (d?.items && d.items.length > 0 && d.items[0]?.itemCode) {
-        title = d.items[0].itemCode;
+        title = 'Vật tư y tế';
       } else if (d?.request?.requestNote) {
         title = d.request.requestNote;
       } else if (Array.isArray(input.items) && input.items[0]?.item_name) {
@@ -1015,7 +1047,7 @@ export const MissionScreen: React.FC = () => {
         }
       } catch (error) {
         if (scopeRef.current === requestScope && !silent) {
-          setJobsError((error as { message?: string })?.message || 'Không tải được danh sách nhiệm vụ.');
+          setJobsError(userMessage(error, 'Không tải được danh sách nhiệm vụ.'));
         }
       } finally {
         if (scopeRef.current === requestScope && !silent) setIsLoadingJobs(false);
@@ -1027,6 +1059,16 @@ export const MissionScreen: React.FC = () => {
   useEffect(() => {
     loadRecentJobsRef.current = loadRecentJobsAndDetail;
   }, [loadRecentJobsAndDetail]);
+
+  const handleRefreshPatrolParentJobs = useCallback(
+    () => loadRecentJobsRef.current?.(undefined, { silent: true }),
+    []
+  );
+
+  const handleOpenFullMapFromPatrol = useCallback(
+    () => navigation.navigate('Home'),
+    [navigation]
+  );
 
   const roomsById = useMemo(() => {
     const map: Record<string, RoomDto> = {};
@@ -1181,7 +1223,9 @@ export const MissionScreen: React.FC = () => {
       setPendingDeliveryLabel(attempt ? attempt.submitted ? 'Tìm lại nhiệm vụ' : attempt.requestId ? 'Gửi lại yêu cầu đã tạo' : 'Thử lại yêu cầu' : '');
       setAttemptReady(true);
     }).catch(error => {
-      if (scopeRef.current === scope) setAttemptError(error?.message || 'Không đọc được yêu cầu đang chờ.');
+      if (scopeRef.current === scope) {
+        setAttemptError(userMessage(error, 'Không đọc được yêu cầu đang chờ.'));
+      }
     });
     void loadRecentJobsAndDetail();
   }, [scope, user?.accountId, loadRecentJobsAndDetail]);
@@ -1193,14 +1237,38 @@ export const MissionScreen: React.FC = () => {
     setSection('patrol');
   }, []);
 
+  const [dismissedPatrolIds, setDismissedPatrolIds] = useState<string[]>([]);
+  const [pausedPatrolBatches, setPausedPatrolBatches] = useState<
+    Record<string, PausedPatrolBatchState>
+  >({});
+  const patrolStorageScope = useMemo(
+    () => `${apiClient.getBaseUrl()}::${user?.accountId || user?.username || 'staff'}`,
+    [user?.accountId, user?.username]
+  );
+
+  const syncQuickPatrolState = useCallback(async () => {
+    const [dIds, pBatches] = await Promise.all([
+      loadDismissedPatrolMissionIds(patrolStorageScope),
+      loadPausedPatrolBatches(patrolStorageScope),
+    ]);
+    setDismissedPatrolIds(dIds);
+    setPausedPatrolBatches(pBatches);
+  }, [patrolStorageScope]);
+
+  useEffect(() => {
+    void syncQuickPatrolState();
+  }, [syncQuickPatrolState]);
+
   const quickPatrolSummaries = useMemo(
     () =>
       aggregatePatrolMissions({
         jobs: allServerJobs,
         endpoints: allEndpoints,
         rooms,
+        pausedBatchesById: pausedPatrolBatches,
+        dismissedMissionIds: dismissedPatrolIds,
       }),
-    [allServerJobs, allEndpoints, rooms]
+    [allServerJobs, allEndpoints, rooms, pausedPatrolBatches, dismissedPatrolIds]
   );
 
   const activePatrolMissionsCount = useMemo(
@@ -1533,7 +1601,10 @@ export const MissionScreen: React.FC = () => {
       if (current()) setRespondedStepId(stepId);
     } catch (error) {
       if (current()) {
-        Alert.alert('Chưa xác nhận được thao tác', (error as { message?: string })?.message || 'Hãy làm mới trạng thái và thử lại.');
+        Alert.alert(
+          'Chưa xác nhận được thao tác',
+          userMessage(error, 'Hãy làm mới trạng thái và thử lại.')
+        );
       }
     } finally {
       if (scopeRef.current === scope) {
@@ -1723,7 +1794,7 @@ export const MissionScreen: React.FC = () => {
           setPendingDeliveryLabel('');
         } catch { /* Keep the attempt until local persistence can be reconciled. */ }
       }
-      setSubmitIssue(problem.message || 'Chưa gửi được nhiệm vụ. Vui lòng thử lại.');
+      setSubmitIssue(userMessage(problem, 'Chưa gửi được nhiệm vụ. Vui lòng thử lại.'));
     } finally {
       if (scopeRef.current === scope) {
         if (attemptRef.current === attempt) {
@@ -1759,7 +1830,7 @@ export const MissionScreen: React.FC = () => {
                 await loadRecentJobsAndDetail();
               } catch (err: any) {
                 if (scopeRef.current === requestScope) {
-                  Alert.alert('Không thể hủy đơn', err?.message || 'Vui lòng thử lại sau.');
+                  Alert.alert('Không thể hủy đơn', userMessage(err, 'Vui lòng thử lại sau.'));
                 }
               } finally {
                 if (scopeRef.current === requestScope) {
@@ -1819,7 +1890,7 @@ export const MissionScreen: React.FC = () => {
           }
         } catch (error) {
           if (!current()) return;
-          console.log('Error verifying receiver duty:', error);
+          console.warn('Unable to verify receiver duty.');
         }
       }
       if (!current()) return;
@@ -1870,7 +1941,7 @@ export const MissionScreen: React.FC = () => {
       void sendDelivery(nextAttempt);
     } catch (error) {
       if (current()) {
-        setSubmitIssue((error as { message?: string })?.message || 'Chưa gửi được nhiệm vụ. Vui lòng thử lại.');
+        setSubmitIssue(userMessage(error, 'Chưa gửi được nhiệm vụ. Vui lòng thử lại.'));
       }
     } finally {
       if (current()) {
@@ -2185,10 +2256,10 @@ export const MissionScreen: React.FC = () => {
                     </View>
                   )}
                 </View>
-                <Text style={styles.patrolQuickDesc} numberOfLines={1}>
+              <Text style={styles.patrolQuickDesc} numberOfLines={1}>
                   {quickPatrolSummaries[0]
-                    ? `${quickPatrolSummaries[0].statusDetail} · Xem vị trí trên bản đồ`
-                    : 'Giao robot tuần tra các phòng & theo dõi vị trí trực tiếp trên bản đồ'}
+                    ? `${userMessage(quickPatrolSummaries[0].statusDetail, 'Đang cập nhật tiến độ')} · Xem vị trí trên bản đồ`
+                    : 'Chọn tuyến đã xuất bản để chạy ngay hoặc đặt lịch'}
                 </Text>
               </View>
             </TouchableOpacity>
@@ -2208,7 +2279,7 @@ export const MissionScreen: React.FC = () => {
                 activeOpacity={0.85}
               >
                 <Plus size={14} color="#FFFFFF" />
-                <Text style={styles.patrolQuickPrimaryText}>Giao tuần tra</Text>
+                <Text style={styles.patrolQuickPrimaryText}>Chạy hoặc đặt lịch</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -2361,7 +2432,7 @@ export const MissionScreen: React.FC = () => {
                         <View style={styles.jobItemBody}>
                           <View style={styles.jobTitleTopRow}>
                             <Text style={[styles.jobItemTitle, styles.flex]} numberOfLines={2}>
-                              {info.title}
+                              {userMessage(info.title, 'Nhiệm vụ giao hàng')}
                             </Text>
                             <View style={[styles.priorityMiniBadge, { backgroundColor: info.priorityBg }]}>
                               <Text style={[styles.priorityMiniText, { color: info.priorityColor }]}>
@@ -2502,7 +2573,9 @@ export const MissionScreen: React.FC = () => {
                       >
                         <View style={styles.jobItemIconBox}><Package size={19} color={Colors.primaryDark} strokeWidth={1.8} /></View>
                         <View style={styles.jobItemBody}>
-                          <Text style={styles.jobItemTitle} numberOfLines={2}>{info.title}</Text>
+                          <Text style={styles.jobItemTitle} numberOfLines={2}>
+                            {userMessage(info.title, 'Nhiệm vụ giao hàng')}
+                          </Text>
                           <Text style={styles.jobItemRouteText} numberOfLines={2}>{info.route}</Text>
                           <View style={styles.jobMeta}>
                             <View style={[styles.jobItemStatusBadge, { backgroundColor: info.statusBg }]}>
@@ -2584,7 +2657,6 @@ export const MissionScreen: React.FC = () => {
           {activeJob && activeJobInfo ? <>
             <View style={styles.jobDetailOverview}>
               <View style={styles.jobDetailStatusRow}>
-                <Text style={styles.detailCode}>{activeJob.jobCode}</Text>
                 <View style={styles.detailBadgesRow}>
                   <View style={[styles.priorityMiniBadge, { backgroundColor: activeJobInfo.priorityBg }]}>
                     <Text style={[styles.priorityMiniText, { color: activeJobInfo.priorityColor }]}>
@@ -2597,7 +2669,9 @@ export const MissionScreen: React.FC = () => {
                   </View>
                 </View>
               </View>
-              <Text style={styles.detailTitle} accessibilityRole="header">{activeJobInfo.title}</Text>
+              <Text style={styles.detailTitle} accessibilityRole="header">
+                {userMessage(activeJobInfo.title, 'Nhiệm vụ giao hàng')}
+              </Text>
               <View style={styles.detailRoute}>
                 <View style={styles.detailRouteRow}>
                   <Text style={styles.detailRouteMarker}>A</Text>
@@ -2822,7 +2896,9 @@ export const MissionScreen: React.FC = () => {
                           : '#0369A1'
                       }
                     />
-                    <Text style={styles.faceRuntimeTitle}>{faceRuntimeState.title}</Text>
+                    <Text style={styles.faceRuntimeTitle}>
+                      {userMessage(faceRuntimeState.title, 'Trạng thái xác thực khuôn mặt')}
+                    </Text>
                   </View>
                   <Text style={styles.faceRuntimeActor}>
                     Người cần đứng trước Camera Robot: {faceRuntimeState.expectedPersonName}
@@ -3010,6 +3086,7 @@ export const MissionScreen: React.FC = () => {
               selectedStaff={selectedReceiverStaff}
               onSelect={handleStaffSelect}
               onClear={handleClearStaff}
+              excludeAccountId={currentSenderAccount?.accountId || user?.accountId}
               disabled={isSubmitting || !!attemptRef.current}
             />
             {roomDutyWarning && (
@@ -3270,8 +3347,9 @@ export const MissionScreen: React.FC = () => {
             allJobs={allServerJobs}
             isScreenFocused={isFocused && section === 'patrol'}
             initialSubView={patrolSubView}
-            onRefreshParentJobs={() => loadRecentJobsAndDetail(undefined, { silent: true })}
-            onOpenFullMap={() => navigation.navigate('Home')}
+            onRefreshParentJobs={handleRefreshPatrolParentJobs}
+            onOpenFullMap={handleOpenFullMapFromPatrol}
+            onPatrolListMutated={syncQuickPatrolState}
           />
         )}
       </ScrollView>
@@ -3361,7 +3439,6 @@ export const MissionScreen: React.FC = () => {
         <QRScannerModal
           key={scan.jobId + scan.stepId + scan.accountId}
           jobId={scan.jobId}
-          jobCode={activeJob?.jobCode || scan.jobId}
           purpose={scan.purpose}
           stepId={scan.stepId}
           assignedAccountId={scan.accountId}
@@ -3381,7 +3458,6 @@ export const MissionScreen: React.FC = () => {
         <FaceScanModal
           visible={Boolean(faceMonitorContext)}
           jobId={faceMonitorContext.jobId}
-          jobCode={activeJob?.jobCode || faceMonitorContext.jobId}
           stepId={faceMonitorContext.stepId}
           purpose={faceMonitorContext.purpose}
           assignedAccountId={faceMonitorContext.accountId}
@@ -3433,7 +3509,7 @@ export const MissionScreen: React.FC = () => {
                     <View style={styles.flex}>
                       <Text style={styles.sheetRadioTitle}>{map.mapName}</Text>
                       <Text style={styles.sheetRadioSub}>
-                        Mã bản đồ: {map.mapId.slice(0, 8)} · Trạng thái: {map.status}
+                        {map.status === 'ACTIVE' ? 'Đang hoạt động' : 'Tạm ngưng'}
                       </Text>
                     </View>
                     {isSelected && <CheckCircle2 size={20} color="#059669" />}

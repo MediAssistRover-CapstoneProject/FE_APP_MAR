@@ -521,8 +521,14 @@ export class StaffRobotRealtimeStream {
     }
 
     const streamUrl = `${baseUrl}/robots/${encodeURIComponent(this.options.robotId)}/stream`;
+    const g = globalThis as Record<string, any>;
     const isReactNative =
-      typeof navigator !== 'undefined' && navigator.product === 'ReactNative';
+      (typeof navigator !== 'undefined' && navigator.product === 'ReactNative') ||
+      g.RN$Bridgeless === true ||
+      typeof g.__fbBatchedBridgeConfig !== 'undefined' ||
+      (typeof XMLHttpRequest !== 'undefined' &&
+        typeof g.document === 'undefined' &&
+        typeof g.process?.versions?.node === 'undefined');
 
     if (isReactNative && typeof XMLHttpRequest !== 'undefined') {
       this.startXhrSse(streamUrl, token);

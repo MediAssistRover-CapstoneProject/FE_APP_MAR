@@ -17,7 +17,7 @@ export type MainTabParamList = {
 
 export type RootStackParamList = {
   Login: undefined;
-  ForgotPassword: { initialEmail?: string } | undefined;
-  FirstLoginPasswordChange: { username?: string; currentPassword?: string; staffCode?: string } | undefined;
+  ForgotPassword: undefined;
+  FirstLoginPasswordChange: { username?: string } | undefined;
   MainTabs: NavigatorScreenParams<MainTabParamList>;
 };

@@ -260,7 +260,7 @@ export function validateSelectedAvatarAsset(
     return {
       valid: false,
       errorCode: 'UNSUPPORTED_FORMAT',
-      errorMessage: `Định dạng ${declaredMime} chưa được hỗ trợ. Chỉ chấp nhận JPG, PNG hoặc WebP.`,
+      errorMessage: 'Vui lòng chọn ảnh JPG, PNG hoặc WebP.',
     };
   }
 
@@ -274,7 +274,7 @@ export function validateSelectedAvatarAsset(
       return {
         valid: false,
         errorCode: 'UNSUPPORTED_FORMAT',
-        errorMessage: `Phần mở rộng/MIME khai báo (${declaredMime}) không khớp nội dung ảnh (${magicMime}). Hãy chọn hoặc xuất lại tệp đúng định dạng.`,
+        errorMessage: 'Định dạng ảnh không khớp với nội dung. Hãy xuất lại ảnh hoặc chọn ảnh khác.',
       };
     }
     resolvedMime = magicMime;
@@ -312,7 +312,7 @@ export function validateSelectedAvatarAsset(
       needsCompression: true,
       sizeBytes,
       normalizedMimeType: resolvedMime,
-      errorMessage: `Ảnh có dung lượng ${formatFileSizeVi(sizeBytes)}, vượt giới hạn tối đa 2 MiB (2.00 MiB) cho đăng ký khuôn mặt. Hãy chọn hoặc nén ảnh nhỏ hơn mà giữ nguyên tỷ lệ.`,
+      errorMessage: `Ảnh có dung lượng ${formatFileSizeVi(sizeBytes)}. Hãy chọn hoặc nén ảnh xuống tối đa 2 MiB.`,
     };
   }
 
@@ -395,7 +395,6 @@ export function formatOwnFaceEnrollmentStatus(input: {
       .trim()
       .toUpperCase() || (avatarUrl ? 'PENDING' : 'MISSING');
   const enabled = faceStatus ? Boolean(faceStatus.enabled) : true;
-  const revTag = avatarVersion ? ` (phiên bản ${avatarVersion.slice(0, 8)})` : '';
 
   if (faceStatus && !enabled) {
     return {
@@ -408,11 +407,8 @@ export function formatOwnFaceEnrollmentStatus(input: {
       isReadyForFaceDelivery: false,
       needsAdminReview: rawStatus === 'PENDING',
       description:
-        'Dịch vụ nhận diện khuôn mặt hiện đang tắt trên máy chủ (FACE_ENABLED=false). Ảnh đại diện đã lưu nhưng chưa thể tạo đơn giao hàng bằng khuôn mặt.',
-      adminReviewGuidance:
-        rawStatus === 'PENDING'
-          ? `Nhờ quản trị viên duyệt ảnh khuôn mặt${revTag} và bật dịch vụ FACE_ENABLED trên máy chủ.`
-          : 'Liên hệ quản trị viên để kích hoạt dịch vụ xác thực khuôn mặt trên máy chủ.',
+        'Chức năng nhận hàng bằng khuôn mặt hiện chưa được bật.',
+      adminReviewGuidance: 'Liên hệ quản trị viên nếu cần dùng chức năng này.',
     };
   }
 
@@ -429,9 +425,9 @@ export function formatOwnFaceEnrollmentStatus(input: {
         isReadyForFaceDelivery: false,
         needsAdminReview: false,
         description:
-          'Hồ sơ báo trạng thái READY nhưng thiếu URL ảnh hoặc avatarVersion. Vui lòng cập nhật ảnh và làm mới.',
+          'Chưa xác minh được ảnh khuôn mặt trong hồ sơ.',
         adminReviewGuidance:
-          'Tải lên ảnh rõ 1 khuôn mặt (<= 2 MiB), sau đó nhờ quản trị viên duyệt ảnh khuôn mặt.',
+          'Cập nhật ảnh rồi nhờ quản trị viên duyệt lại.',
       };
     }
 
@@ -445,10 +441,10 @@ export function formatOwnFaceEnrollmentStatus(input: {
       isReadyForFaceDelivery: beConfirmed,
       needsAdminReview: !beConfirmed,
       description: beConfirmed
-        ? `Ảnh đại diện${revTag} đã được Admin duyệt và tạo mẫu sinh trắc học thành công trên máy chủ. Bạn có thể nhận đơn giao hàng xác thực khuôn mặt (người giao dùng mã QR).`
-        : `Đang đồng bộ trạng thái sẵn sàng từ máy chủ${revTag}. Bấm Làm mới trạng thái để xác nhận.`,
+        ? 'Bạn có thể dùng khuôn mặt để nhận hàng.'
+        : 'Đang kiểm tra trạng thái duyệt ảnh. Hãy bấm Làm mới.',
       adminReviewGuidance:
-        'Nếu bạn đổi ảnh đại diện mới, mẫu cũ sẽ tự động hủy và cần quản trị viên duyệt lại phiên bản mới.',
+        'Khi đổi ảnh, quản trị viên cần duyệt lại.',
     };
   }
 
@@ -462,8 +458,8 @@ export function formatOwnFaceEnrollmentStatus(input: {
       avatarVersion,
       isReadyForFaceDelivery: false,
       needsAdminReview: true,
-      description: `Đã lưu ảnh đại diện${revTag}. Ảnh chưa thể dùng để mở khóa Robot cho đến khi Admin duyệt đúng phiên bản này.`,
-      adminReviewGuidance: `Nhờ quản trị viên duyệt ảnh khuôn mặt cho phiên bản ${avatarVersion || 'hiện tại'} trên Web Admin (chỉ tài khoản ADMIN được phép gọi face-review).`,
+      description: 'Đã nhận ảnh khuôn mặt của bạn.',
+      adminReviewGuidance: 'Bạn có thể dùng khuôn mặt để nhận hàng sau khi quản trị viên duyệt ảnh.',
     };
   }
 
@@ -477,9 +473,9 @@ export function formatOwnFaceEnrollmentStatus(input: {
       avatarVersion,
       isReadyForFaceDelivery: false,
       needsAdminReview: false,
-      description: `Ảnh đại diện${revTag} không đạt yêu cầu của hệ thống AI (ảnh mờ, thiếu sáng, quá 2 MiB hoặc không có đúng 1 khuôn mặt rõ nét).`,
+      description: 'Chưa nhận diện được khuôn mặt trong ảnh.',
       adminReviewGuidance:
-        'Vui lòng chụp hoặc chọn lại ảnh khác có đúng 1 khuôn mặt nhìn thẳng, đủ sáng rồi tải lên để Admin duyệt lại.',
+        'Chụp lại ảnh nhìn thẳng, đủ sáng và chỉ có một khuôn mặt.',
     };
   }
 
@@ -493,9 +489,9 @@ export function formatOwnFaceEnrollmentStatus(input: {
       avatarVersion,
       isReadyForFaceDelivery: false,
       needsAdminReview: false,
-      description: `Quản trị viên đã từ chối ảnh đại diện${revTag}.`,
+      description: 'Quản trị viên đã từ chối ảnh khuôn mặt này.',
       adminReviewGuidance:
-        'Vui lòng cập nhật ảnh khuôn mặt mới rõ nét và nhờ quản trị viên duyệt ảnh khuôn mặt.',
+        'Hãy cập nhật ảnh rõ nét để được duyệt lại.',
     };
   }
 
@@ -512,20 +508,20 @@ export function formatOwnFaceEnrollmentStatus(input: {
       description:
         'Tài khoản chưa có ảnh đại diện để đăng ký xác thực khuôn mặt giao hàng.',
       adminReviewGuidance:
-        'Chọn hoặc chụp ảnh khuôn mặt rõ 1 người (JPG/PNG/WebP, <= 2 MiB), tải lên rồi nhờ quản trị viên duyệt.',
+        'Chọn ảnh từ thư viện hoặc chụp ảnh mới để gửi duyệt.',
     };
   }
 
   return {
     rawStatus,
-    badgeLabel: `Trạng thái: ${rawStatus}`,
+    badgeLabel: 'Chưa xác định',
     tone: 'warning',
     enabled,
     avatarUrl,
     avatarVersion,
     isReadyForFaceDelivery: false,
     needsAdminReview: false,
-    description: `Trạng thái khuôn mặt hiện tại trên BE là ${rawStatus}${revTag}.`,
+    description: 'Chưa xác định được trạng thái duyệt ảnh khuôn mặt.',
     adminReviewGuidance: 'Làm mới trạng thái hoặc liên hệ quản trị viên để kiểm tra.',
   };
 }
@@ -582,7 +578,6 @@ export async function executeStaffAvatarUpload(params: {
           ok: false,
           kind: 'VALIDATION_ERROR',
           message:
-            uploadErr.message ||
             'Không thể đọc hoặc đóng gói tệp ảnh trên thiết bị. Vui lòng chọn hoặc chụp lại ảnh.',
         };
       }
@@ -646,11 +641,10 @@ export async function executeStaffAvatarUpload(params: {
           kind,
           refreshedProfile: refreshed,
           message:
-            (uploadErr?.message ||
-              (kind === 'TIMEOUT'
+            (kind === 'TIMEOUT'
                 ? 'Hết thời gian chờ khi tải ảnh lên.'
-                : 'Mất kết nối mạng khi tải ảnh lên.')) +
-            ' Đã kiểm tra lại hồ sơ hiện tại, vui lòng bấm Tải ảnh lên để thử lại.',
+                : 'Chưa xác nhận được ảnh đã tải lên.') +
+            ' Vui lòng kiểm tra hồ sơ rồi thử lại.',
         };
       }
 
@@ -661,14 +655,14 @@ export async function executeStaffAvatarUpload(params: {
           message:
             status === 401
               ? 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại bằng tài khoản Staff.'
-              : uploadErr?.message || 'Chỉ tài khoản Staff đang hoạt động mới được cập nhật ảnh đại diện.',
+              : 'Tài khoản chưa được phép cập nhật ảnh đại diện.',
         };
       }
 
       return {
         ok: false,
         kind: 'SERVER_ERROR',
-        message: uploadErr?.message || 'Máy chủ từ chối tệp ảnh này. Vui lòng chọn ảnh khác.',
+        message: 'Máy chủ từ chối tệp ảnh này. Vui lòng chọn ảnh khác.',
       };
     }
 
@@ -720,7 +714,7 @@ export async function executeStaffAvatarUpload(params: {
       statusDisplay,
       message: statusDisplay.isReadyForFaceDelivery
         ? 'Đã tải ảnh lên và ảnh đã sẵn sàng xác thực khuôn mặt.'
-        : 'Tải ảnh đại diện thành công. Nhờ quản trị viên duyệt ảnh khuôn mặt trước khi dùng giao hàng Face.',
+        : 'Đã tải ảnh đại diện lên. Hãy kiểm tra trạng thái duyệt ảnh trong hồ sơ.',
     };
   } finally {
     params.inFlightLock.current = false;

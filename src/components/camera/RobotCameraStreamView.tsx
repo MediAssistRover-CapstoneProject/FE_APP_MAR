@@ -26,9 +26,47 @@ import {
 import { cameraApi, CameraHealthResponse } from '../../api/modules/camera.api';
 import { RobotBatteryResponse, RobotDto } from '../../api/types';
 import { Colors } from '../../constants/theme';
+import { userMessage } from '../../api/userMessage';
 import { formatRobotBatteryDisplay } from '../map/robotBattery';
 
 const { width: SCREEN_W } = Dimensions.get('window');
+
+function formatRobotStatusVi(status?: string | null): string {
+  switch (String(status || '').toUpperCase()) {
+    case 'IDLE':
+    case 'READY':
+    case 'AVAILABLE':
+      return 'Sẵn sàng';
+    case 'STARTING':
+      return 'Đang khởi động';
+    case 'BUSY':
+    case 'MOVING':
+    case 'NAVIGATING':
+    case 'EXECUTING':
+      return 'Đang hoạt động';
+    case 'CHARGING':
+      return 'Đang sạc';
+    case 'RETURNING':
+    case 'RETURNING_TO_CHARGER':
+      return 'Đang về trạm sạc';
+    case 'PAUSED':
+      return 'Đang tạm dừng';
+    case 'OFFLINE':
+      return 'Ngoại tuyến';
+    case 'EMERGENCY_STOP':
+      return 'Đang dừng khẩn cấp';
+    case 'MAINTENANCE':
+      return 'Đang bảo trì';
+    case 'RETIRED':
+      return 'Ngừng hoạt động';
+    case 'ERROR':
+    case 'FAILED':
+    case 'FAULT':
+      return 'Cần kiểm tra';
+    default:
+      return status ? 'Đang cập nhật' : 'Chưa có dữ liệu';
+  }
+}
 
 interface RobotCameraStreamViewProps {
   customHost?: string;
@@ -129,8 +167,8 @@ export const RobotCameraStreamView: React.FC<RobotCameraStreamViewProps> = ({
               <Text style={styles.offlineTitle}>CHƯA NHẬN ĐƯỢC TÍN HIỆU CAMERA</Text>
               <Text style={styles.offlineSub}>
                 {streamSource === 'robot_pi'
-                  ? `Đang lắng nghe từ Mắt Robot: ${activeStreamUrl}`
-                  : `Đang kết nối AI Vision Service: ${activeStreamUrl}`}
+                  ? 'Đang kết nối với camera trên robot.'
+                  : 'Đang kết nối với camera nhận diện.'}
               </Text>
               <TouchableOpacity
                 style={styles.retryBtn}
@@ -205,7 +243,13 @@ export const RobotCameraStreamView: React.FC<RobotCameraStreamViewProps> = ({
             <View style={styles.bottomHudOverlay} pointerEvents="none">
               <View style={styles.hudTelemetryCol}>
                 <Text style={styles.hudTelemetryText}>
-                  ROBOT: {robot?.robotCode || 'CHƯA XÁC ĐỊNH'} · {robot?.status || 'KHÔNG CÓ DỮ LIỆU'}
+                  {userMessage(
+                    robot?.robotName && robot.robotName !== 'string'
+                      ? robot.robotName
+                      : robot?.robotCode,
+                    'Robot'
+                  )}{' '}
+                  · {formatRobotStatusVi(robot?.status)}
                 </Text>
                 <Text style={styles.hudTelemetrySub}>
                   PIN: {formatRobotBatteryDisplay(battery, robot).badgeText}

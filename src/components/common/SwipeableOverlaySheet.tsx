@@ -5,10 +5,12 @@ import {
   Easing,
   Keyboard,
   KeyboardAvoidingView,
+  LayoutChangeEvent,
   Modal,
   NativeScrollEvent,
   NativeSyntheticEvent,
   PanResponder,
+  PanResponderGestureState,
   Platform,
   Pressable,
   StyleProp,
@@ -20,14 +22,17 @@ import {
 } from 'react-native';
 import {
   clampSheetDragTranslateY,
+  computeDismissExitDurationMs,
   shouldClaimBodyPullDownAtTop,
   shouldClaimHeaderSwipeDown,
   shouldDismissSheetOnRelease,
 } from './swipeDismissHelper';
 
 export interface SwipeableSheetRenderHelpers {
-  /** Gắn vào <ScrollView onScroll={onScroll} scrollEventThrottle={16} bounces={false} /> để kéo xuống từ đầu danh sách cũng đóng được sheet */
+  /** Gắn vào <ScrollView onScroll={onScroll} scrollEventThrottle={16} bounces={false} /> để kéo xuống từ đầu danh sách đóng mượt */
   onScroll: (event: NativeSyntheticEvent<NativeScrollEvent>) => void;
+  /** Gắn vào thanh nắm (pill handle) tùy biến để bắt dính tức thì ở 0ms ngay khi chạm */
+  handlePanHandlers: ViewProps;
   /** Gắn vào vùng tiêu đề / header của sheet để chạm kéo xuống ở bất kỳ thời điểm nào cũng đóng mượt */
   headerPanHandlers: ViewProps;
   /** Thực hiện hiệu ứng trượt xuống rồi gọi onClose */
@@ -53,8 +58,10 @@ export interface SwipeableOverlaySheetProps {
     | ((helpers: SwipeableSheetRenderHelpers) => React.ReactNode);
 }
 
-// Đường cong chuẩn iOS drawer theo hướng dẫn thiết kế chuyển động (cubic-bezier(0.32, 0.72, 0, 1))
+// Đường cong chuẩn iOS Sheet / Drawer (cubic-bezier(0.32, 0.72, 0, 1))
 const DRAWER_EASE_OUT = Easing.bezier(0.32, 0.72, 0, 1);
+// Đường cong thoát khớp vận tốc ngón tay khi người dùng vuốt thả
+const GESTURE_EXIT_EASE = Easing.out(Easing.cubic);
 
 export const SwipeableOverlaySheet: React.FC<SwipeableOverlaySheetProps> = ({
   visible,
@@ -70,25 +77,42 @@ export const SwipeableOverlaySheet: React.FC<SwipeableOverlaySheetProps> = ({
   children,
 }) => {
   const { height: windowHeight } = useWindowDimensions();
-  const offscreenY = Math.max(480, Math.round(windowHeight * 0.92));
+  const fallbackExitY = Math.max(420, Math.round(windowHeight * 0.85));
 
   const [rendered, setRendered] = useState(visible);
   const [reduceMotion, setReduceMotion] = useState(false);
 
-  const translateY = useRef(new Animated.Value(visible ? 0 : offscreenY)).current;
-  const backdropProgress = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  // Duy nhất 1 Animated.Value điều khiển vị trí Y và suy diễn nội suy độ mờ nền trực tiếp trên Native UI Thread
+  const sheetTranslateY = useRef(new Animated.Value(visible ? 0 : fallbackExitY)).current;
+  const reduceMotionOpacity = useRef(new Animated.Value(visible ? 1 : 0)).current;
+
+  const liveTranslateYRef = useRef(visible ? 0 : fallbackExitY);
+  const measuredHeightRef = useRef<number>(0);
+  const gestureBaseYRef = useRef<number>(0);
+  const gestureOriginDyRef = useRef<number>(0);
+  const isDraggingRef = useRef<boolean>(false);
 
   const scrollOffsetYRef = useRef(0);
   const closingRef = useRef(false);
   const onCloseRef = useRef(onClose);
   const dismissEnabledRef = useRef(dismissEnabled);
   const reduceMotionRef = useRef(reduceMotion);
-  const offscreenYRef = useRef(offscreenY);
+  const fallbackExitYRef = useRef(fallbackExitY);
 
   onCloseRef.current = onClose;
   dismissEnabledRef.current = dismissEnabled;
   reduceMotionRef.current = reduceMotion;
-  offscreenYRef.current = offscreenY;
+  fallbackExitYRef.current = fallbackExitY;
+
+  // Theo dõi vị trí thực tế của sheet để bắt dính mượt ngay cả khi người dùng chạm giữa lúc đang đàn hồi
+  useEffect(() => {
+    const subId = sheetTranslateY.addListener(({ value }) => {
+      liveTranslateYRef.current = value;
+    });
+    return () => {
+      sheetTranslateY.removeListener(subId);
+    };
+  }, [sheetTranslateY]);
 
   useEffect(() => {
     let mounted = true;
@@ -106,131 +130,212 @@ export const SwipeableOverlaySheet: React.FC<SwipeableOverlaySheetProps> = ({
     };
   }, []);
 
+  const getTargetExitY = useCallback((): number => {
+    if (variant === 'center') {
+      return Math.max(260, Math.round(windowHeight * 0.58));
+    }
+    const measured = measuredHeightRef.current;
+    if (measured > 80) {
+      return Math.round(measured + 44);
+    }
+    return fallbackExitYRef.current;
+  }, [variant, windowHeight]);
+
+  // Nội suy độ mờ nền thuần Native UI Thread (không tốn thêm cầu nối JS -> Native khi kéo tay)
+  const nativeBackdropOpacity = useMemo(
+    () =>
+      sheetTranslateY.interpolate({
+        inputRange: [-120, 0, Math.max(240, Math.round(windowHeight * 0.6))],
+        outputRange: [1, 1, 0],
+        extrapolate: 'clamp',
+      }),
+    [sheetTranslateY, windowHeight]
+  );
+
   useEffect(() => {
     if (visible) {
       closingRef.current = false;
+      isDraggingRef.current = false;
       scrollOffsetYRef.current = 0;
       setRendered(true);
 
-      const startY = reduceMotionRef.current ? 0 : variant === 'center' ? 36 : offscreenYRef.current;
-      translateY.setValue(startY);
-      backdropProgress.setValue(0);
-
-      Animated.parallel([
-        Animated.timing(translateY, {
-          toValue: 0,
-          duration: reduceMotionRef.current ? 120 : 240,
-          easing: DRAWER_EASE_OUT,
-          useNativeDriver: true,
-        }),
-        Animated.timing(backdropProgress, {
+      if (reduceMotionRef.current) {
+        sheetTranslateY.setValue(0);
+        reduceMotionOpacity.setValue(0);
+        Animated.timing(reduceMotionOpacity, {
           toValue: 1,
-          duration: reduceMotionRef.current ? 120 : 210,
+          duration: 130,
           easing: Easing.out(Easing.quad),
           useNativeDriver: true,
-        }),
-      ]).start();
+        }).start();
+        return;
+      }
+
+      const entryY = variant === 'center' ? 56 : getTargetExitY();
+      sheetTranslateY.stopAnimation();
+      sheetTranslateY.setValue(entryY);
+      liveTranslateYRef.current = entryY;
+
+      Animated.spring(sheetTranslateY, {
+        toValue: 0,
+        stiffness: 340,
+        damping: 32,
+        mass: 0.9,
+        restDisplacementThreshold: 0.5,
+        restSpeedThreshold: 2,
+        useNativeDriver: true,
+      }).start();
       return;
     }
 
-    if (!rendered) return;
+    if (!rendered || closingRef.current) return;
 
     closingRef.current = true;
-    Animated.parallel([
-      Animated.timing(translateY, {
-        toValue: reduceMotionRef.current ? 0 : variant === 'center' ? 48 : offscreenYRef.current,
-        duration: reduceMotionRef.current ? 110 : 185,
-        easing: DRAWER_EASE_OUT,
-        useNativeDriver: true,
-      }),
-      Animated.timing(backdropProgress, {
+    isDraggingRef.current = false;
+
+    if (reduceMotionRef.current) {
+      Animated.timing(reduceMotionOpacity, {
         toValue: 0,
-        duration: reduceMotionRef.current ? 110 : 175,
+        duration: 110,
         easing: Easing.out(Easing.quad),
         useNativeDriver: true,
-      }),
-    ]).start(() => {
+      }).start(() => {
+        closingRef.current = false;
+        setRendered(false);
+      });
+      return;
+    }
+
+    const exitY = getTargetExitY();
+    Animated.timing(sheetTranslateY, {
+      toValue: exitY,
+      duration: 195,
+      easing: DRAWER_EASE_OUT,
+      useNativeDriver: true,
+    }).start(() => {
       closingRef.current = false;
       setRendered(false);
     });
-  }, [visible, rendered, variant, translateY, backdropProgress]);
+  }, [visible, rendered, variant, getTargetExitY, sheetTranslateY, reduceMotionOpacity]);
 
-  const animateDismissAndClose = useCallback(() => {
-    if (!dismissEnabledRef.current || closingRef.current) return;
-    closingRef.current = true;
-    Keyboard.dismiss();
+  const animateDismissAndClose = useCallback(
+    (releaseVy = 0) => {
+      if (!dismissEnabledRef.current || closingRef.current) return;
+      closingRef.current = true;
+      isDraggingRef.current = false;
+      Keyboard.dismiss();
 
-    Animated.parallel([
-      Animated.timing(translateY, {
-        toValue: reduceMotionRef.current ? 0 : offscreenYRef.current,
-        duration: reduceMotionRef.current ? 110 : 190,
-        easing: DRAWER_EASE_OUT,
-        useNativeDriver: true,
-      }),
-      Animated.timing(backdropProgress, {
-        toValue: 0,
-        duration: reduceMotionRef.current ? 110 : 180,
-        easing: Easing.out(Easing.quad),
-        useNativeDriver: true,
-      }),
-    ]).start(() => {
-      closingRef.current = false;
-      setRendered(false);
-      onCloseRef.current();
-    });
-  }, [translateY, backdropProgress]);
-
-  const snapBackToOpen = useCallback(
-    (vy = 0) => {
       if (reduceMotionRef.current) {
-        translateY.setValue(0);
-        backdropProgress.setValue(1);
-        return;
-      }
-      Animated.parallel([
-        Animated.spring(translateY, {
+        Animated.timing(reduceMotionOpacity, {
           toValue: 0,
-          velocity: vy,
-          tension: 125,
-          friction: 15,
-          useNativeDriver: true,
-        }),
-        Animated.timing(backdropProgress, {
-          toValue: 1,
-          duration: 160,
+          duration: 110,
           easing: Easing.out(Easing.quad),
           useNativeDriver: true,
-        }),
-      ]).start();
+        }).start(() => {
+          closingRef.current = false;
+          setRendered(false);
+          onCloseRef.current();
+        });
+        return;
+      }
+
+      const exitY = getTargetExitY();
+      const currentY = liveTranslateYRef.current;
+      const duration = computeDismissExitDurationMs({
+        currentTranslateY: currentY,
+        targetExitY: exitY,
+        vy: releaseVy,
+        reduceMotion: false,
+      });
+
+      Animated.timing(sheetTranslateY, {
+        toValue: exitY,
+        duration,
+        easing: releaseVy > 0.35 ? GESTURE_EXIT_EASE : DRAWER_EASE_OUT,
+        useNativeDriver: true,
+      }).start(() => {
+        closingRef.current = false;
+        setRendered(false);
+        onCloseRef.current();
+      });
     },
-    [translateY, backdropProgress]
+    [getTargetExitY, sheetTranslateY, reduceMotionOpacity]
+  );
+
+  const snapBackToOpen = useCallback(
+    (releaseVyPxPerMs = 0) => {
+      isDraggingRef.current = false;
+      if (reduceMotionRef.current) {
+        sheetTranslateY.setValue(0);
+        reduceMotionOpacity.setValue(1);
+        return;
+      }
+      // Chuyển vận tốc ngón tay từ px/ms (PanResponder) sang px/s (Animated.spring) để liền mạch quán tính
+      const velocityPxPerSec = Math.max(-2400, Math.min(2400, releaseVyPxPerMs * 1000));
+      Animated.spring(sheetTranslateY, {
+        toValue: 0,
+        velocity: velocityPxPerSec,
+        stiffness: 380,
+        damping: 28,
+        mass: 0.85,
+        restDisplacementThreshold: 0.5,
+        restSpeedThreshold: 2,
+        useNativeDriver: true,
+      }).start();
+    },
+    [sheetTranslateY, reduceMotionOpacity]
+  );
+
+  const handlePanGrant = useCallback(
+    (_: unknown, gestureState: PanResponderGestureState) => {
+      if (!dismissEnabledRef.current || closingRef.current) return;
+      isDraggingRef.current = true;
+      sheetTranslateY.stopAnimation((stoppedValue) => {
+        liveTranslateYRef.current = stoppedValue;
+      });
+      gestureBaseYRef.current = Math.max(0, liveTranslateYRef.current);
+      // Khử hoàn toàn độ giật khung hình đầu tiên (bước nhảy từ 0 -> ngưỡng kích hoạt 4..6px)
+      gestureOriginDyRef.current = gestureState.dy;
+    },
+    [sheetTranslateY]
   );
 
   const handlePanMove = useCallback(
-    (_: unknown, gestureState: { dy: number }) => {
+    (_: unknown, gestureState: PanResponderGestureState) => {
       if (!dismissEnabledRef.current || closingRef.current) return;
-      const clampedY = clampSheetDragTranslateY(gestureState.dy);
-      translateY.setValue(clampedY);
-      const progress = Math.max(
-        0.15,
-        1 - Math.max(0, clampedY) / Math.max(260, offscreenYRef.current * 0.7)
+      if (!isDraggingRef.current) {
+        isDraggingRef.current = true;
+        gestureBaseYRef.current = Math.max(0, liveTranslateYRef.current);
+        gestureOriginDyRef.current = gestureState.dy;
+      }
+      const effectiveDy = gestureState.dy - gestureOriginDyRef.current;
+      const nextY = clampSheetDragTranslateY(
+        effectiveDy,
+        undefined,
+        gestureBaseYRef.current
       );
-      backdropProgress.setValue(progress);
+      liveTranslateYRef.current = nextY;
+      sheetTranslateY.setValue(nextY);
     },
-    [translateY, backdropProgress]
+    [sheetTranslateY]
   );
 
   const handlePanRelease = useCallback(
-    (_: unknown, gestureState: { dy: number; vy: number }) => {
+    (_: unknown, gestureState: PanResponderGestureState) => {
       if (closingRef.current) return;
+      const effectiveDy =
+        gestureBaseYRef.current + (gestureState.dy - gestureOriginDyRef.current);
+      isDraggingRef.current = false;
+
       if (
         shouldDismissSheetOnRelease({
-          dy: gestureState.dy,
+          dy: effectiveDy,
           vy: gestureState.vy,
+          sheetHeightPx: measuredHeightRef.current || undefined,
           enabled: dismissEnabledRef.current,
         })
       ) {
-        animateDismissAndClose();
+        animateDismissAndClose(gestureState.vy);
       } else {
         snapBackToOpen(gestureState.vy);
       }
@@ -238,7 +343,35 @@ export const SwipeableOverlaySheet: React.FC<SwipeableOverlaySheetProps> = ({
     [animateDismissAndClose, snapBackToOpen]
   );
 
-  // PanResponder cho thanh nắm (drag handle) & vùng tiêu đề: luôn ưu tiên kéo xuống đóng sheet
+  const handlePanTerminate = useCallback(
+    (_: unknown, gestureState: PanResponderGestureState) => {
+      if (closingRef.current) return;
+      snapBackToOpen(gestureState.vy);
+    },
+    [snapBackToOpen]
+  );
+
+  // 1. PanResponder cho thanh nắm ngang (pill handle): bắt dính tức thì ở 0ms ngay khi chạm ngón tay
+  const handlePillPanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () =>
+          dismissEnabledRef.current && !closingRef.current,
+        onMoveShouldSetPanResponder: () =>
+          dismissEnabledRef.current && !closingRef.current,
+        onMoveShouldSetPanResponderCapture: () =>
+          dismissEnabledRef.current && !closingRef.current,
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
+        onPanResponderGrant: handlePanGrant,
+        onPanResponderMove: handlePanMove,
+        onPanResponderRelease: handlePanRelease,
+        onPanResponderTerminate: handlePanTerminate,
+      }),
+    [handlePanGrant, handlePanMove, handlePanRelease, handlePanTerminate]
+  );
+
+  // 2. PanResponder cho vùng tiêu đề / thanh tab: cho phép bấm nút bình thường, nhưng vuốt dọc là bắt dính ngay
   const headerPanResponder = useMemo(
     () =>
       PanResponder.create({
@@ -247,16 +380,18 @@ export const SwipeableOverlaySheet: React.FC<SwipeableOverlaySheetProps> = ({
           shouldClaimHeaderSwipeDown(g.dx, g.dy, dismissEnabledRef.current && !closingRef.current),
         onMoveShouldSetPanResponderCapture: (_, g) =>
           shouldClaimHeaderSwipeDown(g.dx, g.dy, dismissEnabledRef.current && !closingRef.current),
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
+        onPanResponderGrant: handlePanGrant,
         onPanResponderMove: handlePanMove,
         onPanResponderRelease: handlePanRelease,
-        onPanResponderTerminate: (_, g) => snapBackToOpen(g.vy),
+        onPanResponderTerminate: handlePanTerminate,
       }),
-    [handlePanMove, handlePanRelease, snapBackToOpen]
+    [handlePanGrant, handlePanMove, handlePanRelease, handlePanTerminate]
   );
 
-  // PanResponder cho toàn bộ thân sheet:
-  // - Vùng không cuộn: kéo xuống là đóng mượt ngay.
-  // - Vùng có ScrollView đang ở đỉnh (scrollOffsetY <= 2): kéo xuống (dy > 0) tự động chuyển sang kéo đóng sheet!
+  // 3. PanResponder cho thân Sheet: khi ScrollView ở đầu danh sách (scrollOffsetY <= 3), kéo xuống chuyển mượt sang kéo Sheet
+  // và khóa giữ cử chỉ (onPanResponderTerminationRequest: false) để ScrollView không bao giờ cướp lại giữa chừng!
   const bodyPanResponder = useMemo(
     () =>
       PanResponder.create({
@@ -275,45 +410,68 @@ export const SwipeableOverlaySheet: React.FC<SwipeableOverlaySheetProps> = ({
             scrollOffsetY: scrollOffsetYRef.current,
             enabled: dismissEnabledRef.current && !closingRef.current,
           }),
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
+        onPanResponderGrant: handlePanGrant,
         onPanResponderMove: handlePanMove,
         onPanResponderRelease: handlePanRelease,
-        onPanResponderTerminate: (_, g) => snapBackToOpen(g.vy),
+        onPanResponderTerminate: handlePanTerminate,
       }),
-    [handlePanMove, handlePanRelease, snapBackToOpen]
+    [handlePanGrant, handlePanMove, handlePanRelease, handlePanTerminate]
   );
 
   const handleInnerScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     scrollOffsetYRef.current = Math.max(0, event.nativeEvent.contentOffset.y || 0);
   }, []);
 
+  const handleSheetLayout = useCallback((event: LayoutChangeEvent) => {
+    const h = event.nativeEvent.layout.height;
+    if (h > 0) {
+      measuredHeightRef.current = h;
+    }
+  }, []);
+
+  const requestDismiss = useCallback(() => {
+    animateDismissAndClose(0);
+  }, [animateDismissAndClose]);
+
   const renderHelpers = useMemo<SwipeableSheetRenderHelpers>(
     () => ({
       onScroll: handleInnerScroll,
+      handlePanHandlers: handlePillPanResponder.panHandlers,
       headerPanHandlers: headerPanResponder.panHandlers,
-      requestDismiss: animateDismissAndClose,
+      requestDismiss,
     }),
-    [handleInnerScroll, headerPanResponder.panHandlers, animateDismissAndClose]
+    [
+      handleInnerScroll,
+      handlePillPanResponder.panHandlers,
+      headerPanResponder.panHandlers,
+      requestDismiss,
+    ]
   );
 
   if (!rendered) return null;
 
   const effectiveShowHandle = showHandle ?? variant === 'bottom';
+  const activeBackdropOpacity = reduceMotion ? reduceMotionOpacity : nativeBackdropOpacity;
 
   const sheetNode = (
     <Animated.View
+      onLayout={handleSheetLayout}
       {...bodyPanResponder.panHandlers}
       style={[
         variant === 'bottom' ? styles.bottomSheetBase : styles.centerDialogBase,
         sheetStyle,
         {
-          opacity: reduceMotion ? backdropProgress : 1,
-          transform: [{ translateY }],
+          opacity: reduceMotion ? reduceMotionOpacity : 1,
+          transform: [{ translateY: sheetTranslateY }],
         },
       ]}
     >
       {effectiveShowHandle && (
         <View
-          {...headerPanResponder.panHandlers}
+          {...handlePillPanResponder.panHandlers}
+          hitSlop={{ top: 14, bottom: 12, left: 48, right: 48 }}
           style={styles.dragHandleHitArea}
           accessibilityRole="button"
           accessibilityLabel="Kéo xuống để đóng"
@@ -332,7 +490,7 @@ export const SwipeableOverlaySheet: React.FC<SwipeableOverlaySheetProps> = ({
       animationType="none"
       onRequestClose={() => {
         if (dismissEnabledRef.current) {
-          animateDismissAndClose();
+          animateDismissAndClose(0);
         }
       }}
     >
@@ -348,7 +506,7 @@ export const SwipeableOverlaySheet: React.FC<SwipeableOverlaySheetProps> = ({
             StyleSheet.absoluteFill,
             {
               backgroundColor: backdropColor,
-              opacity: backdropProgress,
+              opacity: activeBackdropOpacity,
             },
           ]}
         >
@@ -356,7 +514,7 @@ export const SwipeableOverlaySheet: React.FC<SwipeableOverlaySheetProps> = ({
             style={StyleSheet.absoluteFill}
             onPress={() => {
               if (dismissEnabledRef.current) {
-                animateDismissAndClose();
+                animateDismissAndClose(0);
               }
             }}
             accessibilityLabel="Chạm ra ngoài để đóng"
@@ -415,13 +573,14 @@ const styles = StyleSheet.create({
   },
   dragHandleHitArea: {
     width: '100%',
+    minHeight: 26,
     alignItems: 'center',
     justifyContent: 'center',
     paddingTop: 10,
-    paddingBottom: 6,
+    paddingBottom: 8,
   },
   dragHandlePill: {
-    width: 42,
+    width: 44,
     height: 5,
     borderRadius: 999,
   },

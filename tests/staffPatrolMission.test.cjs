@@ -26,6 +26,7 @@ function loadTsModule(relPath, mocks = {}) {
 const readFile = (rel) => fs.readFileSync(path.resolve(__dirname, '..', rel), 'utf8');
 
 const patrolHelper = loadTsModule('src/screens/main/staffPatrolMissionHelper.ts');
+const scheduleHelper = loadTsModule('src/screens/main/patrolScheduleHelper.ts');
 
 const SAMPLE_MAP = {
   mapId: '0eded2e1-8f51-425c-8b22-518459d42577',
@@ -398,27 +399,957 @@ test('4. aggregatePatrolMissions & cancelPatrolMission tổng hợp chính xác 
   });
   assert.equal(cancelRes.cancelledCount, 2);
   assert.deepEqual(cancelledReqs, ['sr-2', 'sr-3']);
+
+  // Tạm dừng (Pause) lưu lại đúng 2 chặng còn lại (điểm 2 & điểm 3), hiển thị trạng thái Tạm dừng, và Tiếp tục (Resume) chỉ gửi lại 2 chặng đó
+  const pauseCancelledReqs = [];
+  const pauseRes = await patrolHelper.pausePatrolMission(runningMission, {
+    async cancelServiceRequest(id) {
+      pauseCancelledReqs.push(id);
+      return { serviceRequestId: id, status: 'CANCELLED' };
+    },
+    async cancelJob() {
+      return {};
+    },
+  });
+  assert.ok(pauseRes.pausedBatch);
+  assert.equal(pauseRes.pausedBatch.remainingStops.length, 2);
+  assert.equal(pauseRes.pausedBatch.remainingStops[0].stopNumber, 2);
+
+  const pausedSummaries = patrolHelper.aggregatePatrolMissions({
+    jobs: [
+      jobs[0],
+      { ...jobs[1], status: 'CANCELLED' },
+      { ...jobs[2], status: 'CANCELLED' },
+    ],
+    endpoints: SAMPLE_ENDPOINTS,
+    rooms: SAMPLE_ROOMS,
+    pausedBatchesById: { 'batch-active': pauseRes.pausedBatch },
+  });
+  assert.equal(pausedSummaries[0].overallStatus, 'PAUSED');
+  assert.equal(pausedSummaries[0].canResume, true);
+  assert.equal(pausedSummaries[0].canCancel, true);
+
+  const resumedStops = [];
+  const resumeRes = await patrolHelper.resumePatrolMission(
+    pausedSummaries[0],
+    pauseRes.pausedBatch,
+    {
+      async createNavigationRequest(payload, key) {
+        resumedStops.push({ stopIdx: payload.data.patrol_stop_index, key });
+        return { request: { serviceRequestId: `resumed-${payload.data.patrol_stop_index}` } };
+      },
+      async submitServiceRequest(id) {
+        return { serviceRequestId: id, status: 'QUEUED' };
+      },
+    }
+  );
+  assert.equal(resumeRes.resumedCount, 2);
+  assert.deepEqual(
+    resumedStops.map((r) => r.stopIdx),
+    [2, 3]
+  );
+
+  // Workflow bị lỗi (NAV_ABORTED / RECOVERY_REQUIRED) hỗ trợ hủy sạch và xóa bỏ khỏi danh sách (dismissedMissionIds)
+  const recoveryMission = patrolHelper.aggregatePatrolMissions({
+    jobs: [
+      {
+        jobId: 'job-err-1',
+        serviceRequestId: 'sr-err-1',
+        mapId: SAMPLE_MAP.mapId,
+        jobCode: 'JERR',
+        status: 'RECOVERY_REQUIRED',
+        priority: 50,
+        failureReason: 'Step MOVE_TO_ENDPOINT failed: NAV_ABORTED',
+        inputJson: {
+          patrol_mission: true,
+          patrol_batch_id: 'batch-err',
+          patrol_title: 'Tuần tra 3 điểm: Phòng 01 → Phòng 02 → Phòng a',
+          patrol_stop_index: 1,
+          patrol_total_stops: 3,
+          patrol_stop_label: 'Phòng 01',
+        },
+      },
+    ],
+    endpoints: SAMPLE_ENDPOINTS,
+    rooms: SAMPLE_ROOMS,
+  })[0];
+  assert.equal(recoveryMission.overallStatus, 'ATTENTION');
+  assert.equal(recoveryMission.canCancel, true);
+  assert.equal(recoveryMission.canDismiss, true);
+
+  const afterDismiss = patrolHelper.aggregatePatrolMissions({
+    jobs: [
+      {
+        jobId: 'job-err-1',
+        serviceRequestId: 'sr-err-1',
+        mapId: SAMPLE_MAP.mapId,
+        jobCode: 'JERR',
+        status: 'FAILED',
+        priority: 50,
+        inputJson: {
+          patrol_mission: true,
+          patrol_batch_id: 'batch-err',
+          patrol_stop_index: 1,
+          patrol_total_stops: 3,
+        },
+      },
+    ],
+    dismissedMissionIds: ['batch-err'],
+  });
+  assert.equal(afterDismiss.length, 0);
 });
 
-test('5. Static guards: StaffPatrolWorkspace, MissionScreen & MapScreen kết nối đầy đủ bản đồ live SSE và tách biệt khỏi Delivery', () => {
+test('5. buildAdminPatrolFlowCatalog chỉ lấy Workflow thật của Admin (bỏ WF_PATROL_TEMPLATE_* rỗng), lọc đúng map_id và ưu tiên chạy Workflow Job gốc', async () => {
+  const catalog = patrolHelper.buildStaffPatrolCheckpointCatalog({
+    activeMap: SAMPLE_MAP,
+    endpoints: SAMPLE_ENDPOINTS,
+    rooms: SAMPLE_ROOMS,
+  });
+
+  const publishedWorkflows = [
+    {
+      workflowId: 'wf-v3-3',
+      workflowCode: 'WF_PATROL_TEMPLATE_V3_3',
+      versionNo: 1,
+      workflowName: 'Tuần tra 3 điểm',
+      serviceType: 'PATROL',
+      publishedAt: '2026-11-29T16:59:55Z',
+    },
+    {
+      workflowId: 'wf-v3-4',
+      workflowCode: 'WF_PATROL_TEMPLATE_V3_4',
+      versionNo: 1,
+      workflowName: 'Tuần tra 4 điểm',
+      serviceType: 'PATROL',
+      publishedAt: '2026-11-29T16:59:55Z',
+    },
+    {
+      workflowId: 'wf-admin-active',
+      workflowCode: 'WF_PATROL_ACTIVE_HASH01',
+      versionNo: 1,
+      workflowName: 'Tuần tra Hành lang Khoa 1',
+      serviceType: 'PATROL',
+      publishedAt: '2026-12-02T08:00:00Z',
+    },
+    {
+      workflowId: 'wf-admin-old-map',
+      workflowCode: 'WF_PATROL_54E6D31CE3E678D635C28638609FB845',
+      versionNo: 1,
+      workflowName: 'đi',
+      serviceType: 'PATROL',
+      publishedAt: '2026-12-01T08:52:12Z',
+    },
+  ];
+
+  const workflowDetailsById = {
+    'wf-v3-3': {
+      workflow: {
+        workflowId: 'wf-v3-3',
+        workflowCode: 'WF_PATROL_TEMPLATE_V3_3',
+        status: 'PUBLISHED',
+        acceptsNewJobs: true,
+        defaultInputsJson: { max_speed_mps: 0.25, patrol_repeat_count: 1 },
+        inputUiJson: { patrol_template: { version: 3, checkpointCount: 3 } },
+      },
+      steps: [],
+    },
+    'wf-v3-4': {
+      workflow: {
+        workflowId: 'wf-v3-4',
+        workflowCode: 'WF_PATROL_TEMPLATE_V3_4',
+        status: 'PUBLISHED',
+        acceptsNewJobs: true,
+        defaultInputsJson: { max_speed_mps: 0.2, patrol_repeat_count: 2 },
+        inputUiJson: { patrol_template: { version: 3, checkpointCount: 4 } },
+      },
+      steps: [],
+    },
+    'wf-admin-active': {
+      workflow: {
+        workflowId: 'wf-admin-active',
+        workflowCode: 'WF_PATROL_ACTIVE_HASH01',
+        workflowName: 'Tuần tra Hành lang Khoa 1',
+        status: 'PUBLISHED',
+        acceptsNewJobs: true,
+        inputSchemaJson: {
+          type: 'object',
+          required: ['map_id'],
+          properties: {
+            map_id: { type: 'string' },
+            patrol_repeat_count: { type: 'integer' },
+          },
+          additionalProperties: false,
+        },
+        defaultInputsJson: {
+          map_id: SAMPLE_MAP.mapId,
+          patrol_repeat_count: 3,
+        },
+        inputUiJson: {},
+      },
+      steps: [
+        {
+          stepId: 's1',
+          stepTypeCode: 'MOVE',
+          stepCode: 'MOVE_1',
+          sequenceNo: 1,
+          enabled: true,
+          paramsJson: {
+            mode: 'PATROL',
+            map_id: SAMPLE_MAP.mapId,
+            endpoint_id: 'ep-er',
+            max_speed_mps: 0.22,
+          },
+        },
+        {
+          stepId: 's2',
+          stepTypeCode: 'EXECUTE_SENSING',
+          stepCode: 'SENSE_1',
+          sequenceNo: 2,
+          enabled: true,
+          paramsJson: {
+            window_sec: 12,
+            sensing_type: 'PATROL_FALL',
+            fall_detection: true,
+          },
+        },
+        {
+          stepId: 's3',
+          stepTypeCode: 'MOVE',
+          stepCode: 'MOVE_2',
+          sequenceNo: 3,
+          enabled: true,
+          paramsJson: {
+            mode: 'PATROL',
+            map_id: SAMPLE_MAP.mapId,
+            endpoint_id: 'ep-lobby',
+            max_speed_mps: 0.22,
+          },
+        },
+      ],
+    },
+    'wf-admin-old-map': {
+      workflow: {
+        workflowId: 'wf-admin-old-map',
+        workflowCode: 'WF_PATROL_54E6D31CE3E678D635C28638609FB845',
+        workflowName: 'đi',
+        status: 'PUBLISHED',
+        acceptsNewJobs: true,
+        defaultInputsJson: {
+          map_id: 'map-old-inactive',
+          patrol_repeat_count: 3,
+        },
+        inputUiJson: {},
+      },
+      steps: [
+        {
+          stepId: 'old-1',
+          stepTypeCode: 'MOVE',
+          stepCode: 'MOVE_1',
+          sequenceNo: 1,
+          enabled: true,
+          paramsJson: {
+            mode: 'PATROL',
+            map_id: 'map-old-inactive',
+            endpoint_id: 'ep-old-1',
+            max_speed_mps: 0.25,
+          },
+        },
+        {
+          stepId: 'old-2',
+          stepTypeCode: 'MOVE',
+          stepCode: 'MOVE_2',
+          sequenceNo: 2,
+          enabled: true,
+          paramsJson: {
+            mode: 'PATROL',
+            map_id: 'map-old-inactive',
+            endpoint_id: 'ep-old-2',
+            max_speed_mps: 0.25,
+          },
+        },
+      ],
+    },
+  };
+
+  const schedules = [
+    {
+      scheduleId: 'sch-fixed-1',
+      workflowId: 'wf-v3-3',
+      scheduleCode: 'PATROL_NIGHT_SHIFT',
+      scheduleName: 'Tuần tra ca đêm Khoa 1',
+      scheduleType: 'CRON',
+      timezone: 'Asia/Ho_Chi_Minh',
+      status: 'ACTIVE',
+      updatedAt: '2026-12-01T12:00:00Z',
+      inputTemplateJson: {
+        map_id: SAMPLE_MAP.mapId,
+        checkpoints: [
+          { endpoint_id: 'ep-er' },
+          { endpoint_id: 'ep-xray-1' },
+          { endpoint_id: 'ep-lobby' },
+        ],
+        patrol_repeat_count: 2,
+        max_speed_mps: 0.2,
+      },
+    },
+  ];
+
+  const allEndpointsWithOldMap = [
+    ...SAMPLE_ENDPOINTS,
+    {
+      endpointId: 'ep-old-1',
+      mapId: 'map-old-inactive',
+      endpointCode: 'OLD_A',
+      endpointName: 'Điểm cũ A',
+      endpointType: 'WAYPOINT',
+      xM: 1,
+      yM: 1,
+      yawRad: 0,
+      active: true,
+    },
+    {
+      endpointId: 'ep-old-2',
+      mapId: 'map-old-inactive',
+      endpointCode: 'OLD_B',
+      endpointName: 'Điểm cũ B',
+      endpointType: 'WAYPOINT',
+      xM: 2,
+      yM: 2,
+      yawRad: 0,
+      active: true,
+    },
+  ];
+
+  const adminFlows = patrolHelper.buildAdminPatrolFlowCatalog({
+    activeMap: SAMPLE_MAP,
+    publishedWorkflows,
+    workflowDetailsById,
+    schedules,
+    checkpointCatalog: catalog,
+    endpoints: allEndpointsWithOldMap,
+  });
+
+  // TUYỆT ĐỐI KHÔNG lấy WF_PATROL_TEMPLATE_V3_3 / V3_4 rỗng và KHÔNG lấy workflow của map-old-inactive!
+  // Chỉ trả về đúng 2 Flow thật của Admin cho SAMPLE_MAP: wf-admin-active + sch-fixed-1
+  assert.equal(adminFlows.length, 2);
+  assert.equal(adminFlows[0].workflowCode, 'WF_PATROL_ACTIVE_HASH01');
+  assert.equal(adminFlows[0].flowName, 'Tuần tra Hành lang Khoa 1');
+  assert.equal(adminFlows[0].checkpointCount, 2);
+  assert.equal(adminFlows[0].lockedRounds, 3);
+  assert.equal(adminFlows[0].lockedSpeedMps, 0.22);
+  assert.equal(adminFlows[0].fallDetectionEnabled, true);
+  assert.equal(adminFlows[0].sensingWindowSec, 12);
+  assert.equal(adminFlows[0].acceptsCheckpointsInput, false);
+
+  assert.equal(adminFlows[1].flowName, 'Tuần tra ca đêm Khoa 1');
+  assert.equal(adminFlows[1].lockedRounds, 2);
+  assert.equal(adminFlows[1].lockedSpeedMps, 0.2);
+
+  // Phát hiện chính xác workflow của Admin đang gắn ở bản đồ cũ INACTIVE
+  const otherMapWfs = patrolHelper.listOtherMapAdminPatrolWorkflows({
+    activeMap: SAMPLE_MAP,
+    publishedWorkflows,
+    workflowDetailsById,
+    maps: [
+      SAMPLE_MAP,
+      { mapId: 'map-old-inactive', mapName: 'Test tu quet TF 01-12', status: 'INACTIVE' },
+    ],
+  });
+  assert.equal(otherMapWfs.length, 1);
+  assert.equal(otherMapWfs[0].workflowName, 'đi');
+  assert.equal(otherMapWfs[0].mapName, 'Test tu quet TF 01-12');
+  assert.equal(otherMapWfs[0].mapStatus, 'INACTIVE');
+
+  // Chặn nếu thiếu adminFlow khi requireAdminFlow = true
+  assert.match(
+    patrolHelper.validateStaffPatrolDraft(
+      { mapId: SAMPLE_MAP.mapId },
+      { requireAdminFlow: true }
+    ),
+    /Flow tuần tra có sẵn do Admin/
+  );
+
+  // 5a. Khi BE mở quyền POST /workflows/{id}/jobs -> chạy thẳng WORKFLOW_JOB gốc với inputs gọn theo schema
+  let capturedWfCall = null;
+  const directOutcome = await patrolHelper.dispatchStaffPatrolFlow({
+    draft: {
+      mapId: SAMPLE_MAP.mapId,
+      adminFlow: adminFlows[0],
+    },
+    robotId: 'robot-1',
+    navigationSessionId: 'nav-sess-1',
+    api: {
+      async createWorkflowJob(workflowId, payload, key) {
+        capturedWfCall = { workflowId, payload, key };
+        return { jobId: 'native-job-99', status: 'QUEUED' };
+      },
+      async createNavigationRequest() {
+        throw new Error('Should not call navigation-requests when createWorkflowJob succeeds');
+      },
+      async submitServiceRequest() {
+        throw new Error('Should not call submitServiceRequest');
+      },
+      async getServiceRequest() {
+        return null;
+      },
+      async cancelServiceRequest() {
+        return {};
+      },
+      async cancelJob() {
+        return {};
+      },
+    },
+  });
+  assert.equal(directOutcome.mode, 'WORKFLOW_JOB');
+  assert.equal(directOutcome.missionId, 'job:native-job-99');
+  assert.equal(capturedWfCall.workflowId, 'wf-admin-active');
+  assert.deepEqual(capturedWfCall.payload.inputs, {
+    map_id: SAMPLE_MAP.mapId,
+    patrol_repeat_count: 3,
+  });
+
+  // 5b. Không đổi luồng sang Navigation Request khi Workflow bị máy chủ từ chối quyền
+  const fallbackNavPayloads = [];
+  await assert.rejects(patrolHelper.dispatchStaffPatrolFlow({
+    draft: {
+      mapId: SAMPLE_MAP.mapId,
+      adminFlow: adminFlows[0],
+    },
+    robotId: 'robot-1',
+    api: {
+      async createWorkflowJob() {
+        const err = new Error('Forbidden');
+        err.status = 403;
+        throw err;
+      },
+      async createNavigationRequest(payload, key) {
+        fallbackNavPayloads.push(payload);
+        throw new Error('Không được đổi sang luồng Navigation Request.');
+      },
+    },
+  }), (error) => error.status === 403);
+  assert.equal(fallbackNavPayloads.length, 0);
+});
+
+test('6. Static guards: StaffPatrolWorkspace, PatrolScheduleModal, MissionScreen & StaffOnDutyPicker đồng bộ API tuần tra + đặt lịch hẹn và lọc người gửi khỏi người nhận', () => {
   const patrolUiSrc = readFile('src/components/patrol/StaffPatrolWorkspace.tsx');
   assert.match(patrolUiSrc, /BackendHospitalMap/);
   assert.match(patrolUiSrc, /StaffRobotRealtimeStream/);
   assert.match(patrolUiSrc, /JobRealtimeStream/);
-  assert.match(patrolUiSrc, /submitStaffPatrolAttempt/);
+  assert.match(patrolUiSrc, /listAdminPatrolTemplates/);
+  assert.match(patrolUiSrc, /getPublishedPatrolWorkflows/);
+  assert.match(patrolUiSrc, /continuePatrolSubmission/);
+  assert.match(patrolUiSrc, /getRobotBatteryPolicy/);
+  assert.match(patrolUiSrc, /getRobotChargers/);
+  assert.match(patrolUiSrc, /returnRobotToCharger/);
+  assert.match(patrolUiSrc, /actorRole:\s*currentUser\?\.role/);
+  assert.match(patrolUiSrc, /PATROL_PRIORITY_PRESETS/);
+  assert.match(patrolUiSrc, /Tuần tra luôn/);
+  assert.match(patrolUiSrc, /Đặt lịch hẹn tuần tra/);
+  assert.match(patrolUiSrc, /Asia\/Ho_Chi_Minh/);
+  assert.match(patrolUiSrc, /activateSchedule/);
+  assert.match(patrolUiSrc, /suspendPatrolJob/);
+  assert.match(patrolUiSrc, /resumePatrolJob/);
+  assert.match(patrolUiSrc, /patrolWaypoints=\{mapPatrolWaypoints\}/);
+  assert.doesNotMatch(patrolUiSrc, /Xóa bỏ workflow lỗi/);
   assert.match(patrolUiSrc, /aggregatePatrolMissions/);
+  assert.match(patrolUiSrc, /isAdmin\s*\?\s*patrolApi\.listAdminPatrolTemplates/);
+  assert.match(patrolUiSrc, /schedules: isAdmin \? adminSchedules : \[\]/);
+  assert.match(patrolUiSrc, /validateStaffAdminFlowSelection/);
+  assert.match(patrolUiSrc, /prepareAdminFlowPatrolAttempt/);
+  assert.doesNotMatch(patrolUiSrc, /STAFF · Chờ cấp quyền/);
 
   const missionSrc = readFile('src/screens/main/MissionScreen.tsx');
   assert.match(missionSrc, /StaffPatrolWorkspace/);
   assert.match(missionSrc, /!isPatrolJob\(j\)/);
   assert.match(missionSrc, /navigation\.navigate\('Home'\)/);
+  assert.match(missionSrc, /excludeAccountId=\{currentSenderAccount\?\.accountId \|\| user\?\.accountId\}/);
 
-  const mapSrc = readFile('src/screens/main/MapScreen.tsx');
-  assert.match(mapSrc, /patrol_mission/);
-  assert.match(mapSrc, /onOpenStaffPatrol/);
+  const pickerSrc = readFile('src/components/staff/StaffOnDutyPicker.tsx');
+  assert.match(pickerSrc, /excludeAccountId/);
 
   const patrolModalSrc = readFile('src/components/patrol/PatrolScheduleModal.tsx');
   assert.match(patrolModalSrc, /useSafeAreaInsets/);
   assert.match(patrolModalSrc, /height:\s*sheetHeight/);
-  assert.match(patrolModalSrc, /submitStaffPatrolAttempt/);
+  assert.match(patrolModalSrc, /isAdmin\s*\?\s*patrolApi\.listAdminPatrolTemplates/);
+  assert.match(patrolModalSrc, /schedules: isAdmin \? schedules : \[\]/);
+  assert.match(patrolModalSrc, /validateStaffAdminFlowSelection/);
+  assert.match(patrolModalSrc, /prepareAdminFlowPatrolAttempt/);
+  assert.doesNotMatch(patrolModalSrc, /STAFF · Chờ cấp quyền/);
+  assert.match(patrolModalSrc, /PATROL_PRIORITY_PRESETS/);
+  assert.match(patrolModalSrc, /continuePatrolSubmission/);
+  assert.doesNotMatch(patrolModalSrc, /allowImmediateScheduleFallback/);
+  assert.match(patrolModalSrc, /actorRole:\s*userRole/);
+});
+
+test('7. API Tuần tra & Đặt lịch hẹn: mẫu /templates, priority 0–10, patrol_repeat_count=0 liên tục, schedules Asia/Ho_Chi_Minh + activate', async () => {
+  const wfUuid3 = '14bb4c72-ef30-4f25-a3b2-bc57b7f44369';
+  const wfUuid4 = '79b00965-df7f-4e10-b5c6-ebe7ebe3f72e';
+
+  const counts = scheduleHelper.listPublishedTemplateCounts(
+    [{ workflowId: wfUuid4, workflowCode: 'WF_PATROL_TEMPLATE_V3_4', serviceType: 'PATROL', status: 'PUBLISHED' }],
+    [{ workflowId: wfUuid3, checkpointCount: 3, available: true }]
+  );
+  assert.deepEqual(counts, [3, 4]);
+  assert.equal(
+    scheduleHelper.resolvePatrolTemplateWorkflowId({
+      checkpointCount: 3,
+      adminTemplates: [{ workflowId: wfUuid3, checkpointCount: 3, available: true }],
+      workflows: [],
+    }),
+    wfUuid3
+  );
+
+  // Kiểm tra ràng buộc priority 0..10
+  const invalidPrioErrors = scheduleHelper.validatePatrolDraft(
+    {
+      mapId: SAMPLE_MAP.mapId,
+      robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f',
+      checkpointCount: 3,
+      checkpoints: [
+        { key: '1', targetType: 'endpoint', endpointId: 'ep-er', endpointGroupId: '' },
+        { key: '2', targetType: 'endpoint', endpointId: 'ep-xray-1', endpointGroupId: '' },
+        { key: '3', targetType: 'endpoint', endpointId: 'ep-lobby', endpointGroupId: '' },
+      ],
+      repeatCount: 0, // 0 = chạy liên tục
+      maxSpeedMps: 0.25,
+      priority: 15, // vượt quá 10 -> báo lỗi
+      timing: 'NOW',
+      startsAtIso: '2026-12-03T12:00:00Z',
+      intervalSec: 3600,
+      cronExpression: '0 0 7 * * *',
+      timezone: 'Asia/Ho_Chi_Minh',
+    },
+    {
+      maps: [SAMPLE_MAP],
+      robots: [{ robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f', status: 'IDLE' }],
+      endpoints: SAMPLE_ENDPOINTS.map((e) => ({ ...e, accessible: true })),
+      groups: [],
+      groupMembers: [],
+      rooms: SAMPLE_ROOMS,
+      workflows: [],
+    }
+  );
+  assert.equal(invalidPrioErrors.some((e) => e.includes('0 đến 10')), true);
+
+  // Kiểm tra inputs chuẩn: mỗi checkpoint chỉ gửi đúng 1 trong 2 trường endpoint_id hoặc endpoint_group_id, patrol_repeat_count=0 chạy liên tục
+  const nowAttempt = scheduleHelper.preparePatrolAttempt({
+    draft: {
+      mapId: SAMPLE_MAP.mapId,
+      robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f',
+      checkpointCount: 3,
+      checkpoints: [
+        { key: '1', targetType: 'endpoint', endpointId: 'ep-er', endpointGroupId: '' },
+        { key: '2', targetType: 'group', endpointId: '', endpointGroupId: 'grp-xray' },
+        { key: '3', targetType: 'endpoint', endpointId: 'ep-lobby', endpointGroupId: '' },
+      ],
+      repeatCount: 0,
+      maxSpeedMps: 0.25,
+      priority: 8,
+      timing: 'NOW',
+      startsAtIso: '2026-12-03T12:00:00Z',
+      intervalSec: 3600,
+      cronExpression: '0 0 7 * * *',
+      timezone: 'Asia/Ho_Chi_Minh',
+    },
+    workflowId: wfUuid3,
+    navigationSessionId: '00000000-0000-4000-8000-000000000099',
+  });
+
+  assert.equal(nowAttempt.kind, 'job');
+  assert.equal(nowAttempt.body.priority, 8);
+  assert.equal(nowAttempt.body.inputs.patrol_repeat_count, 0);
+  assert.deepEqual(nowAttempt.body.inputs.checkpoints, [
+    { endpoint_id: 'ep-er' },
+    { endpoint_group_id: 'grp-xray' },
+    { endpoint_id: 'ep-lobby' },
+  ]);
+
+  // Kiểm tra Đặt lịch POST /schedules + POST /schedules/{id}/activate với timezone Asia/Ho_Chi_Minh
+  const scheduleAttempt = scheduleHelper.preparePatrolAttempt({
+    draft: {
+      mapId: SAMPLE_MAP.mapId,
+      robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f',
+      checkpointCount: 3,
+      checkpoints: [
+        { key: '1', targetType: 'endpoint', endpointId: 'ep-er', endpointGroupId: '' },
+        { key: '2', targetType: 'endpoint', endpointId: 'ep-xray-1', endpointGroupId: '' },
+        { key: '3', targetType: 'endpoint', endpointId: 'ep-lobby', endpointGroupId: '' },
+      ],
+      repeatCount: 2,
+      maxSpeedMps: 0.25,
+      priority: 6,
+      timing: 'CRON',
+      startsAtIso: '2026-12-04T00:00:00Z',
+      intervalSec: 3600,
+      cronExpression: '0 0 7 * * *',
+      timezone: 'Asia/Ho_Chi_Minh',
+      scheduleName: 'Tuần tra sáng Khoa 1',
+    },
+    workflowId: wfUuid3,
+  });
+
+  assert.equal(scheduleAttempt.kind, 'schedule');
+  assert.equal(scheduleAttempt.body.timezone, 'Asia/Ho_Chi_Minh');
+  assert.equal(scheduleAttempt.body.priority, 6);
+  assert.equal(scheduleAttempt.body.robotId, '0e3f1083-2546-4f45-8004-5eda5cb75a6f');
+  assert.equal(scheduleAttempt.body.inputTemplateJson.patrol_repeat_count, 2);
+
+  // Staff đặt lịch: không gửi cứng robotId để BE tự chọn phiên robot lúc chạy (ScheduleServiceImpl.java:271)
+  const staffScheduleAttempt = scheduleHelper.preparePatrolAttempt({
+    draft: {
+      mapId: SAMPLE_MAP.mapId,
+      robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f',
+      checkpointCount: 3,
+      checkpoints: [
+        { key: '1', targetType: 'endpoint', endpointId: 'ep-er', endpointGroupId: '' },
+        { key: '2', targetType: 'endpoint', endpointId: 'ep-xray-1', endpointGroupId: '' },
+        { key: '3', targetType: 'endpoint', endpointId: 'ep-lobby', endpointGroupId: '' },
+      ],
+      repeatCount: 1,
+      maxSpeedMps: 0.25,
+      priority: 5,
+      timing: 'ONCE',
+      startsAtIso: '2026-12-04T00:00:00Z',
+      intervalSec: 3600,
+      cronExpression: '0 0 7 * * *',
+      timezone: 'Asia/Ho_Chi_Minh',
+    },
+    workflowId: wfUuid3,
+    actorRole: 'STAFF',
+  });
+  assert.equal(staffScheduleAttempt.kind, 'schedule');
+  assert.equal('robotId' in staffScheduleAttempt.body, false);
+
+  let activatedId = null;
+  const schOutcome = await scheduleHelper.continuePatrolSubmission(scheduleAttempt, {
+    async findJobByKey() {
+      return null;
+    },
+    async createJob() {
+      throw new Error('unexpected');
+    },
+    async getScheduleById() {
+      throw new Error('unexpected');
+    },
+    async findScheduleByCode() {
+      return null;
+    },
+    async createSchedule(body) {
+      return {
+        scheduleId: 'sch-new-01',
+        workflowId: body.workflowId,
+        scheduleCode: body.scheduleCode,
+        scheduleName: body.scheduleName,
+        scheduleType: body.scheduleType,
+        timezone: body.timezone,
+        status: 'PAUSED',
+      };
+    },
+    async activateSchedule(id) {
+      activatedId = id;
+      return {
+        scheduleId: id,
+        workflowId: wfUuid3,
+        scheduleCode: scheduleAttempt.code,
+        scheduleName: 'Tuần tra sáng Khoa 1',
+        scheduleType: 'CRON',
+        timezone: 'Asia/Ho_Chi_Minh',
+        status: 'ACTIVE',
+      };
+    },
+  });
+  assert.equal(schOutcome.kind, 'schedule');
+  assert.equal(activatedId, 'sch-new-01');
+  assert.equal(schOutcome.schedule.status, 'ACTIVE');
+
+  // Máy chủ từ chối quyền thì không đổi lệnh tuần tra thành lịch ONCE để né kiểm soát quyền.
+  let fallbackScheduleCalls = 0;
+  await assert.rejects(() => scheduleHelper.continuePatrolSubmission(nowAttempt, {
+    async findJobByKey() {
+      const e = new Error('Forbidden');
+      e.status = 403;
+      throw e;
+    },
+    async createJob() {
+      throw new Error('Không được gọi khi tra cứu trả 403.');
+    },
+    async getScheduleById() {
+      throw new Error('Không được đổi job thành lịch ONCE.');
+    },
+    async findScheduleByCode() {
+      throw new Error('Không được đổi job thành lịch ONCE.');
+    },
+    async createSchedule() {
+      fallbackScheduleCalls += 1;
+      throw new Error('Không được đổi job thành lịch ONCE.');
+    },
+    async activateSchedule() {
+      throw new Error('Không được đổi job thành lịch ONCE.');
+    },
+  }), (error) => error.status === 403);
+  assert.equal(fallbackScheduleCalls, 0);
+});
+
+test('8. Staff chỉ chọn workflow tuần tra của Admin (patrol_definition & fixed WF_PATROL_*), giữ patrol_repeat_count=0 và không gửi robotId khi Staff đặt lịch', () => {
+  const wfFixedId = '79b00965-df7f-4e10-b5c6-ebe7ebe3f72e';
+  const catalog = patrolHelper.buildStaffPatrolCheckpointCatalog({
+    activeMap: SAMPLE_MAP,
+    endpoints: SAMPLE_ENDPOINTS.map((e) => ({ ...e, accessible: true })),
+    rooms: SAMPLE_ROOMS,
+    endpointGroups: [
+      {
+        endpointGroupId: 'grp-xray',
+        mapId: SAMPLE_MAP.mapId,
+        groupCode: 'GRP_XRAY',
+        groupName: 'Nhóm X-Quang',
+        roomId: 'room-xray',
+        active: true,
+      },
+    ],
+    groupMembers: [
+      {
+        endpointGroupId: 'grp-xray',
+        mapId: SAMPLE_MAP.mapId,
+        endpointId: 'ep-xray-1',
+        sequenceNo: 1,
+        active: true,
+      },
+      {
+        endpointGroupId: 'grp-xray',
+        mapId: SAMPLE_MAP.mapId,
+        endpointId: 'ep-xray-2',
+        sequenceNo: 2,
+        active: true,
+      },
+    ],
+  });
+
+  const adminFlows = patrolHelper.buildAdminPatrolFlowCatalog({
+    activeMap: SAMPLE_MAP,
+    publishedWorkflows: [
+      {
+        workflowId: wfFixedId,
+        workflowCode: 'WF_PATROL_V2_CONT',
+        workflowName: 'Tuần tra liên tục Cấp cứu - XQuang',
+        serviceType: 'PATROL',
+        status: 'PUBLISHED',
+      },
+    ],
+    workflowDetailsById: {
+      [wfFixedId]: {
+        workflow: {
+          workflowId: wfFixedId,
+          workflowCode: 'WF_PATROL_V2_CONT',
+          workflowName: 'Tuần tra liên tục Cấp cứu - XQuang',
+          serviceType: 'PATROL',
+          status: 'PUBLISHED',
+          acceptsNewJobs: true,
+          inputSchemaJson: {
+            type: 'object',
+            properties: {
+              map_id: { type: 'string' },
+              patrol_repeat_count: { type: 'integer' },
+            },
+          },
+          inputUiJson: {
+            patrol_definition: {
+              mapId: SAMPLE_MAP.mapId,
+              repeatCount: 0,
+              maxSpeedMps: 0.25,
+              checkpoints: [
+                { endpointId: 'ep-er' },
+                { endpointGroupId: 'grp-xray' },
+              ],
+            },
+          },
+        },
+        steps: [
+          {
+            stepId: 'st-1',
+            sequenceNo: 1,
+            stepTypeCode: 'MOVE',
+            paramsJson: { max_speed_mps: 0.25 },
+            enabled: true,
+          },
+        ],
+      },
+    },
+    schedules: [],
+    checkpointCatalog: catalog,
+    endpoints: SAMPLE_ENDPOINTS.map((e) => ({ ...e, accessible: true })),
+  });
+
+  assert.equal(adminFlows.length, 1);
+  assert.equal(adminFlows[0].repeatCountSetting, 0);
+  assert.equal(adminFlows[0].acceptsCheckpointsInput, false);
+  assert.equal(adminFlows[0].checkpointCount, 2);
+
+  // Chưa chọn workflow Admin -> báo lỗi rõ ràng
+  const missingFlowErrors = scheduleHelper.validateStaffAdminFlowSelection({
+    adminFlow: null,
+    mapId: SAMPLE_MAP.mapId,
+    robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f',
+    priority: 5,
+    timing: 'NOW',
+    startsAtIso: '2026-12-04T09:00:00Z',
+    intervalSec: 3600,
+    cronExpression: '0 0 7 * * *',
+    timezone: 'Asia/Ho_Chi_Minh',
+    maps: [SAMPLE_MAP],
+    robots: [{ robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f', status: 'IDLE' }],
+  });
+  assert.equal(missingFlowErrors.length > 0, true);
+
+  // Hợp lệ khi đã chọn workflow Admin
+  const validErrors = scheduleHelper.validateStaffAdminFlowSelection({
+    adminFlow: adminFlows[0],
+    mapId: SAMPLE_MAP.mapId,
+    robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f',
+    priority: 7,
+    timing: 'ONCE',
+    startsAtIso: '2099-12-04T09:00:00Z',
+    intervalSec: 3600,
+    cronExpression: '0 0 7 * * *',
+    timezone: 'Asia/Ho_Chi_Minh',
+    maps: [SAMPLE_MAP],
+    robots: [{ robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f', status: 'IDLE' }],
+    nowMs: Date.parse('2026-12-04T08:00:00Z'),
+  });
+  assert.deepEqual(validErrors, []);
+
+  // Chạy ngay fixed workflow Admin: chỉ gửi map_id + patrol_repeat_count=0
+  const fixedNowAttempt = scheduleHelper.prepareAdminFlowPatrolAttempt({
+    adminFlow: adminFlows[0],
+    mapId: SAMPLE_MAP.mapId,
+    robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f',
+    priority: 7,
+    timing: 'NOW',
+    startsAtIso: '2099-12-04T09:00:00Z',
+    intervalSec: 3600,
+    cronExpression: '0 0 7 * * *',
+    timezone: 'Asia/Ho_Chi_Minh',
+    navigationSessionId: '00000000-0000-4000-8000-000000000099',
+    actorRole: 'STAFF',
+  });
+  assert.equal(fixedNowAttempt.kind, 'job');
+  assert.deepEqual(fixedNowAttempt.body.inputs, {
+    map_id: SAMPLE_MAP.mapId,
+    patrol_repeat_count: 0,
+  });
+  assert.equal(fixedNowAttempt.body.priority, 7);
+
+  // Staff đặt lịch fixed workflow Admin: inputTemplateJson={}, timezone=Asia/Ho_Chi_Minh, không gửi robotId
+  const fixedStaffSchedule = scheduleHelper.prepareAdminFlowPatrolAttempt({
+    adminFlow: adminFlows[0],
+    mapId: SAMPLE_MAP.mapId,
+    robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f',
+    priority: 6,
+    timing: 'ONCE',
+    startsAtIso: '2099-12-04T09:00:00Z',
+    intervalSec: 3600,
+    cronExpression: '0 0 7 * * *',
+    timezone: 'Asia/Ho_Chi_Minh',
+    actorRole: 'STAFF',
+  });
+  assert.equal(fixedStaffSchedule.kind, 'schedule');
+  assert.equal('robotId' in fixedStaffSchedule.body, false);
+  assert.equal(fixedStaffSchedule.body.timezone, 'Asia/Ho_Chi_Minh');
+  assert.deepEqual(fixedStaffSchedule.body.inputTemplateJson, {});
+
+  // Admin đặt lịch template-backed flow đã khóa sẵn tuyến -> vẫn giữ checkpoints + robotId
+  const adminLockedSchedule = scheduleHelper.prepareAdminFlowPatrolAttempt({
+    adminFlow: {
+      ...adminFlows[0],
+      acceptsCheckpointsInput: true,
+    },
+    mapId: SAMPLE_MAP.mapId,
+    robotId: '0e3f1083-2546-4f45-8004-5eda5cb75a6f',
+    priority: 8,
+    timing: 'CRON',
+    startsAtIso: '2099-12-04T09:00:00Z',
+    intervalSec: 3600,
+    cronExpression: '0 0 7 * * *',
+    timezone: 'Asia/Ho_Chi_Minh',
+    actorRole: 'ADMIN',
+  });
+  assert.equal(adminLockedSchedule.kind, 'schedule');
+  assert.equal(adminLockedSchedule.body.robotId, '0e3f1083-2546-4f45-8004-5eda5cb75a6f');
+  assert.equal(adminLockedSchedule.body.inputTemplateJson.patrol_repeat_count, 0);
+  assert.deepEqual(adminLockedSchedule.body.inputTemplateJson.checkpoints, [
+    { endpoint_id: 'ep-er' },
+    { endpoint_group_id: 'grp-xray' },
+  ]);
+});
+
+test('Staff hẹn các kiểu lịch trên tuyến đã xuất bản khi chưa có robot', () => {
+  const flow = {
+    workflowId: '79b00965-df7f-4e10-b5c6-ebe7ebe3f72e',
+    flowName: 'Tuần tra khoa',
+    mapId: SAMPLE_MAP.mapId,
+    checkpointCount: 1,
+    repeatCountSetting: 0,
+    lockedRounds: 1,
+    lockedSpeedMps: 0.25,
+    fixedCheckpoints: [{ targetMode: 'ENDPOINT', endpointId: 'door', primaryEndpointId: 'door' }],
+  };
+  const base = {
+    adminFlow: flow, mapId: flow.mapId, maps: [SAMPLE_MAP], robots: [], robotId: '',
+    actorRole: 'STAFF', priority: 0, startsAtIso: '2030-01-31T22:30:00.000Z',
+    intervalSec: 300, cronExpression: scheduleHelper.dailyPatrolCron('06:45'),
+    timezone: 'Asia/Ho_Chi_Minh', nowMs: Date.UTC(2026, 0, 1),
+  };
+  assert.ok(scheduleHelper.validateStaffAdminFlowSelection({ ...base, timing: 'NOW' }).some(e => e.includes('robot')));
+  for (const timing of ['ONCE', 'INTERVAL', 'CRON']) {
+    const draft = { ...base, timing };
+    assert.deepEqual(scheduleHelper.validateStaffAdminFlowSelection(draft), []);
+    const attempt = scheduleHelper.prepareAdminFlowPatrolAttempt(draft);
+    assert.equal(attempt.body.workflowId, flow.workflowId);
+    assert.equal(attempt.body.priority, 0);
+    assert.equal(attempt.body.scheduleType, timing);
+    assert.equal(attempt.body.timezone, 'Asia/Ho_Chi_Minh');
+    assert.equal(attempt.body.startsAt, base.startsAtIso);
+    assert.equal(attempt.body.intervalSec, timing === 'INTERVAL' ? 300 : undefined);
+    assert.equal(attempt.body.cronExpression, timing === 'CRON' ? '0 45 6 * * *' : undefined);
+    assert.equal('robotId' in attempt.body, false);
+    assert.equal('navigationSessionId' in attempt.body, false);
+    assert.deepEqual(attempt.body.inputTemplateJson, {});
+    scheduleHelper.checkStaffPatrolRetry(attempt, [flow], flow.mapId);
+    assert.throws(() => scheduleHelper.checkStaffPatrolRetry(attempt, [], flow.mapId));
+    assert.throws(() => scheduleHelper.checkStaffPatrolRetry({
+      ...attempt, body: { ...attempt.body, inputTemplateJson: { checkpoints: ['other'] } },
+    }, [flow], flow.mapId));
+  }
+});
+
+test('Giờ Việt Nam trên màn hình và thời điểm gửi lên máy chủ khớp nhau', () => {
+  const date = new Date('2030-01-31T22:30:00.000Z');
+  assert.equal(scheduleHelper.formatPatrolStart(date), '01/02/2030 05:30');
+  assert.equal(scheduleHelper.parsePatrolStart('01/02/2030 05:30'), date.toISOString());
+  assert.equal(scheduleHelper.parsePatrolStart('29/02/2028 00:00'), '2028-02-28T17:00:00.000Z');
+  for (const invalid of ['31/02/2030 07:00', '01/01/2030 24:00', '01/01/2030 08:60', '']) {
+    assert.equal(scheduleHelper.parsePatrolStart(invalid), '');
+  }
+  assert.equal(scheduleHelper.dailyPatrolCron('23:59'), '0 59 23 * * *');
+  assert.equal(scheduleHelper.dailyPatrolCron('24:00'), '');
+  assert.equal(scheduleHelper.dailyPatrolCron('07:75'), '');
+  assert.equal(scheduleHelper.formatScheduleRecurrenceVi({scheduleType: 'CRON', cronExpression: '0 45 6 * * *'}), 'Hằng ngày lúc 06:45');
+});
+
+test('Tuyến Admin ghé đúng cửa ngay cả khi cửa đó cũng là điểm chính của nhóm', () => {
+  const endpoint = SAMPLE_ENDPOINTS.find((ep) => ep.endpointId === 'ep-xray-1');
+  const group = { targetMode: 'ENDPOINT_GROUP', endpointGroupId: 'grp-xray', primaryEndpointId: endpoint.endpointId };
+  const summary = { workflowId: 'wf', workflowName: 'Tuần tra', serviceType: 'PATROL' };
+  const workflow = {
+    ...summary, status: 'PUBLISHED', acceptsNewJobs: true,
+    defaultInputsJson: { map_id: SAMPLE_MAP.mapId, checkpoints: [{ endpoint_id: endpoint.endpointId }, { endpoint_group_id: 'grp-xray' }] },
+    inputSchemaJson: { properties: { checkpoints: {} } },
+  };
+  const [flow] = patrolHelper.buildAdminPatrolFlowCatalog({
+    activeMap: SAMPLE_MAP, publishedWorkflows: [summary],
+    workflowDetailsById: { wf: { workflow, steps: [] } },
+    checkpointCatalog: [group], endpoints: [endpoint],
+  });
+  assert.deepEqual(flow.fixedCheckpoints.map(cp => cp.targetMode), ['ENDPOINT', 'ENDPOINT_GROUP']);
+  assert.equal(flow.fixedCheckpoints[0].endpointId, endpoint.endpointId);
 });

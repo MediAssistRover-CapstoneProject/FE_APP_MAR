@@ -88,7 +88,7 @@ export const robotApi = {
     return apiClient.get<RobotBatteryResponse>(ENDPOINTS.ROBOTS.BATTERY(id));
   },
 
-  // Chính sách pin tự động (<=10% hủy hàng đợi & quay về trạm sạc) (GET /robots/{id}/battery-policy)
+  // Chính sách pin: cảnh báo <=10%, tự quay về khi <=5% nếu telemetry và điều kiện an toàn hợp lệ.
   async getRobotBatteryPolicy(id: string): Promise<RobotBatteryPolicyStatus> {
     return apiClient.get<RobotBatteryPolicyStatus>(ENDPOINTS.ROBOTS.BATTERY_POLICY(id));
   },

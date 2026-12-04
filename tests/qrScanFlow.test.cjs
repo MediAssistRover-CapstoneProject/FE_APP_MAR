@@ -12,7 +12,13 @@ function loadTs(relPath) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const mod = { exports: {} };
-  new Function('module', 'exports', 'require', js)(mod, mod.exports, require);
+  const safeRequire = (specifier) => {
+    if (specifier === '../../api/userMessage') {
+      return { userMessage: (_value, fallback) => fallback };
+    }
+    return require(specifier);
+  };
+  new Function('module', 'exports', 'require', js)(mod, mod.exports, safeRequire);
   return mod.exports;
 }
 

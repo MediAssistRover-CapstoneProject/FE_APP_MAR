@@ -20,6 +20,7 @@ import {
   XCircle,
 } from 'lucide-react-native';
 import { Colors, Spacing, BorderRadius, Shadows } from '../../constants/theme';
+import { userMessage } from '../../api/userMessage';
 import { AlertResponse, IncidentResponse } from '../../api/types';
 import { useAuthStore } from '../../store/useAuthStore';
 import {
@@ -103,25 +104,14 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
       : 'OPEN');
 
   const dataJson = alertItem?.dataJson || {};
-  const metrics = dataJson?.metrics || {};
   const confidencePct =
     typeof dataJson?.confidence === 'number'
       ? `${(dataJson.confidence * 100).toFixed(1)}%`
-      : typeof metrics?.confidence === 'number'
-      ? `${(metrics.confidence * 100).toFixed(1)}%`
+      : typeof dataJson?.metrics?.confidence === 'number'
+      ? `${(dataJson.metrics.confidence * 100).toFixed(1)}%`
       : null;
-  const algorithmName =
-    dataJson?.algorithm ||
-    metrics?.algorithm ||
-    (isGestureSos ? 'gesture_sos_v1' : 'lower_body_rules_v1');
-  const detectionMode = metrics?.detection_mode || (isGestureSos ? 'gesture_sos' : 'lower_body');
-  const reasonCode =
-    metrics?.reason ||
-    (isGestureSos ? 'GESTURE_SOS_DETECTED' : 'RAPID_SUPPORT_LOSS_AND_PERSISTENT_LEG_COLLAPSE');
-  const displayRobot = dataJson?.robot_code
-    ? `Robot ${dataJson.robot_code}`
-    : robotName;
-  const displayLocation = dataJson?.map_name || location;
+  const displayRobot = userMessage(robotName, 'Robot');
+  const displayLocation = userMessage(dataJson?.map_name || location, 'Khu vực bệnh viện');
 
   const eventTimeStr = alertItem?.createdAt
     ? new Date(alertItem.createdAt).toLocaleTimeString('vi-VN', {
@@ -136,26 +126,27 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
       id: 1,
       icon: '📷',
       title: isGestureSos
-        ? `AI Vision (${algorithmName}) phát hiện tín hiệu SOS tự động${confidencePct ? ` — độ tin cậy ${confidencePct}` : ''}`
-        : `AI Vision (${algorithmName}) phát hiện nghi té ngã${confidencePct ? ` — độ tin cậy ${confidencePct}` : ' — đã xác thực bởi AI'}`,
+        ? `AI phát hiện cử chỉ SOS${confidencePct ? ` · Độ tin cậy ${confidencePct}` : ''}`
+        : `AI phát hiện dấu hiệu nghi té ngã${confidencePct ? ` · Độ tin cậy ${confidencePct}` : ''}`,
       time: eventTimeStr,
       statusDot: '#EF4444',
     },
     {
       id: 2,
       icon: '🔎',
-      title: `Chế độ: ${detectionMode} · Mã sự kiện: ${reasonCode}`,
+      title: 'Hệ thống đã ghi nhận sự kiện cần nhân viên xác minh.',
       time: eventTimeStr,
       statusDot: '#F59E0B',
     },
     {
       id: 3,
       icon: '📄',
-      title:
-        alertItem?.message ||
-        (isGestureSos
+      title: userMessage(
+        alertItem?.message,
+        isGestureSos
           ? `CẢNH BÁO AI: ${displayRobot} tại '${displayLocation}' phát hiện cử chỉ cầu cứu SOS.`
-          : `CẢNH BÁO AI: ${displayRobot} tại '${displayLocation}' phát hiện người có dấu hiệu té ngã.`),
+          : `CẢNH BÁO AI: ${displayRobot} tại '${displayLocation}' phát hiện người có dấu hiệu té ngã.`
+      ),
       time: eventTimeStr,
       statusDot: '#10B981',
     },
@@ -252,7 +243,7 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
               </View>
               <View style={styles.aiHeaderRight}>
                 <View style={styles.greenDot} />
-                <Text style={styles.aiStatusText}>Đối tượng #{dataJson?.person_id || 1}</Text>
+                <Text style={styles.aiStatusText}>Đối tượng cần xác minh</Text>
               </View>
             </View>
 
@@ -261,8 +252,8 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
               <View style={styles.boundingBox}>
                 <View style={styles.boundingTag}>
                   <Text style={styles.boundingTagText}>
-                    {isGestureSos ? 'GESTURE SOS' : 'TÉ NGÃ'}
-                    {confidencePct ? ` · ${confidencePct}` : ' · AI VISION'}
+                    {isGestureSos ? 'CỬ CHỈ CẦU CỨU' : 'DẤU HIỆU TÉ NGÃ'}
+                    {confidencePct ? ` · ${confidencePct}` : ''}
                   </Text>
                 </View>
 
@@ -273,32 +264,30 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
               </View>
 
               <View style={styles.recTag}>
-                <Text style={styles.recText}>MODE: {detectionMode.toUpperCase()} ●</Text>
+                <Text style={styles.recText}>ĐANG XEM ●</Text>
               </View>
             </View>
 
             {/* AI Metrics Row */}
             <View style={styles.metricsRow}>
               <View style={styles.metricCol}>
-                <Text style={styles.metricLabel}>NGUỒN / THUẬT TOÁN</Text>
+                <Text style={styles.metricLabel}>PHÂN TÍCH</Text>
                 <Text style={styles.metricVal} numberOfLines={1}>
-                  {dataJson?.source || algorithmName}
+                  Hình ảnh
                 </Text>
               </View>
               <View style={styles.metricDivider} />
               <View style={styles.metricCol}>
-                <Text style={styles.metricLabel}>PHÂN LOẠI</Text>
+                <Text style={styles.metricLabel}>TRẠNG THÁI</Text>
                 <Text style={styles.metricVal} numberOfLines={1}>
-                  {dataJson?.detection_kind || (metrics?.visible_legs ?? '--')}
+                  Chờ xác minh
                 </Text>
               </View>
               <View style={styles.metricDivider} />
               <View style={styles.metricCol}>
-                <Text style={styles.metricLabel}>VỊ TRÍ RGB-D</Text>
+                <Text style={styles.metricLabel}>KHU VỰC</Text>
                 <Text style={styles.metricVal} numberOfLines={1}>
-                  {dataJson?.patient_location_status ||
-                    dataJson?.location_basis ||
-                    (metrics?.support_ratio ?? '--')}
+                  {displayLocation}
                 </Text>
               </View>
             </View>

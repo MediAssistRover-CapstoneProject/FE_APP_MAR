@@ -33,6 +33,8 @@ import {
   RobotDto,
   ZoneDto,
 } from '../../api/types';
+import { userMessage } from '../../api/userMessage';
+import { formatJobStatusVi } from '../../screens/main/deliveryQueueHelper';
 import { robotApi } from '../../api/modules/robot.api';
 import { MapPlanPoint, MapRobotPose } from './BackendHospitalMap';
 import {
@@ -83,17 +85,17 @@ function translateCameraError(error: any): string {
       'Robot đang bận phiên đàm thoại SOS khẩn cấp.',
     MEDIA_DISABLED: 'Máy chủ chưa bật dịch vụ camera trực tiếp.',
     MEDIA_DEVICE_NOT_CONNECTED:
-      'Robot hiện chưa kết nối dịch vụ camera trực tiếp (WebRTC) hoặc đang ngoại tuyến.',
+      'Chưa nhận được tín hiệu camera từ robot.',
     ROBOT_MEDIA_SESSION_ALREADY_OPEN:
       'Robot đang có phiên camera khác trên hệ thống. Đang đồng bộ lại phiên...',
-    MEDIA_SERVER_UNAVAILABLE: 'Chưa kết nối được máy chủ LiveKit camera.',
+    MEDIA_SERVER_UNAVAILABLE: 'Chưa kết nối được dịch vụ camera.',
     MEDIA_CONFIGURATION_INVALID: 'Cấu hình dịch vụ camera trên máy chủ chưa đầy đủ.',
-    MEDIA_EXTERNAL_WSS_ORIGIN_REQUIRED: 'Máy chủ chưa cấu hình địa chỉ WSS camera bảo mật.',
+    MEDIA_EXTERNAL_WSS_ORIGIN_REQUIRED: 'Kết nối bảo mật tới camera chưa sẵn sàng.',
   };
   for (const [key, msg] of Object.entries(map)) {
     if (upper === key || upper.includes(key)) return msg;
   }
-  return error?.message || 'Chưa kết nối được camera. Hệ thống sẽ tự thử lại.';
+  return userMessage(error, 'Chưa kết nối được camera. Hãy thử lại.');
 }
 
 export const BackendRobotMonitorModal: React.FC<Props> = ({
@@ -176,7 +178,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
     const initWebRtcCamera = async () => {
       if (!robot?.robotId) {
         setCallStatus('ERROR');
-        setErrorMsg('Không xác định được ID của Robot');
+        setErrorMsg('Chưa xác định được robot.');
         return;
       }
 
@@ -237,7 +239,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
               String(createErr?.message || '').includes('ROBOT_MEDIA_SESSION_ALREADY_OPEN')
             ) {
               setCallStatus('ERROR');
-              setErrorMsg('Robot đang bận truyền media (phiên khác đang diễn ra). Vui lòng thử lại sau.');
+              setErrorMsg('Camera đang được sử dụng. Vui lòng thử lại sau.');
               setIsNegotiating(false);
               return null;
             }
@@ -287,7 +289,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
 
         if (!isMounted) return;
         if (!creds?.url || !creds?.token || !activeSession?.sessionId) {
-          throw new Error('Máy chủ không cấp được vé kết nối WebRTC LiveKit.');
+          throw new Error('Máy chủ chưa cho phép kết nối camera.');
         }
 
         setSessionCredentials({
@@ -371,10 +373,10 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
             setMqttPreviewMessage(
               preview.capturedAt
                 ? `Ảnh camera từ phiên quét lúc ${new Date(preview.capturedAt).toLocaleTimeString('vi-VN')}`
-                : `Đang nhận ảnh camera từ Robot (Job ${targetJobId.slice(0, 8)})`
+                : 'Đang nhận ảnh từ camera robot'
             );
           } else if (preview.status === 204) {
-            setMqttPreviewMessage('Chưa có ảnh camera MQTT mới hoặc phiên quét đã dừng quá 10 giây.');
+            setMqttPreviewMessage('Chưa nhận được ảnh mới từ robot.');
           }
         } else {
           setMqttPreviewMessage('Chưa có phiên quét bản đồ đang chạy trên Robot.');
@@ -405,7 +407,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
       switch (msg.type) {
         case 'status':
           setCallStatus(msg.status as CallStatus);
-          if (msg.error) setErrorMsg(msg.error);
+          if (msg.error) setErrorMsg(translateCameraError({ message: msg.error }));
           break;
         case 'mic':
           setMicEnabled(!!msg.enabled);
@@ -501,7 +503,6 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
 
   const htmlContent = useMemo(() => {
     return buildMediaCallHtml({
-      baseUrl,
       livekitUrl: sessionCredentials?.url,
       livekitToken: sessionCredentials?.token,
       robotId: robot?.robotId,
@@ -512,9 +513,9 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
 
   const effectiveStatusLabel =
     isWebRtcLive
-      ? '🟢 Trực tiếp (WebRTC)'
+      ? 'Trực tiếp'
       : hasMqttFallbackFrame
-        ? '🟢 Ảnh trực tiếp (MQTT)'
+        ? 'Ảnh mới nhất'
         : statusLabel(callStatus);
 
   const effectiveStatusColor =
@@ -533,14 +534,17 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                   <Animated.View style={[styles.liveIndicator, { opacity: pulseAnim }]} />
                 )}
                 <Text style={styles.title} numberOfLines={1}>
-                  {robot?.robotName && robot.robotName !== 'string'
-                    ? robot.robotName
-                    : robot?.robotCode || 'Robot AMR'}
+                  {userMessage(
+                    robot?.robotName && robot.robotName !== 'string'
+                      ? robot.robotName
+                      : robot?.robotCode,
+                    'Robot AMR'
+                  )}
                 </Text>
               </View>
               <Text style={styles.subtitle} numberOfLines={1}>
                 {robot
-                  ? `${robot.robotCode} · ${robot.status} · Chế độ ${sessionMode}`
+                  ? 'Theo dõi robot'
                   : 'Kết nối Camera Robot'}
               </Text>
             </View>
@@ -571,7 +575,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
               )}
             </View>
             <View style={styles.statCard}>
-              <Text style={styles.statLabel}>TỌA ĐỘ NAV2</Text>
+              <Text style={styles.statLabel}>TỌA ĐỘ (m)</Text>
               <Text style={styles.statValue} numberOfLines={1}>
                 {validPose
                   ? `${validPose.xM.toFixed(2)}, ${validPose.yM.toFixed(2)}`
@@ -594,7 +598,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
             <View style={styles.cameraHeaderRow}>
               <View style={styles.cameraHeaderLeft}>
                 <Video size={16} color="#38BDF8" />
-                <Text style={styles.cameraHeaderTitle}>Camera & Đàm thoại Robot</Text>
+                <Text style={styles.cameraHeaderTitle}>Camera robot</Text>
               </View>
               <View style={[styles.liveStatusTag, { backgroundColor: effectiveStatusColor }]}>
                 <Text style={styles.liveStatusText}>{effectiveStatusLabel}</Text>
@@ -618,7 +622,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                     cameraTab === 'webrtc' && styles.sourceTabTextActive,
                   ]}
                 >
-                  WebRTC LiveKit
+                  Trực tiếp
                 </Text>
               </TouchableOpacity>
 
@@ -637,7 +641,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                     cameraTab === 'mqtt_preview' && styles.sourceTabTextActive,
                   ]}
                 >
-                  Ảnh Quét Map (MQTT)
+                  Ảnh bản đồ
                 </Text>
               </TouchableOpacity>
 
@@ -656,7 +660,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                     cameraTab === 'pi_lan' && styles.sourceTabTextActive,
                   ]}
                 >
-                  Stream Pi (LAN)
+                  Mạng nội bộ
                 </Text>
               </TouchableOpacity>
             </View>
@@ -687,7 +691,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                 ) : (
                   <View style={styles.connectingOverlay}>
                     <Camera size={32} color="#38BDF8" />
-                    <Text style={styles.connectingText}>Camera phiên quét bản đồ (MQTT)</Text>
+                    <Text style={styles.connectingText}>Ảnh quét bản đồ</Text>
                     <Text style={styles.connectingSubText}>{mqttPreviewMessage}</Text>
                   </View>
                 )}
@@ -711,7 +715,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                     onError={(e: any) => {
                       if (e?.nativeEvent?.code === -999) return;
                       setCallStatus('ERROR');
-                      setErrorMsg(e.nativeEvent.description || 'Lỗi kết nối WebRTC');
+                      setErrorMsg('Chưa thể mở camera. Hãy thử kết nối lại.');
                     }}
                   />
                 )}
@@ -726,7 +730,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                     />
                     <View style={styles.mqttTimestampBadge}>
                       <Text style={styles.mqttTimestampText}>
-                        {mqttPreviewMessage} (Dự phòng MQTT)
+                        {mqttPreviewMessage}
                       </Text>
                     </View>
                   </View>
@@ -746,7 +750,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                       </Text>
                       <Text style={styles.connectingSubText}>
                         {isNegotiating
-                          ? 'Đang xác thực /observer-token & chờ camera robot...'
+                          ? 'Đang chờ robot truyền hình ảnh…'
                           : 'Đang kết nối luồng video trực tiếp từ Robot...'}
                       </Text>
                     </View>
@@ -758,7 +762,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                     <WifiOff size={36} color="#EF4444" />
                     <Text style={styles.errorTitle}>Chưa nhận được tín hiệu Camera</Text>
                     <Text style={styles.errorMsg} numberOfLines={3}>
-                      {errorMsg || 'Không thể kết nối LiveKit tới Robot'}
+                      {errorMsg || 'Không thể kết nối với camera robot.'}
                     </Text>
                     <View style={{ flexDirection: 'row', gap: 8, marginTop: 6 }}>
                       <TouchableOpacity style={styles.retryBtn} onPress={handleReloadCall}>
@@ -770,7 +774,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                         onPress={() => setCameraTab('pi_lan')}
                       >
                         <Radio size={14} color="#FFFFFF" />
-                        <Text style={styles.retryBtnText}>Stream LAN</Text>
+                        <Text style={styles.retryBtnText}>Mạng nội bộ</Text>
                       </TouchableOpacity>
                     </View>
                   </View>
@@ -802,10 +806,10 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
             <View style={styles.jobCard}>
               <Text style={styles.jobTitle}>NHIỆM VỤ ĐANG THỰC HIỆN</Text>
               <Text style={styles.jobText}>
-                {activeJob.jobCode} · {activeJob.status}
+                {formatJobStatusVi(activeJob.status).label}
               </Text>
               <Text style={styles.jobSubText}>
-                Ưu tiên {activeJob.priority} · Job ID: {activeJob.jobId}
+                Mức ưu tiên {activeJob.priority}
               </Text>
             </View>
           )}

@@ -17,6 +17,7 @@ import { Colors, Spacing, BorderRadius, Shadows } from '../../constants/theme';
 import { StaffHeader } from '../../components/common/StaffHeader';
 import { incidentApi } from '../../api/modules/incident.api';
 import { alertApi } from '../../api/modules/alert.api';
+import { userMessage } from '../../api/userMessage';
 import { IncidentResponse } from '../../api/types';
 
 export const IncidentScreen: React.FC = () => {
@@ -63,7 +64,7 @@ export const IncidentScreen: React.FC = () => {
       );
       setIncidents(merged);
     } catch (err: any) {
-      setLoadError(err?.message || 'Không thể tải sự cố từ Backend.');
+      setLoadError(userMessage(err, 'Không thể tải sự cố. Vui lòng thử lại.'));
       setIncidents([]);
     } finally {
       setIsLoading(false);
@@ -151,15 +152,20 @@ export const IncidentScreen: React.FC = () => {
             const isHigh =
               incident.severity === 'CRITICAL' || incident.incidentType === 'SUSPECTED_FALL';
             const isResolved = ['RESOLVED', 'CLOSED', 'FALSE_ALARM'].includes(incident.status);
+            const statusLabel = isResolved
+              ? 'Đã xử lý'
+              : incident.status === 'IN_PROGRESS'
+              ? 'Đang xử lý'
+              : 'Cần xử lý';
             const time = incident.occurredAt
               ? new Date(incident.occurredAt).toLocaleString('vi-VN')
               : 'Chưa có thời gian';
             const location = incident.endpointId
-              ? `Endpoint ${incident.endpointId.slice(0, 8)}`
+              ? 'Điểm trong bệnh viện'
               : Number.isFinite(incident.xM) && Number.isFinite(incident.yM)
               ? `X ${incident.xM?.toFixed(2)} · Y ${incident.yM?.toFixed(2)}`
               : incident.mapId
-              ? `Map ${incident.mapId.slice(0, 8)}`
+              ? 'Bản đồ bệnh viện'
               : 'Chưa xác định vị trí';
 
             return (
@@ -172,9 +178,7 @@ export const IncidentScreen: React.FC = () => {
               >
                 <View style={styles.incidentCardHeader}>
                   <View style={styles.codeTag}>
-                    <Text style={styles.codeTagText}>
-                      #{incident.incidentId.slice(0, 8).toUpperCase()} · {incident.incidentType}
-                    </Text>
+                    <Text style={styles.codeTagText}>Sự cố</Text>
                   </View>
                   <View
                     style={[
@@ -193,7 +197,7 @@ export const IncidentScreen: React.FC = () => {
                         isResolved ? { color: '#059669' } : { color: '#D97706' },
                       ]}
                     >
-                      {isResolved ? `Đã đóng (${incident.status})` : `Đang mở (${incident.status})`}
+                      {statusLabel}
                     </Text>
                   </View>
                 </View>
@@ -202,7 +206,7 @@ export const IncidentScreen: React.FC = () => {
 
                 <View style={styles.metaRow}>
                   <Text style={styles.metaText}>
-                    🤖 {incident.robotId ? incident.robotId.slice(0, 8) : 'N/A'}
+                    🤖 {incident.robotId ? 'Đã gắn robot' : 'Chưa gắn robot'}
                   </Text>
                   <Text style={styles.metaDot}>•</Text>
                   <Text style={styles.metaText}>📍 {location}</Text>
@@ -210,7 +214,9 @@ export const IncidentScreen: React.FC = () => {
                   <Text style={styles.metaText}>🕒 {time}</Text>
                 </View>
 
-                <Text style={styles.incidentDesc}>{incident.description || 'Không có mô tả.'}</Text>
+                <Text style={styles.incidentDesc}>
+                  {userMessage(incident.description, 'Không có mô tả.')}
+                </Text>
               </View>
             );
           })}

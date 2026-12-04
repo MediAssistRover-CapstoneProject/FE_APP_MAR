@@ -33,6 +33,53 @@ const pollingPolicy = loadTsModule('src/api/pollingPolicy.ts');
 const sosWatchdog = loadTsModule('src/screens/main/sosAlertWatchdog.ts', {
   './sosDecision': sosDecision,
 });
+
+test('cảnh báo pin không bật popup và không ghép với phiên đàm thoại ASSIST', () => {
+  const alert = {
+    alertId: 'battery-1',
+    notificationType: 'LOW_BATTERY',
+    message: 'Pin thấp khi xử lý SOS',
+    incidentId: 'incident-1',
+    severity: 'CRITICAL',
+    status: 'OPEN',
+    dataJson: { robotId: 'robot-1' },
+  };
+  const incident = { incidentId: alert.incidentId, incidentType: 'AI_SUSPECTED_FALL', status: 'OPEN' };
+  assert.equal(sosDecision.classifyEmergencyAlertKind(alert, incident), 'OTHER');
+  assert.equal(sosWatchdog.pickNextUrgentAlertToPrompt({
+    alerts: [alert], incidents: [incident], promptedAlertIds: new Set(),
+  }), null);
+  assert.equal(sosWatchdog.findMatchingRingingAssistAlert({
+    alerts: [alert], incidents: [incident], promptedSessionIds: new Set(),
+    sessions: [{ sessionId: 'session-1', robotId: 'robot-1', incidentId: alert.incidentId, state: 'RINGING', mode: 'ASSIST' }],
+    resolveRobotId: (item) => item.dataJson.robotId,
+  }), null);
+});
+
+test('chạm ghi nhận cảnh báo pin chỉ cập nhật alert và tải lại danh sách cảnh báo', async () => {
+  const screen = fs.readFileSync(path.resolve(__dirname, '../src/screens/main/AlertScreen.tsx'), 'utf8');
+  const body = screen.match(/  const handleAcknowledgeAlert = async[\s\S]+?\r?\n  };/)?.[0];
+  assert.ok(body);
+  const { outputText } = ts.transpileModule(body, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+  });
+  const calls = [];
+  const unexpected = () => calls.push('unexpected');
+  const handler = vm.runInNewContext(outputText + '\nhandleAcknowledgeAlert', {
+    inFlightAlertIdRef: { current: null },
+    setInFlightAlertId() {},
+    isBatteryAlert: sosDecision.isBatteryAlert,
+    alertApi: { acknowledgeAlert: async (id) => calls.push('ack:' + id) },
+    incidentApi: { acknowledgeIncident: unexpected },
+    fetchAlerts: async () => calls.push('refresh alerts'),
+    fetchIncidents: unexpected,
+    handleAcceptSosCall: unexpected,
+    openViewOnlyCameraForAlert: unexpected,
+    setSelectedAlert: unexpected,
+  });
+  await handler({ alertId: 'battery-1', notificationType: 'LOW_BATTERY', incidentId: 'incident-1' });
+  assert.deepEqual(calls, ['ack:battery-1', 'refresh alerts']);
+});
 const sosContextStoreMod = loadTsModule('src/store/useSosContextStore.ts', {
   zustand: require('zustand'),
   '../screens/main/sosDecision': sosDecision,
@@ -69,6 +116,7 @@ function loadMediaCallModalModule() {
     '../../constants/theme': { Colors: { primary: '#0284C7' } },
     '../../api/client': { apiClient: { getBaseUrl: () => 'https://example.test/api/v1', getToken: () => '' } },
     '../../api/modules/mediaSession.api': { mediaSessionApi: {} },
+    '../../api/userMessage': { userMessage: (_value, fallback) => fallback },
   });
 }
 

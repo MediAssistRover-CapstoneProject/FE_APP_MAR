@@ -30,14 +30,19 @@ function readWorkspaceFile(relativePath) {
   return fs.readFileSync(path.resolve(__dirname, '..', relativePath), 'utf8');
 }
 
-const deliveryHandoff = loadTsModule('src/screens/main/deliveryHandoff.ts');
+const userMessages = loadTsModule('src/api/userMessage.ts');
+const deliveryHandoff = loadTsModule('src/screens/main/deliveryHandoff.ts', {
+  '../../api/userMessage': userMessages,
+});
 const deliveryNotifications = loadTsModule('src/screens/main/deliveryNotifications.ts', {
   './deliveryHandoff': deliveryHandoff,
+  '../../api/userMessage': userMessages,
 });
 const sosDecision = loadTsModule('src/screens/main/sosDecision.ts');
 const staffSosDuty = loadTsModule('src/screens/main/staffSosDuty.ts', {
   './deliveryNotifications': deliveryNotifications,
   './sosDecision': sosDecision,
+  '../../api/userMessage': userMessages,
 });
 
 const SOS_STAFF_ID = 'f84f0c42-ac98-4f1c-833a-d93b2e1a47fc';
@@ -69,6 +74,32 @@ const ROOM_LETAN = {
 };
 
 const ROOMS = [ROOM_SOS, ROOM_TIEMCHUNG, ROOM_LETAN];
+
+test('nút Về sạc trong Nhiệm vụ chỉ hiện với Staff SOS', () => {
+  const canReturn = staffSosDuty.canStaffSosRequestChargerReturn;
+  const staff = { accountId: SOS_STAFF_ID, role: 'STAFF', username: 'nurse' };
+  const sosProfile = { account: staff, staffProfile: { departmentCode: 'SOS' } };
+  const sosShift = { roomId: ROOM_SOS.roomId };
+
+  assert.equal(canReturn({ user: staff, staffMe: sosProfile }), true);
+  assert.equal(canReturn({
+    user: staff,
+    staffMe: { account: staff, activeShifts: [sosShift] },
+    rooms: ROOMS,
+  }), true);
+  assert.equal(canReturn({ user: staff }), false);
+  assert.equal(canReturn({ user: { ...staff, role: 'ADMIN' }, staffMe: sosProfile }), false);
+  assert.equal(canReturn({ user: { ...staff, accountId: STAFF1_ID }, staffMe: sosProfile }), false);
+  assert.equal(canReturn({
+    user: staff,
+    staffMe: { account: staff, activeShifts: [{ ...sosShift, checkedOutAt: '2026-12-04T00:00:00Z' }] },
+    rooms: ROOMS,
+  }), false);
+
+  const workspace = readWorkspaceFile('src/components/patrol/StaffPatrolWorkspace.tsx');
+  assert.match(workspace, /canReturnToCharger && trackedRobot\?\.robotId/);
+  assert.match(workspace, /if \(!canSend \|\| chargerRequestInFlight\.current\) return;[\s\S]*robotApi\.returnRobotToCharger/);
+});
 
 test('evaluateStaffSosDutyAccess allows ADMIN, active/assigned SOS-room staff, and active SOS incident responders; treats normal staff & checked-out shifts as NORMAL_STAFF', () => {
   const nowMs = Date.parse('2026-11-22T09:00:00Z');

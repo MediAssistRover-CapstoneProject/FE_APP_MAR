@@ -105,10 +105,6 @@ export class ApiClient {
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      if (typeof __DEV__ !== 'undefined' && __DEV__) {
-        console.log(`[API REQUEST] ${options.method || 'GET'} ${url}`);
-      }
-
       const response = await fetch(url, {
         ...options,
         headers,
@@ -118,11 +114,6 @@ export class ApiClient {
       clearTimeout(timeoutId);
 
       const responseData = await response.json().catch(() => null);
-
-      if (typeof __DEV__ !== 'undefined' && __DEV__) {
-        // Responses may contain access tokens, QR proofs or authorization grants.
-        console.log(`[API RESPONSE] ${response.status} ${url}`);
-      }
 
       if (
         response.status === 401 &&
@@ -161,9 +152,6 @@ export class ApiClient {
 
       // Lỗi đọc/đóng gói request trên client (ví dụ FormDataPart không đọc được bytes) hoặc lỗi mạng
       if (!err?.status) {
-        if (typeof __DEV__ !== 'undefined' && __DEV__) {
-          console.warn('[API ERROR]', endpoint, err?.message || err);
-        }
         if (
           multipart &&
           /Unsupported FormDataPart|Unsupported BodyInit|cannot be read|no such file|ENOENT/i.test(

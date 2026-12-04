@@ -30,14 +30,19 @@ function readWorkspaceFile(relativePath) {
   return fs.readFileSync(path.resolve(__dirname, '..', relativePath), 'utf8');
 }
 
-const deliveryHandoff = loadTsModule('src/screens/main/deliveryHandoff.ts');
+const userMessages = loadTsModule('src/api/userMessage.ts');
+const deliveryHandoff = loadTsModule('src/screens/main/deliveryHandoff.ts', {
+  '../../api/userMessage': userMessages,
+});
 const deliveryNotifications = loadTsModule('src/screens/main/deliveryNotifications.ts', {
   './deliveryHandoff': deliveryHandoff,
+  '../../api/userMessage': userMessages,
 });
 const sosDecision = loadTsModule('src/screens/main/sosDecision.ts');
 const staffSosDuty = loadTsModule('src/screens/main/staffSosDuty.ts', {
   './deliveryNotifications': deliveryNotifications,
   './sosDecision': sosDecision,
+  '../../api/userMessage': userMessages,
 });
 const organizer = loadTsModule('src/screens/main/deliveryNotificationOrganizer.ts', {
   './deliveryHandoff': deliveryHandoff,

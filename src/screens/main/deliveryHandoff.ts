@@ -12,6 +12,7 @@ import type {
   ServiceRequestResponse,
   StaffFaceStatusResponse,
 } from '../../api/types';
+import { userMessage } from '../../api/userMessage';
 
 export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -467,7 +468,6 @@ export function evaluateStaffFaceParticipant(
   const enabled = Boolean(statusRes.enabled);
   const hasAvatar = Boolean(statusRes.avatarUrl && String(statusRes.avatarUrl).trim().length > 0);
   const avatarVersion = statusRes.avatarVersion ? String(statusRes.avatarVersion).trim() : null;
-  const revTag = avatarVersion ? ` (phiên bản ${avatarVersion.slice(0, 8)})` : '';
   const ready = Boolean(enabled && rawStatus === 'READY' && hasAvatar && avatarVersion);
 
   if (rawStatus === 'READY') {
@@ -494,8 +494,8 @@ export function evaluateStaffFaceParticipant(
       ready: enabled,
       statusLabel: 'Đã duyệt',
       guidance: enabled
-        ? `${roleLabel} đã sẵn sàng xác thực khuôn mặt${revTag}.`
-        : `Ảnh đã duyệt${revTag}, nhưng xác thực khuôn mặt đang tắt trên máy chủ.`,
+        ? `${roleLabel} đã sẵn sàng xác thực khuôn mặt.`
+        : `Ảnh đã duyệt, nhưng xác thực khuôn mặt đang tắt trên máy chủ.`,
     };
   }
 
@@ -503,7 +503,7 @@ export function evaluateStaffFaceParticipant(
   const statusMeta: Record<string, { label: string; guidance: string }> = {
     PENDING: {
       label: 'Chờ Admin duyệt',
-      guidance: `${roleLabel} đã có ảnh đại diện${revTag}, cần Admin duyệt trên trang quản trị trước khi tạo đơn khuôn mặt.`,
+      guidance: `${roleLabel} đã có ảnh đại diện, cần Admin duyệt trên trang quản trị trước khi tạo đơn khuôn mặt.`,
     },
     MISSING: {
       label: 'Chưa có ảnh đại diện',
@@ -512,12 +512,12 @@ export function evaluateStaffFaceParticipant(
     INVALID: {
       label: 'Ảnh không đạt chuẩn',
       guidance: invalidReason
-        ? `Ảnh đại diện của ${roleLabel.toLowerCase()}${revTag} không đạt (${invalidReason}). Hãy tải ảnh mới và nhờ Admin duyệt lại.`
-        : `Ảnh đại diện của ${roleLabel.toLowerCase()}${revTag} không đạt kiểm tra AI (cần 1 khuôn mặt rõ, <= 2 MiB). Hãy tải ảnh mới và nhờ Admin duyệt lại.`,
+        ? `Ảnh đại diện của ${roleLabel.toLowerCase()} không đạt (${invalidReason}). Hãy tải ảnh mới và nhờ Admin duyệt lại.`
+        : `Ảnh đại diện của ${roleLabel.toLowerCase()} không đạt kiểm tra AI (cần 1 khuôn mặt rõ, <= 2 MiB). Hãy tải ảnh mới và nhờ Admin duyệt lại.`,
     },
     REJECTED: {
       label: 'Ảnh bị từ chối',
-      guidance: `Ảnh đại diện của ${roleLabel.toLowerCase()}${revTag} đã bị Admin từ chối. Hãy cập nhật ảnh mới và chờ Admin duyệt lại.`,
+      guidance: `Ảnh đại diện của ${roleLabel.toLowerCase()} đã bị Admin từ chối. Hãy cập nhật ảnh mới và chờ Admin duyệt lại.`,
     },
   };
 
@@ -533,7 +533,7 @@ export function evaluateStaffFaceParticipant(
     statusLabel: mapped ? mapped.label : `Chưa sẵn sàng (${rawStatus})`,
     guidance: mapped
       ? mapped.guidance
-      : `${roleLabel} có trạng thái khuôn mặt ${rawStatus}${revTag}, chưa đủ điều kiện tạo đơn xác thực khuôn mặt.`,
+      : `${roleLabel} chưa đủ điều kiện tạo đơn xác thực khuôn mặt.`,
   };
 }
 
@@ -642,7 +642,7 @@ export async function loadPairFaceReadiness(params: {
         data => ({ ok: true as const, data }),
         err => ({
           ok: false as const,
-          error: (err as { message?: string })?.message || 'Không đọc được trạng thái khuôn mặt.',
+          error: userMessage(err, 'Không đọc được trạng thái khuôn mặt.'),
         }),
       )
     : null;

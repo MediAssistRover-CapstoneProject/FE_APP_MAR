@@ -6,6 +6,7 @@ import type {
   JobResponse,
   MapResponse,
   PatrolJobState,
+  PatrolTemplateResult,
   PublishedWorkflowSummaryResponse,
   RobotBatteryPolicyStatus,
   RobotDto,
@@ -21,6 +22,27 @@ import type { RobotSnapshotResponse } from '../../api/modules/robot.api';
 
 export type PatrolTimingMode = 'NOW' | ScheduleType;
 
+// Future patrols use Vietnam civil time (UTC+7) regardless of the phone's time zone.
+export function formatPatrolStart(date: Date): string {
+  const vietnamTime = new Date(date.getTime() + 7 * 3600_000).toISOString();
+  const [year, month, day] = vietnamTime.slice(0, 10).split('-');
+  return [day, month, year].join('/') + ' ' + vietnamTime.slice(11, 16);
+}
+
+export function parsePatrolStart(value: string): string {
+  const match = /^(\d{2})\/(\d{2})\/(\d{4}) (\d{2}:\d{2})$/.exec(value.trim());
+  if (!match) return '';
+  const [, day, month, year, time] = match;
+  const date = new Date(year + '-' + month + '-' + day + 'T' + time + ':00+07:00');
+  if (!Number.isFinite(date.getTime()) || formatPatrolStart(date) !== value.trim()) return '';
+  return date.toISOString();
+}
+
+export function dailyPatrolCron(time: string): string {
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(time.trim());
+  return match ? `0 ${Number(match[2])} ${Number(match[1])} * * *` : '';
+}
+
 export interface PatrolCheckpointDraft {
   key: string;
   targetType: 'endpoint' | 'group';
@@ -35,6 +57,7 @@ export interface PatrolRunDraft {
   checkpoints: PatrolCheckpointDraft[];
   repeatCount: number; // 0 = liên tục, 1..1000 = số vòng hữu hạn
   maxSpeedMps: number; // 0.05..0.35
+  priority?: number; // 0..10 (mặc định 5)
   timing: PatrolTimingMode;
   startsAtIso: string;
   intervalSec: number; // >= 60
@@ -134,10 +157,10 @@ export const PATROL_BLOCKED_REASON_VI: Record<string, string> = {
 };
 
 export const DAILY_CRON_PRESETS = [
-  { id: 'morning_07', label: '07:00 Sáng', cron: '0 0 7 * * *', desc: 'Đầu ca sáng mỗi ngày' },
-  { id: 'noon_12', label: '12:00 Trưa', cron: '0 0 12 * * *', desc: 'Giờ nghỉ trưa mỗi ngày' },
-  { id: 'evening_18', label: '18:00 Chiều', cron: '0 0 18 * * *', desc: 'Giao ca tối mỗi ngày' },
-  { id: 'night_22', label: '22:00 Đêm', cron: '0 0 22 * * *', desc: 'Tuần tra ca đêm mỗi ngày' },
+  { id: 'morning_07', time: '07:00', label: '07:00 Sáng', cron: '0 0 7 * * *', desc: 'Đầu ca sáng mỗi ngày' },
+  { id: 'noon_12', time: '12:00', label: '12:00 Trưa', cron: '0 0 12 * * *', desc: 'Giờ nghỉ trưa mỗi ngày' },
+  { id: 'evening_18', time: '18:00', label: '18:00 Chiều', cron: '0 0 18 * * *', desc: 'Giao ca tối mỗi ngày' },
+  { id: 'night_22', time: '22:00', label: '22:00 Đêm', cron: '0 0 22 * * *', desc: 'Tuần tra ca đêm mỗi ngày' },
 ] as const;
 
 export const INTERVAL_PRESETS_SEC = [
@@ -148,10 +171,18 @@ export const INTERVAL_PRESETS_SEC = [
 ] as const;
 
 export const ONCE_OFFSET_PRESETS_MIN = [
+  { label: '+5 phút', minutes: 5 },
   { label: '+15 phút', minutes: 15 },
   { label: '+30 phút', minutes: 30 },
   { label: '+1 giờ', minutes: 60 },
   { label: '+2 giờ', minutes: 120 },
+] as const;
+
+export const PATROL_PRIORITY_PRESETS = [
+  { label: 'Thấp (2)', value: 2 },
+  { label: 'Chuẩn (5)', value: 5 },
+  { label: 'Cao (8)', value: 8 },
+  { label: 'Ưu tiên tối đa (10)', value: 10 },
 ] as const;
 
 const TEMPLATE_CODE_REGEX = /^WF_PATROL_TEMPLATE(?:_V(\d+))?_(\d+)$/i;
@@ -248,9 +279,22 @@ export function pickBestPatrolTemplate<
 }
 
 export function listPublishedTemplateCounts(
-  workflows: Array<Partial<PublishedWorkflowSummaryResponse & WorkflowResponse>>
+  workflows: Array<Partial<PublishedWorkflowSummaryResponse & WorkflowResponse>>,
+  adminTemplates?: PatrolTemplateResult[] | null
 ): number[] {
   const counts = new Set<number>();
+  for (const tpl of adminTemplates || []) {
+    if (
+      tpl &&
+      tpl.available &&
+      tpl.workflowId &&
+      Number.isInteger(tpl.checkpointCount) &&
+      tpl.checkpointCount >= 3 &&
+      tpl.checkpointCount <= 11
+    ) {
+      counts.add(tpl.checkpointCount);
+    }
+  }
   for (const wf of workflows || []) {
     if (wf?.status && wf.status !== 'PUBLISHED') continue;
     if (wf?.acceptsNewJobs === false) continue;
@@ -260,15 +304,38 @@ export function listPublishedTemplateCounts(
   return [...counts].sort((a, b) => a - b);
 }
 
+/**
+ * Tra cứu `workflowId` mẫu tuần tra cho `checkpointCount` (3..11 điểm):
+ * Ưu tiên kết quả từ `GET /api/v1/admin/patrol-workflows/templates`, sau đó đối chiếu
+ * danh sách quy trình đã xuất bản `GET /api/v1/workflows/published?serviceType=PATROL`.
+ */
+export function resolvePatrolTemplateWorkflowId(params: {
+  checkpointCount: number;
+  adminTemplates?: PatrolTemplateResult[] | null;
+  workflows: Array<Partial<PublishedWorkflowSummaryResponse & WorkflowResponse>>;
+}): string | null {
+  const { checkpointCount, adminTemplates, workflows } = params;
+  const fromAdminList = (adminTemplates || []).find(
+    (t) => t && t.available && t.checkpointCount === checkpointCount && UUID_REGEX.test(t.workflowId)
+  );
+  if (fromAdminList?.workflowId) {
+    return fromAdminList.workflowId;
+  }
+  const fromPublished = pickBestPatrolTemplate(workflows || [], checkpointCount);
+  return fromPublished?.workflowId || null;
+}
+
 export function isPatrolEndpointEligible(
   endpoint?: EndpointResponse | null,
   mapId?: string | null
 ): boolean {
   if (!endpoint || !mapId) return false;
+  const typeUpper = String(endpoint.endpointType || '').toUpperCase();
+  if (typeUpper === 'CHARGER' || typeUpper === 'CHARGING_STATION') return false;
   return (
     endpoint.mapId === mapId &&
     endpoint.active === true &&
-    endpoint.accessible === true &&
+    endpoint.accessible !== false &&
     endpoint.yawRad != null &&
     Number.isFinite(Number(endpoint.yawRad))
   );
@@ -398,25 +465,25 @@ export function evaluatePatrolImmediateReadiness(
     snapshot?.robot?.robotId === robot.robotId ? snapshot.robot : robot;
 
   if (!['IDLE', 'BUSY'].includes(liveRobot.status)) {
-    reasons.push(
-      `Robot đang ở trạng thái ${liveRobot.status} (cần IDLE hoặc BUSY trực tuyến để nhận hàng đợi).`
-    );
+    reasons.push('Robot chưa sẵn sàng nhận tuyến mới.');
   }
   if (!mapId || liveRobot.currentMapId !== mapId) {
     reasons.push('Robot chưa nạp đúng bản đồ đã chọn.');
   }
 
-  if (
-    batteryPolicy &&
-    batteryPolicy.robotId === robot.robotId &&
-    (Boolean(batteryPolicy.returnJobId) ||
-      (batteryPolicy.measuredFresh &&
-        typeof batteryPolicy.measuredPercent === 'number' &&
-        batteryPolicy.measuredPercent <= (batteryPolicy.lowThreshold ?? 10)))
-  ) {
-    reasons.push(
-      `Pin robot đang ở ngưỡng bảo vệ (<=${batteryPolicy.lowThreshold ?? 10}%), hệ thống ưu tiên đưa robot về trạm sạc.`
-    );
+  if (batteryPolicy && batteryPolicy.robotId === robot.robotId) {
+    if (batteryPolicy.returnJobId) {
+      reasons.push('Robot đang có nhiệm vụ về trạm sạc. Hãy chờ hoàn tất trước khi giao tuyến mới.');
+    }
+    if (
+      batteryPolicy.measuredFresh &&
+      typeof batteryPolicy.measuredPercent === 'number' &&
+      batteryPolicy.measuredPercent <= (batteryPolicy.lowThreshold ?? 10)
+    ) {
+      reasons.push(
+        `Pin robot đang thấp (<=${batteryPolicy.lowThreshold ?? 10}%). Chưa thể giao tuyến mới.`
+      );
+    }
   }
 
   let navigationSessionId: string | null = null;
@@ -519,10 +586,17 @@ export function validatePatrolDraft(
     errors.push('Tốc độ tuần tra phải nằm trong khoảng 0.05 – 0.35 m/s.');
   }
 
+  if (draft.priority !== undefined) {
+    const prio = Number(draft.priority);
+    if (!Number.isInteger(prio) || prio < 0 || prio > 10) {
+      errors.push('Mức độ ưu tiên tuần tra (priority) phải là số nguyên từ 0 đến 10.');
+    }
+  }
+
   if (draft.timing !== 'NOW') {
     const startsMs = Date.parse(draft.startsAtIso);
     if (!Number.isFinite(startsMs) || startsMs <= nowMs) {
-      errors.push('Thời gian bắt đầu lịch tuần tra phải nằm trong tương lai.');
+      errors.push('Nhập ngày giờ hợp lệ trong tương lai theo giờ Việt Nam.');
     }
     if (draft.timing === 'INTERVAL') {
       const interval = Number(draft.intervalSec);
@@ -558,6 +632,7 @@ export function preparePatrolAttempt(params: {
   mapName?: string;
   navigationSessionId?: string | null;
   idempotencyUuid?: string;
+  actorRole?: string | null;
   nowMs?: number;
 }): PatrolSubmissionAttempt {
   const {
@@ -566,6 +641,7 @@ export function preparePatrolAttempt(params: {
     mapName,
     navigationSessionId,
     idempotencyUuid = generatePatrolIdempotencyUuid(),
+    actorRole,
     nowMs = Date.now(),
   } = params;
 
@@ -579,6 +655,10 @@ export function preparePatrolAttempt(params: {
   const customTitle = draft.scheduleName?.trim();
   const title = (customTitle || defaultTitle).slice(0, 160);
   const createdAt = new Date(nowMs).toISOString();
+  const normalizedPriority =
+    draft.priority !== undefined && Number.isFinite(Number(draft.priority))
+      ? Math.max(0, Math.min(10, Math.round(Number(draft.priority))))
+      : 5;
 
   if (draft.timing === 'NOW') {
     return {
@@ -592,15 +672,18 @@ export function preparePatrolAttempt(params: {
         mapId: draft.mapId,
         navigationSessionId: navigationSessionId || undefined,
         inputs,
-        priority: 5,
+        priority: normalizedPriority,
       },
     };
   }
 
+  // ScheduleServiceImpl.java: Staff schedules use server-side robot selection (robotId must be omitted for STAFF).
+  const isStaffActor =
+    String(actorRole || '').toUpperCase().replace(/^ROLE_/, '') === 'STAFF';
   const startsIso = new Date(Date.parse(draft.startsAtIso)).toISOString();
   const scheduleBody: ScheduleCreateRequest = {
     workflowId,
-    robotId: draft.robotId,
+    ...(!isStaffActor && draft.robotId ? { robotId: draft.robotId } : {}),
     scheduleCode: key.slice(0, 64),
     scheduleName: title,
     scheduleType: draft.timing,
@@ -609,7 +692,7 @@ export function preparePatrolAttempt(params: {
     ...(draft.timing === 'INTERVAL' ? { intervalSec: Number(draft.intervalSec) } : {}),
     ...(draft.timing === 'CRON' ? { cronExpression: draft.cronExpression.trim() } : {}),
     inputTemplateJson: inputs,
-    priority: 5,
+    priority: normalizedPriority,
     misfirePolicy: 'FIRE_ONCE',
   };
 
@@ -618,6 +701,252 @@ export function preparePatrolAttempt(params: {
     key,
     code: scheduleBody.scheduleCode,
     workflowId,
+    workflowName: title,
+    createdAt,
+    body: scheduleBody,
+  };
+}
+
+export interface LockedAdminPatrolFlowSpec {
+  workflowId: string;
+  flowName: string;
+  mapId?: string | null;
+  checkpointCount: number;
+  lockedRounds: number;
+  repeatCountSetting?: number;
+  lockedSpeedMps: number;
+  acceptsCheckpointsInput?: boolean;
+  fixedCheckpoints: Array<{
+    targetMode: 'ENDPOINT' | 'ENDPOINT_GROUP';
+    endpointId?: string | null;
+    endpointGroupId?: string | null;
+    primaryEndpointId: string;
+  }>;
+}
+
+/**
+ * Kiểm tra điều kiện khi Nhân viên (STAFF) chọn một Workflow tuần tra có sẵn của Admin
+ * để chạy ngay (`NOW`) hoặc đặt lịch hẹn (`ONCE` / `INTERVAL` / `CRON`).
+ * Staff tuyệt đối không tự tạo hay sửa cấu trúc điểm dừng / vòng lặp / tốc độ của workflow.
+ */
+export function validateStaffAdminFlowSelection(params: {
+  adminFlow: LockedAdminPatrolFlowSpec | null | undefined;
+  mapId: string;
+  robotId: string;
+  priority?: number;
+  timing: PatrolTimingMode;
+  startsAtIso: string;
+  intervalSec: number;
+  cronExpression: string;
+  timezone: string;
+  maps: MapResponse[];
+  robots: RobotDto[];
+  nowMs?: number;
+}): string[] {
+  const {
+    adminFlow,
+    mapId,
+    robotId,
+    priority,
+    timing,
+    startsAtIso,
+    intervalSec,
+    cronExpression,
+    timezone,
+    maps,
+    robots,
+    nowMs = Date.now(),
+  } = params;
+  const errors: string[] = [];
+
+  const selectedMap = (maps || []).find((m) => m.mapId === mapId && m.status === 'ACTIVE');
+  if (!selectedMap) {
+    errors.push('Chọn một bản đồ đang kích hoạt (ACTIVE).');
+  }
+
+  if (!adminFlow || !UUID_REGEX.test(adminFlow.workflowId)) {
+    errors.push('Vui lòng chọn một Workflow tuần tra có sẵn do Admin thiết lập trên bản đồ này.');
+  } else if (adminFlow.mapId && mapId && adminFlow.mapId !== mapId) {
+    errors.push('Workflow tuần tra đã chọn thuộc bản đồ khác. Vui lòng chọn đúng workflow của bản đồ hiện tại.');
+  }
+
+  const selectedRobot = (robots || []).find((r) => r.robotId === robotId);
+  if (timing === 'NOW' && !selectedRobot) {
+    errors.push('Chọn một robot thực hiện tuần tra.');
+  }
+
+  if (priority !== undefined) {
+    const prio = Number(priority);
+    if (!Number.isInteger(prio) || prio < 0 || prio > 10) {
+      errors.push('Mức độ ưu tiên tuần tra (priority) phải là số nguyên từ 0 đến 10.');
+    }
+  }
+
+  if (timing !== 'NOW') {
+    const startsMs = Date.parse(startsAtIso);
+    if (!Number.isFinite(startsMs) || startsMs <= nowMs) {
+      errors.push('Nhập ngày giờ hợp lệ trong tương lai theo giờ Việt Nam.');
+    }
+    if (timing === 'INTERVAL') {
+      const interval = Number(intervalSec);
+      if (!Number.isInteger(interval) || interval < 60) {
+        errors.push('Chu kỳ lặp lại (INTERVAL) tối thiểu là 60 giây (1 phút).');
+      }
+    }
+    if (timing === 'CRON') {
+      const trimmedCron = String(cronExpression || '').trim();
+      const parts = trimmedCron.split(/\s+/).filter(Boolean);
+      if (parts.length !== 6 || trimmedCron.length > 120) {
+        errors.push('Nhập giờ chạy hằng ngày từ 00:00 đến 23:59.');
+      }
+    }
+    const tz = String(timezone || '').trim();
+    if (!tz || tz.length > 64) {
+      errors.push('Múi giờ lịch trình không hợp lệ.');
+    } else {
+      try {
+        new Intl.DateTimeFormat('vi-VN', { timeZone: tz }).format(new Date(nowMs));
+      } catch {
+        errors.push('Múi giờ IANA không hợp lệ (mặc định dùng Asia/Ho_Chi_Minh).');
+      }
+    }
+  }
+
+  return [...new Set(errors)];
+}
+
+function lockedPatrolInputs(flow: LockedAdminPatrolFlowSpec, mapId: string, schedule: boolean) {
+  const repeats = flow.repeatCountSetting ?? flow.lockedRounds;
+  if (!flow.acceptsCheckpointsInput) {
+    return schedule ? {} : { map_id: mapId, patrol_repeat_count: repeats };
+  }
+  return {
+    map_id: mapId,
+    checkpoints: flow.fixedCheckpoints.map((cp) =>
+      cp.targetMode === 'ENDPOINT_GROUP'
+        ? { endpoint_group_id: cp.endpointGroupId }
+        : { endpoint_id: cp.endpointId || cp.primaryEndpointId }
+    ),
+    patrol_repeat_count: repeats,
+    max_speed_mps: flow.lockedSpeedMps,
+  };
+}
+
+// A saved attempt may predate the published-route-only Staff form.
+export function checkStaffPatrolRetry(
+  attempt: PatrolSubmissionAttempt,
+  flows: LockedAdminPatrolFlowSpec[],
+  mapId: string
+): void {
+  const flow = flows.find((item) => item.workflowId === attempt.workflowId);
+  const schedule = attempt.kind === 'schedule';
+  const inputs = schedule ? attempt.body.inputTemplateJson : attempt.body.inputs;
+  if (!flow || (flow.mapId && flow.mapId !== mapId) ||
+    (schedule ? attempt.body.robotId != null || attempt.body.workflowId !== flow.workflowId : attempt.body.mapId !== mapId) ||
+    JSON.stringify(inputs) !== JSON.stringify(lockedPatrolInputs(flow, mapId, schedule))) {
+    throw new Error('Hãy chọn bản đồ của tuyến đã gửi. Nếu tuyến đã thay đổi, hãy bỏ bản nháp và chọn lại tuyến đã xuất bản.');
+  }
+}
+
+/**
+ * Chuẩn bị payload chạy ngay hoặc đặt lịch hẹn từ đúng Workflow tuần tra cố định do Admin tạo:
+ * - Workflow cố định `WF_PATROL_<HASH>` (`acceptsCheckpointsInput = false`):
+ *   + Chạy ngay (`/workflows/{id}/jobs`): `inputs = { map_id, patrol_repeat_count }`.
+ *   + Đặt lịch (`/schedules`): `inputTemplateJson = {}` (theo đúng `PatrolWorkflowService.java:358`).
+ * - Flow mẫu Admin đã khóa điểm (`acceptsCheckpointsInput = true`): gửi đúng bộ điểm khóa của Admin.
+ */
+export function prepareAdminFlowPatrolAttempt(params: {
+  adminFlow: LockedAdminPatrolFlowSpec;
+  mapId: string;
+  robotId: string;
+  priority?: number;
+  timing: PatrolTimingMode;
+  startsAtIso: string;
+  intervalSec: number;
+  cronExpression: string;
+  timezone: string;
+  scheduleName?: string;
+  navigationSessionId?: string | null;
+  idempotencyUuid?: string;
+  actorRole?: string | null;
+  nowMs?: number;
+}): PatrolSubmissionAttempt {
+  const {
+    adminFlow,
+    mapId,
+    robotId,
+    priority,
+    timing,
+    startsAtIso,
+    intervalSec,
+    cronExpression,
+    timezone,
+    scheduleName,
+    navigationSessionId,
+    idempotencyUuid = generatePatrolIdempotencyUuid(),
+    actorRole,
+    nowMs = Date.now(),
+  } = params;
+
+  if (!adminFlow || !UUID_REGEX.test(adminFlow.workflowId)) {
+    throw new Error('Vui lòng chọn một Workflow tuần tra hợp lệ do Admin xuất bản.');
+  }
+
+  const resolvedMapId = adminFlow.mapId || mapId;
+  const key = `PATROL_${idempotencyUuid}`;
+  const customTitle = scheduleName?.trim();
+  const title = (customTitle || adminFlow.flowName || `Tuần tra ${adminFlow.checkpointCount} điểm`).slice(
+    0,
+    160
+  );
+  const createdAt = new Date(nowMs).toISOString();
+  const normalizedPriority =
+    priority !== undefined && Number.isFinite(Number(priority))
+      ? Math.max(0, Math.min(10, Math.round(Number(priority))))
+      : 5;
+
+  const inputs = lockedPatrolInputs(adminFlow, resolvedMapId, timing !== 'NOW');
+
+  if (timing === 'NOW') {
+    return {
+      kind: 'job',
+      key,
+      workflowId: adminFlow.workflowId,
+      workflowName: title,
+      createdAt,
+      body: {
+        robotId,
+        mapId: resolvedMapId,
+        navigationSessionId: navigationSessionId || undefined,
+        inputs,
+        priority: normalizedPriority,
+      },
+    };
+  }
+
+  const isAdminActor =
+    String(actorRole || '').toUpperCase().replace(/^ROLE_/, '') === 'ADMIN';
+  const startsIso = new Date(Date.parse(startsAtIso)).toISOString();
+  const scheduleBody: ScheduleCreateRequest = {
+    workflowId: adminFlow.workflowId,
+    ...(isAdminActor && robotId ? { robotId } : {}),
+    scheduleCode: key.slice(0, 64),
+    scheduleName: title,
+    scheduleType: timing,
+    timezone: timezone.trim() || 'Asia/Ho_Chi_Minh',
+    startsAt: startsIso,
+    ...(timing === 'INTERVAL' ? { intervalSec: Number(intervalSec) } : {}),
+    ...(timing === 'CRON' ? { cronExpression: cronExpression.trim() } : {}),
+    inputTemplateJson: inputs,
+    priority: normalizedPriority,
+    misfirePolicy: 'FIRE_ONCE',
+  };
+
+  return {
+    kind: 'schedule',
+    key,
+    code: scheduleBody.scheduleCode,
+    workflowId: adminFlow.workflowId,
     workflowName: title,
     createdAt,
     body: scheduleBody,
@@ -635,6 +964,7 @@ export interface PatrolSubmissionDeps {
   findScheduleByCode: (code: string) => Promise<ScheduleResponse | null>;
   createSchedule: (body: ScheduleCreateRequest) => Promise<ScheduleResponse>;
   activateSchedule: (scheduleId: string) => Promise<ScheduleResponse>;
+  checkRetry?: () => void;
   onPersistAttempt?: (attempt: PatrolSubmissionAttempt | null) => Promise<void> | void;
 }
 
@@ -649,7 +979,12 @@ export async function continuePatrolSubmission(
   await deps.onPersistAttempt?.(attempt);
 
   if (attempt.kind === 'job') {
-    const existing = await deps.findJobByKey(attempt.workflowId, attempt.key);
+    const existing = await deps
+      .findJobByKey(attempt.workflowId, attempt.key)
+      .catch((err: any) => {
+        if (err?.status === 404) return null;
+        throw err;
+      });
     if (existing?.jobId) {
       await deps.onPersistAttempt?.(null);
       return {
@@ -661,9 +996,12 @@ export async function continuePatrolSubmission(
       };
     }
 
+    deps.checkRetry?.();
     const created = await deps.createJob(attempt.workflowId, attempt.body, attempt.key);
     if (!created?.jobId) {
-      throw new Error('Máy chủ chưa trả mã nhiệm vụ tuần tra. Bấm kiểm tra lại lượt gửi để tránh tạo trùng.');
+      throw new Error(
+        'Máy chủ chưa xác nhận nhiệm vụ tuần tra. Bấm kiểm tra lại để đối soát an toàn, tránh tạo trùng.'
+      );
     }
     await deps.onPersistAttempt?.(null);
     return {
@@ -684,6 +1022,7 @@ export async function continuePatrolSubmission(
   }
 
   if (!schedule) {
+    deps.checkRetry?.();
     schedule = await deps.createSchedule(current.body);
   }
   if (!schedule?.scheduleId) {
@@ -697,7 +1036,8 @@ export async function continuePatrolSubmission(
   };
   await deps.onPersistAttempt?.(current);
 
-  if (schedule.status === 'PAUSED') {
+  if (schedule.status !== 'ACTIVE' && schedule.status !== 'RETIRED') {
+    deps.checkRetry?.();
     schedule = await deps.activateSchedule(schedule.scheduleId);
     current = {
       ...current,
@@ -920,20 +1260,22 @@ export function formatScheduleRecurrenceVi(schedule: Partial<ScheduleResponse>):
   }
   if (type === 'CRON') {
     const expr = String(schedule.cronExpression || '').trim();
-    const matched = DAILY_CRON_PRESETS.find((p) => p.cron === expr);
-    return matched ? `Hằng ngày · ${matched.label}` : `Cron (${expr})`;
+    const daily = /^0 (\d{1,2}) (\d{1,2}) \* \* \*$/.exec(expr);
+    return daily
+      ? `Hằng ngày lúc ${daily[2].padStart(2, '0')}:${daily[1].padStart(2, '0')}`
+      : 'Theo lịch tùy chỉnh';
   }
   return type || 'Lịch trình';
 }
 
 export function formatBatteryPolicySummary(
-  policy?: RobotBatteryPolicyStatus | null,
-  batteryPercent?: number | null
+  policy?: RobotBatteryPolicyStatus | null
 ): {
   isAlert: boolean;
   isReturningToCharger: boolean;
   headline: string;
   detail: string;
+  tone: 'normal' | 'warning' | 'urgent';
   lowThreshold: number;
   criticalThreshold: number;
   rearmThreshold: number;
@@ -941,56 +1283,92 @@ export function formatBatteryPolicySummary(
   const lowThreshold = policy?.lowThreshold ?? 10;
   const criticalThreshold = policy?.criticalThreshold ?? 5;
   const rearmThreshold = policy?.rearmThreshold ?? 15;
-  const effectivePercent =
-    typeof policy?.measuredPercent === 'number'
-      ? policy.measuredPercent
-      : typeof batteryPercent === 'number'
-      ? batteryPercent
+  const state = String(policy?.state || 'UNKNOWN').toUpperCase();
+  const measuredPercent =
+    policy?.measuredFresh && typeof policy.measuredPercent === 'number'
+      ? Math.round(policy.measuredPercent)
       : null;
+  const blockerMessages: Record<string, string> = {
+    WAITING_FOR_PHYSICAL_STOP: 'Đang chờ robot dừng hẳn.',
+    DELIVERY_RECOVERY_REQUIRED: 'Cần xác nhận tình trạng hàng trên robot.',
+    INCIDENT_OR_MEDIA_HOLD: 'Robot đang hỗ trợ xử lý sự cố.',
+    MAPPING_ACTIVE: 'Đang chờ hoàn tất lập bản đồ.',
+    ROBOT_UNAVAILABLE: 'Robot chưa sẵn sàng di chuyển.',
+    NO_ACTIVE_MAP: 'Robot chưa có bản đồ đang hoạt động.',
+    MISSING_CHARGER: 'Bản đồ hiện tại chưa có trạm sạc khả dụng.',
+    CHARGER_UNAVAILABLE: 'Trạm sạc chưa khả dụng.',
+    NAVIGATION_NOT_READY: 'Đang chờ robot sẵn sàng điều hướng.',
+    BATTERY_TELEMETRY_UNAVAILABLE: 'Đang chờ số đo pin mới.',
+    RETURN_WORKFLOW_UNAVAILABLE: 'Quy trình về sạc chưa sẵn sàng.',
+    WARNING_JOB_FAILED: 'Chưa hoàn tất thông báo trước khi về trạm.',
+    RETURN_JOB_MISSING: 'Chưa tìm thấy nhiệm vụ về trạm.',
+    RETURN_JOB_FAILED: 'Chưa hoàn tất hành trình về trạm.',
+    TEST_EXPIRED: 'Lượt kiểm tra đã kết thúc.',
+  };
+  const alertStates = ['LOW', 'RETURN_REQUESTED', 'WAITING_FOR_STOP', 'BLOCKED', 'FAILED', 'RETURNING', 'ARRIVED'];
+  const isAlert = alertStates.includes(state);
+  const isReturningToCharger = ['RETURN_REQUESTED', 'WAITING_FOR_STOP', 'RETURNING'].includes(state);
+  const base = { isAlert, isReturningToCharger, lowThreshold, criticalThreshold, rearmThreshold };
 
-  const isReturningToCharger = Boolean(
-    policy?.returnJobId ||
-      (policy?.state && !['NORMAL', 'IDLE', 'OK'].includes(String(policy.state).toUpperCase()))
-  );
-
-  const isLow =
-    isReturningToCharger ||
-    (effectivePercent !== null && effectivePercent <= lowThreshold);
-
-  if (policy?.returnJobId) {
+  if (state === 'LOW') {
     return {
-      isAlert: true,
-      isReturningToCharger: true,
-      headline: `Pin yếu <= ${lowThreshold}% · Robot đang quay về trạm sạc`,
+      ...base,
+      tone: 'warning',
+      headline: measuredPercent === null ? 'Pin yếu' : 'Pin yếu · ' + measuredPercent + '%',
       detail:
-        'Hệ thống đã tự hủy các job chờ trong hàng đợi và phát lệnh đưa robot về điểm sạc an toàn.',
-      lowThreshold,
-      criticalThreshold,
-      rearmThreshold,
+        'Cảnh báo khi pin ≤ ' + lowThreshold +
+        '%. Hệ thống tự về sạc khi pin chạm ngưỡng ≤ ' + criticalThreshold +
+        '% và đủ điều kiện an toàn.',
     };
   }
-
-  if (isLow) {
+  if (state === 'RETURN_REQUESTED' || state === 'WAITING_FOR_STOP') {
     return {
-      isAlert: true,
-      isReturningToCharger,
-      headline: `Cảnh báo pin thấp (${effectivePercent !== null ? `${Math.round(effectivePercent)}%` : policy?.state})`,
-      detail: policy?.blockedReason
-        ? `Chưa tự về sạc do: ${policy.blockedReason}`
-        : `Khi pin <= ${lowThreshold}%, hệ thống tự hủy hàng đợi và đưa robot về trạm sạc (nhận việc lại khi >= ${rearmThreshold}%).`,
-      lowThreshold,
-      criticalThreshold,
-      rearmThreshold,
+      ...base,
+      tone: 'warning',
+      headline: 'Đang chuẩn bị về trạm sạc',
+      detail: 'Robot đang hoàn tất các bước an toàn trước khi di chuyển.',
     };
   }
-
+  if (state === 'BLOCKED' || state === 'FAILED') {
+    return {
+      ...base,
+      tone: 'urgent',
+      headline: state === 'BLOCKED' ? 'Chưa thể về trạm sạc' : 'Hành trình về trạm chưa thành công',
+      detail: blockerMessages[policy?.blockedReason || ''] || 'Cần kiểm tra trạng thái robot.',
+    };
+  }
+  if (state === 'RETURNING') {
+    return {
+      ...base,
+      tone: 'warning',
+      headline: 'Robot đang về trạm sạc',
+      detail: 'Robot đang di chuyển đến điểm sạc đã chọn.',
+    };
+  }
+  if (state === 'ARRIVED') {
+    return {
+      ...base,
+      tone: 'warning',
+      headline: 'Robot đã đến vị trí trạm sạc',
+      detail: 'Máy chủ chưa xác nhận trạng thái tiếp xúc sạc.',
+    };
+  }
+  if (state === 'NORMAL') {
+    return {
+      ...base,
+      tone: 'normal',
+      headline: 'Pin trong ngưỡng hoạt động',
+      detail:
+        'Cảnh báo khi pin ≤ ' + lowThreshold + '% và tự về sạc khi pin ≤ ' +
+        criticalThreshold + '% nếu đủ điều kiện an toàn. Nhận việc lại khi pin ≥ ' +
+        rearmThreshold + '%.',
+    };
+  }
   return {
+    ...base,
     isAlert: false,
-    isReturningToCharger: false,
-    headline: 'Chính sách bảo vệ pin đang bật',
-    detail: `Tự động hủy hàng đợi & quay về trạm sạc khi pin <= ${lowThreshold}% · Nhận việc lại khi >= ${rearmThreshold}%.`,
-    lowThreshold,
-    criticalThreshold,
-    rearmThreshold,
+    tone: 'normal',
+    headline: 'Chưa có trạng thái về sạc',
+    detail: 'Đang chờ dữ liệu pin mới từ robot.',
   };
 }

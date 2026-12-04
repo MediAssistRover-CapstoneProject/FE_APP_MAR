@@ -1,4 +1,6 @@
 import type { AlertResponse, IncidentResponse } from '../../api/types';
+import { userMessage } from '../../api/userMessage';
+import { isBatteryAlert } from './sosDecision';
 import type {
   DeliveryDayGroup,
   DeliveryMonthGroup,
@@ -10,7 +12,7 @@ export type SosFeedFilterTab = 'all' | 'unread' | 'sos' | 'delivery';
 
 export interface SosFacebookFeedEntry {
   id: string;
-  kind: 'SOS' | 'DELIVERY';
+  kind: 'SOS' | 'DELIVERY' | 'SYSTEM';
   isUnread: boolean;
   isActiveEmergency: boolean;
   alertId: string;
@@ -337,16 +339,17 @@ export function buildSosUnifiedFacebookFeed(params: {
     if (!alert?.alertId) continue;
     const typeUpper = String(alert.notificationType || '').trim().toUpperCase();
     if (typeUpper.startsWith('DELIVERY_')) continue;
-    if (alert.incidentId) {
+    const batteryAlert = isBatteryAlert(alert);
+    if (!batteryAlert && alert.incidentId) {
       const incKey = alert.incidentId.toLowerCase();
       if (seenIncidents.has(incKey)) continue;
       seenIncidents.add(incKey);
     }
 
-    const linkedIncident = alert.incidentId
+    const linkedIncident = !batteryAlert && alert.incidentId
       ? incidentsById.get(alert.incidentId.toLowerCase())
       : undefined;
-    const subKind = classifySosSubKind(alert, linkedIncident);
+    const subKind = batteryAlert ? undefined : classifySosSubKind(alert, linkedIncident);
     const { label: statusLabel, isTerminal } = buildSosEntryStatusLabel(
       alert.status,
       linkedIncident?.status
@@ -355,21 +358,24 @@ export function buildSosUnifiedFacebookFeed(params: {
     const isUnread = !isTerminal && Boolean(readKey) && !readSet.has(readKey);
 
     const data = (alert.dataJson || {}) as Record<string, any>;
-    const area = data.map_name || data.location || data.room || 'Khu vực Robot';
+    const area = userMessage(
+      data.map_name || data.location || data.room,
+      'Khu vực bệnh viện'
+    );
     const subtitleParts = [
-      alert.message || 'Cảnh báo từ hệ thống Robot cần xác minh.',
+      userMessage(alert.message, batteryAlert ? 'Robot cần được theo dõi pin.' : 'Cảnh báo từ robot cần xác minh.'),
       area ? `Khu vực: ${area}` : '',
     ].filter(Boolean);
 
-    sosCount += 1;
+    if (!batteryAlert) sosCount += 1;
     allEntries.push({
       id: readKey || `sos:${alert.alertId}`,
-      kind: 'SOS',
+      kind: batteryAlert ? 'SYSTEM' : 'SOS',
       isUnread,
-      isActiveEmergency: !isTerminal,
+      isActiveEmergency: !batteryAlert && !isTerminal,
       alertId: alert.alertId,
-      incidentId: alert.incidentId,
-      title: buildSosEntryTitle(subKind, alert),
+      incidentId: batteryAlert ? undefined : alert.incidentId,
+      title: subKind ? buildSosEntryTitle(subKind, alert) : 'Cảnh báo pin robot',
       subtitle: subtitleParts.join(' · '),
       statusLabel,
       relativeTime: formatFacebookRelativeTime(alert.createdAt, nowMs, params.tzOffsetMinutes),

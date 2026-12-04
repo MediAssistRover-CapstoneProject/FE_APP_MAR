@@ -25,6 +25,7 @@ import {
   ArrowRight,
 } from 'lucide-react-native';
 import { Colors, Spacing, BorderRadius } from '../../constants/theme';
+import { userMessage } from '../../api/userMessage';
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import type { AuthVerificationPurpose, DeliveryResponse } from '../../api/modules/delivery.api';
 import type { JobResponse } from '../../api/types';
@@ -42,7 +43,6 @@ const FACE_VERIFIED_REDIRECT_DELAY_MS = 1200;
 export interface FaceScanModalProps {
   visible: boolean;
   jobId: string;
-  jobCode?: string;
   stepId?: string;
   purpose?: AuthVerificationPurpose;
   assignedAccountId?: string;
@@ -58,7 +58,6 @@ export interface FaceScanModalProps {
 export const FaceScanModal: React.FC<FaceScanModalProps> = ({
   visible,
   jobId,
-  jobCode,
   stepId,
   purpose,
   assignedAccountId,
@@ -270,7 +269,7 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
         }
       } catch (err: any) {
         if (!mountedRef.current) return;
-        const msg = err?.message || 'Không kết nối được máy chủ để kiểm tra xác thực khuôn mặt.';
+        const msg = 'Chưa kiểm tra được kết quả xác thực. Hãy thử kết nối lại.';
         setPollError(msg);
       } finally {
         pollInFlightRef.current = false;
@@ -328,7 +327,7 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
       : 'ĐIỂM LẤY HÀNG (A) · NGƯỜI GỬI';
 
   const statusBadgeStyle = isVerified
-    ? { bg: 'rgba(16,185,129,0.18)', border: '#10B981', text: '#34D399', label: 'ĐÃ XÁC THỰC (BE)' }
+    ? { bg: 'rgba(16,185,129,0.18)', border: '#10B981', text: '#34D399', label: 'ĐÃ XÁC THỰC' }
     : runtimeState.stage === 'MISMATCH'
     ? { bg: 'rgba(245,158,11,0.18)', border: '#F59E0B', text: '#FBBF24', label: 'KHÔNG KHỚP / THỬ LẠI' }
     : runtimeState.stage === 'EXPIRED' || runtimeState.stage === 'FAILED'
@@ -372,7 +371,7 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
           <View style={styles.headerInfo}>
             <Text style={styles.headerLabel}>XÁC THỰC KHUÔN MẶT QUA CAMERA ROBOT</Text>
             <Text style={styles.headerName} numberOfLines={1}>
-              {stageLabel} · {jobCode || jobId.slice(0, 8)}
+              {stageLabel}
             </Text>
           </View>
           <TouchableOpacity onPress={onClose} style={styles.closeBtn} activeOpacity={0.7}>
@@ -394,8 +393,8 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
               </Text>
               <Text style={styles.phaseSubtitle}>
                 {purpose === 'DELIVERY_RECEIVER'
-                  ? 'Quyền mở ngăn lấy hàng tại Điểm B đã được BE cấp. Đang chuyển về thao tác bàn giao...'
-                  : 'Quyền mở ngăn đặt hàng tại Điểm A đã được BE cấp. Đang chuyển về thao tác bàn giao...'}
+                  ? 'Bạn có thể mở ngăn để lấy hàng.'
+                  : 'Bạn có thể mở ngăn để đặt hàng.'}
               </Text>
 
               <Animated.View
@@ -416,7 +415,7 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
                 <View style={styles.personInfo}>
                   <Text style={styles.personName}>{targetPerson}</Text>
                   <Text style={styles.personRole}>
-                    BE xác nhận bước {purpose === 'DELIVERY_RECEIVER' ? 'DELIVERY_RECEIVER' : 'DELIVERY_SENDER'} thành công
+                    {purpose === 'DELIVERY_RECEIVER' ? 'Người nhận đã xác thực' : 'Người gửi đã xác thực'}
                   </Text>
                 </View>
               </View>
@@ -436,7 +435,7 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
                 {runtimeState.title || 'Đang chờ Robot xác thực khuôn mặt'}
               </Text>
               <Text style={styles.phaseSubtitle}>
-                {runtimeState.message}
+                {userMessage(runtimeState.message, 'Hãy kiểm tra trạng thái xác thực trên robot.')}
               </Text>
 
               {/* Khung minh họa Camera Robot */}
@@ -460,7 +459,7 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
                   Camera Robot thực hiện nhận diện
                 </Text>
                 <Text style={styles.robotCameraHintSub}>
-                  Ứng dụng chỉ nhận kết quả xác thực từ máy chủ BE, không mở camera điện thoại và không tự đổi sang QR.
+                  Nhìn thẳng vào camera trên robot để xác thực.
                 </Text>
               </Animated.View>
 
@@ -472,11 +471,6 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
                 <View style={styles.personInfo}>
                   <Text style={styles.personRole}>NHÂN VIÊN ĐƯỢC PHÂN CÔNG ĐỨNG TRƯỚC CAMERA</Text>
                   <Text style={styles.personName}>{targetPerson}</Text>
-                  {assignedAccountId ? (
-                    <Text style={styles.personAccountId}>
-                      Account ID: {assignedAccountId.slice(0, 8)}...
-                    </Text>
-                  ) : null}
                 </View>
               </View>
 
@@ -497,7 +491,7 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
                 <View style={styles.networkErrorBox}>
                   <WifiOff size={16} color="#FCA5A5" />
                   <Text style={styles.networkErrorText}>
-                    {pollError} Phương thức khuôn mặt được giữ nguyên (không tự chuyển sang QR).
+                    {pollError}
                   </Text>
                 </View>
               )}
@@ -525,7 +519,7 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
                     <>
                       <RefreshCw size={16} color="#FFFFFF" />
                       <Text style={styles.refreshBtnText}>
-                        {pollError ? 'Thử kết nối lại' : 'Làm mới trạng thái BE'}
+                        {pollError ? 'Thử kết nối lại' : 'Làm mới trạng thái'}
                       </Text>
                     </>
                   )}
@@ -682,7 +676,6 @@ const styles = StyleSheet.create({
     marginBottom: 2,
   },
   personName: { fontSize: 14, fontWeight: '700', color: '#FFFFFF' },
-  personAccountId: { fontSize: 11, color: '#94A3B8', marginTop: 2 },
   timerRow: {
     flexDirection: 'row',
     alignItems: 'center',

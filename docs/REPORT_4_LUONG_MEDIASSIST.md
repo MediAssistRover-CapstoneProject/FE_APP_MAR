@@ -50,7 +50,7 @@
 ### C1. Camera MONITOR dùng quyền Staff hiện tại
 
 1. **Gỡ bỏ hoàn toàn luồng đăng nhập Admin ngầm:**
-   - Trong `src/api/modules/mediaSession.api.ts`: Xóa bỏ toàn bộ biến `cachedViewerAuth`, xóa bỏ logic gọi `POST /auth/login` với tài khoản quản trị (`admin / 1234567891011`).
+   - Trong `src/api/modules/mediaSession.api.ts`: Xóa bỏ toàn bộ biến `cachedViewerAuth`, xóa bỏ logic gọi `POST /auth/login` với tài khoản quản trị.
    - Hàm `acquireCameraViewerAuth` chỉ lấy token và accountId của chính Staff đang đăng nhập (`useAuthStore.getState()`).
    - Xóa bỏ tài khoản `admin` hardcode khỏi `QUICK_STAFF_ACCOUNTS` trong `src/screens/auth/LoginScreen.tsx`.
 2. **Đảm bảo mở camera chỉ dùng mode MONITOR:**

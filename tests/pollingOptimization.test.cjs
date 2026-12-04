@@ -4,14 +4,30 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ts = require('typescript');
 
+const tsCache = new Map();
 function loadTs(relPath) {
   const fullPath = path.resolve(__dirname, '..', relPath);
+  if (tsCache.has(fullPath)) return tsCache.get(fullPath);
   const src = fs.readFileSync(fullPath, 'utf8');
   const js = ts.transpileModule(src, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
   const mod = { exports: {} };
-  new Function('module', 'exports', 'require', js)(mod, mod.exports, require);
+  tsCache.set(fullPath, mod.exports);
+  const localRequire = (spec) => {
+    if (spec.startsWith('.')) {
+      const base = path.resolve(path.dirname(fullPath), spec);
+      if (fs.existsSync(`${base}.ts`)) {
+        return loadTs(path.relative(path.resolve(__dirname, '..'), `${base}.ts`));
+      }
+      if (fs.existsSync(`${base}.tsx`)) {
+        return loadTs(path.relative(path.resolve(__dirname, '..'), `${base}.tsx`));
+      }
+    }
+    return require(spec);
+  };
+  new Function('module', 'exports', 'require', js)(mod, mod.exports, localRequire);
+  tsCache.set(fullPath, mod.exports);
   return mod.exports;
 }
 
@@ -246,4 +262,72 @@ test('MapScreen disables HTTP snapshot polling while SSE is connected and relaxe
     policy.shouldFetchBatteryTelemetry(10_000, 55_000, false, policy.BATTERY_SSE_REFRESH_INTERVAL_MS),
     true
   );
+});
+
+test('Anti-DB-spam guards: Bridgeless SSE detection, memoized Patrol callback ref, and terminal job cache skip', async () => {
+  const read = (rel) => fs.readFileSync(path.resolve(__dirname, '..', rel), 'utf8');
+
+  const poseStreamSrc = read('src/components/map/robotPoseStream.ts');
+  const jobStreamSrc = read('src/components/patrol/jobStateStream.ts');
+  assert.match(poseStreamSrc, /RN\$Bridgeless\s*===\s*true/);
+  assert.match(jobStreamSrc, /RN\$Bridgeless\s*===\s*true/);
+
+  const patrolWorkspaceSrc = read('src/components/patrol/StaffPatrolWorkspace.tsx');
+  const missionSrc = read('src/screens/main/MissionScreen.tsx');
+  assert.match(patrolWorkspaceSrc, /onRefreshParentJobsRef/);
+  assert.match(patrolWorkspaceSrc, /patrolFetchInFlightRef/);
+  assert.match(missionSrc, /onRefreshParentJobs=\{handleRefreshPatrolParentJobs\}/);
+
+  const patrolModalSrc = read('src/components/patrol/PatrolScheduleModal.tsx');
+  assert.match(patrolModalSrc, /primaryRobotRef/);
+
+  const alertSrc = read('src/screens/main/AlertScreen.tsx');
+  assert.match(alertSrc, /lastBatchProgressSyncAtRef/);
+  assert.match(alertSrc, /lastNormalBgPollAtRef/);
+
+  // Verify createDeliveryNotificationController skips fetchJobDetail once a job is cached as SUCCEEDED/CANCELLED/FAILED
+  const notifMod = loadTs('src/screens/main/deliveryNotifications.ts');
+  const receiverId = '66666666-6666-4666-8666-666666666666';
+  const doneJobId = '11111111-1111-4111-8111-111111111111';
+  let jobDetailHits = 0;
+
+  const ctrl = notifMod.createDeliveryNotificationController({
+    getBaseUrl: () => 'https://mediassistrover.duckdns.org/api/v1',
+    getAccountId: () => receiverId,
+    isAuthenticated: () => true,
+    isForeground: () => true,
+    fetchDeliveryCreatedAlerts: async () => [
+      {
+        alertId: 'aaaa1111-0000-4000-8000-000000000099',
+        notificationType: 'DELIVERY_CREATED',
+        status: 'OPEN',
+        serviceRequestId: '22222222-2222-4222-8222-222222222222',
+        dataJson: { jobId: doneJobId },
+        recipients: [{ accountId: receiverId }],
+      },
+    ],
+    fetchJobDetail: async (id) => {
+      jobDetailHits += 1;
+      return {
+        jobId: id,
+        serviceRequestId: '22222222-2222-4222-8222-222222222222',
+        status: 'SUCCEEDED',
+        inputJson: { expected_receiver_account_id: receiverId },
+      };
+    },
+    fetchDeliveryById: async (id) => ({
+      request: { serviceRequestId: id, requestType: 'DELIVERY', status: 'COMPLETED' },
+    }),
+    loadSeenKeys: async () => [],
+    saveSeenKeys: async () => {},
+    onSignal: () => {},
+    onStateChange: () => {},
+  });
+
+  await ctrl.syncNow();
+  assert.equal(jobDetailHits, 1);
+  // Subsequent background polls must NOT hit GET /jobs/{id} again for an already-SUCCEEDED job
+  await ctrl.syncNow();
+  await ctrl.syncNow();
+  assert.equal(jobDetailHits, 1);
 });

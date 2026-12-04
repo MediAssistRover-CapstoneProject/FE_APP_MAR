@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import { apiClient } from '../../api/client';
+import { userMessage } from '../../api/userMessage';
 import { useAuthStore } from '../../store/useAuthStore';
 import {
   canCancelDelivery, cancellationMessage, cancellationReason, ownsDelivery,
@@ -48,7 +49,11 @@ export function DeliveryCancelAction({ snapshot, accountId, refresh, unavailable
       setReceipt(cancellationMessage({ ...snapshot, job }));
       setOpen(false);
     } catch (e) {
-      if (current()) setError((e as { message?: string }).message || 'Chưa xác nhận được kết quả. Hãy làm mới trạng thái trước khi thử lại.');
+      if (current()) {
+        setError(
+          userMessage(e, 'Chưa xác nhận được kết quả. Hãy làm mới trạng thái trước khi thử lại.')
+        );
+      }
     } finally {
       if (current()) {
         try {

@@ -87,6 +87,7 @@ function loadMediaCallModalModule() {
       apiClient: { getBaseUrl: () => 'https://example.test/api/v1', getToken: () => '' },
     },
     '../../api/modules/mediaSession.api': { mediaSessionApi: {} },
+    '../../api/userMessage': { userMessage: (_value, fallback) => fallback },
   });
 }
 
@@ -288,13 +289,13 @@ test('classifyCameraMonitorOpenError translates MEDIA_CAMERA_CONNECTING, MEDIA_W
   assert.match(assistOnlyMsg, /ASSIST/i);
 });
 
-test('MediaCallModal WebView uses /observer-token for MONITOR fallback, keeps /join-token for ASSIST, and re-attaches pre-subscribed tracks on reconnect', async () => {
+test('MediaCallModal uses pre-scoped LiveKit credentials without sending a Staff token and re-attaches tracks on reconnect', async () => {
   const { buildMediaCallHtml } = loadMediaCallModalModule();
 
   async function runFallbackSim({ mode }) {
     const html = buildMediaCallHtml({
-      baseUrl: 'https://example.test/api/v1',
-      token: 'staff-jwt',
+      livekitUrl: 'wss://lk.example.test',
+      livekitToken: 'short-lived-scoped-livekit-token',
       robotId: 'robot-1',
       mode,
     });
@@ -439,17 +440,26 @@ test('MediaCallModal WebView uses /observer-token for MONITOR fallback, keeps /j
   }
 
   const monitorRes = await runFallbackSim({ mode: 'MONITOR' });
-  const obsCalls = monitorRes.fetchCalls.filter((c) => c.url.endsWith('/observer-token'));
-  assert.equal(obsCalls.length, 2);
-  assert.match(obsCalls[0].body.viewerId, UUID_REGEX);
-  assert.equal(obsCalls[0].body.viewerId, obsCalls[1].body.viewerId);
-  assert.equal(monitorRes.fetchCalls.some((c) => c.url.endsWith('/join-token')), false);
+  assert.equal(monitorRes.fetchCalls.length, 0);
   // 1 initial attach + 1 re-attach on Reconnected
   assert.equal(monitorRes.attachCalls, 2);
 
   const assistRes = await runFallbackSim({ mode: 'ASSIST' });
-  assert.equal(assistRes.fetchCalls.some((c) => c.url.endsWith('/join-token')), true);
-  assert.equal(assistRes.fetchCalls.some((c) => c.url.endsWith('/observer-token')), false);
+  assert.equal(assistRes.fetchCalls.length, 0);
+});
+
+test('MediaCallModal safely embeds scoped credentials and treats dynamic strings as JavaScript data', () => {
+  const { buildMediaCallHtml } = loadMediaCallModalModule();
+  const html = buildMediaCallHtml({
+    livekitUrl: 'wss://lk.example.test',
+    livekitToken: 'short-lived-scoped-livekit-token',
+    robotId: '</script><script>alert(1)</script>',
+    mode: 'MONITOR',
+  });
+  assert.match(html, /DIRECT_TOKEN = "short-lived-scoped-livekit-token"/);
+  assert.doesNotMatch(html, /staff-session-jwt|Authorization|fetch\s*\(|\/observer-token|\/join-token/i);
+  assert.doesNotMatch(html, /<\/script><script>alert\(1\)<\/script>/i);
+  assert.match(html, /\\u003c\/script/);
 });
 
 test('Contract checks across BackendRobotMonitorModal, AlertScreen, and MediaCallModal for shared MONITOR multi-viewer safety', () => {
@@ -464,8 +474,11 @@ test('Contract checks across BackendRobotMonitorModal, AlertScreen, and MediaCal
   assert.match(alertSrc, /handleAcceptSosCall[\s\S]*getJoinToken/);
 
   const callSrc = readWorkspaceFile('src/components/media/MediaCallModal.tsx');
-  assert.match(callSrc, /\/observer-token/);
-  assert.match(callSrc, /\/join-token/);
+  assert.doesNotMatch(callSrc, /\/observer-token/);
+  assert.doesNotMatch(callSrc, /\/join-token/);
+  assert.doesNotMatch(callSrc, /apiClient|Authorization/);
+  assert.match(callSrc, /originWhitelist=\{\['https:\/\/\*', 'http:\/\/\*', 'about:blank'\]\}/);
+  assert.match(callSrc, /Boolean\(livekitUrl && livekitToken\)/);
   assert.match(callSrc, /if \(mode === 'MONITOR' && !incidentId\)/);
   assert.match(callSrc, /attachRobotVideoTrack/);
 });

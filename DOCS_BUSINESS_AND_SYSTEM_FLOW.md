@@ -97,7 +97,7 @@ d:\UI app\
 
 1. **Điểm truy cập:** [`src/screens/auth/LoginScreen.tsx`](file:///d:/UI%20app/src/screens/auth/LoginScreen.tsx)
 2. **Cơ chế xử lý:**
-   - Nhân viên nhập `username` / `password`. Mặc định cấu hình tài khoản Staff Local: `dieuduong01` / `12345678`.
+   - Nhân viên nhập `username` / `password`. Dùng thông tin do quản trị viên cấp.
    - Gọi `POST /api/v1/auth/login` -> nhận `accessToken` (JWT) và `refreshToken`.
    - Token được gán vào `apiClient.setToken()` để tự động đính kèm header `Authorization: Bearer <token>` trong tất cả các request tiếp theo.
    - Gọi tiếp `GET /api/v1/staff/me` để lấy thông tin hồ sơ nhân viên (`StaffProfile`), chức danh (*Điều dưỡng trưởng*) và danh sách ca trực đang kích hoạt (`activeShifts`).

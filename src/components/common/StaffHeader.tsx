@@ -364,7 +364,7 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
       if (!mountedRef.current) return;
       setUploadFeedback({
         kind: 'error',
-        message: err?.message || 'Không thể mở thư viện ảnh trên thiết bị.',
+        message: 'Không thể mở thư viện ảnh trên thiết bị.',
       });
     }
   };
@@ -388,7 +388,7 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
       if (!mountedRef.current) return;
       setUploadFeedback({
         kind: 'error',
-        message: err?.message || 'Không thể yêu cầu quyền Camera.',
+        message: 'Không thể yêu cầu quyền camera.',
       });
     }
   };
@@ -446,7 +446,7 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
       if (!mountedRef.current) return;
       setUploadFeedback({
         kind: 'error',
-        message: err?.message || 'Không chụp được ảnh. Vui lòng thử lại hoặc chọn ảnh từ thư viện.',
+        message: 'Không chụp được ảnh. Vui lòng thử lại hoặc chọn ảnh từ thư viện.',
       });
     } finally {
       if (mountedRef.current) setIsCapturingPhoto(false);
@@ -622,8 +622,7 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
           <>
             <View {...headerPanHandlers} style={styles.profileHeaderRow}>
               <View>
-                <Text style={styles.profileCategoryLabel}>HỆ THỐNG Y TẾ · STAFF PROFILE</Text>
-                <Text style={styles.profileModalTitle}>Hồ sơ nhân viên & Ca trực</Text>
+                <Text style={styles.profileModalTitle}>Hồ sơ nhân viên</Text>
               </View>
               <TouchableOpacity
                 onPress={() => {
@@ -662,8 +661,7 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
                 <View style={{ flex: 1 }}>
                   <Text style={styles.profileFullName}>{displayName}</Text>
                   <Text style={styles.profileAccountCode}>
-                    Tài khoản: {staffData?.account?.username || user?.username || 'staff'} ·{' '}
-                    {staffData?.account?.role || 'STAFF'}
+                    {staffData?.account?.username || user?.username || 'Nhân viên'}
                   </Text>
                   <Text style={styles.profileContact}>
                     📧 {staffData?.account?.email || 'Chưa cập nhật'} · 📱{' '}
@@ -686,12 +684,6 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
                 </View>
 
                 <Text style={styles.faceDescText}>{faceEnrollmentDisplay.description}</Text>
-
-                {faceEnrollmentDisplay.avatarVersion ? (
-                  <Text style={styles.faceVersionText} selectable>
-                    Avatar revision: {faceEnrollmentDisplay.avatarVersion}
-                  </Text>
-                ) : null}
 
                 <View
                   style={[
@@ -725,7 +717,7 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
                     activeOpacity={0.85}
                   >
                     <Camera size={15} color="#FFFFFF" />
-                    <Text style={styles.facePrimaryBtnText}>Cập nhật ảnh khuôn mặt</Text>
+                    <Text style={styles.facePrimaryBtnText}>Cập nhật ảnh</Text>
                   </TouchableOpacity>
 
                   <TouchableOpacity
@@ -741,7 +733,7 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
                     ) : (
                       <RefreshCw size={14} color={Colors.actionSurface} />
                     )}
-                    <Text style={styles.faceSecondaryBtnText}>Làm mới trạng thái</Text>
+                    <Text style={styles.faceSecondaryBtnText}>Làm mới</Text>
                   </TouchableOpacity>
                 </View>
 
@@ -749,7 +741,7 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
                 {(showAvatarChooser || selectedCandidate || isCameraCaptureOpen) && (
                   <View style={styles.avatarUploadCard}>
                     <Text style={styles.avatarGuideHint}>
-                      Chọn ảnh có đúng 1 khuôn mặt rõ nét, nhìn thẳng, đủ sáng (JPG, PNG hoặc WebP · tối đa 2 MiB). Chất lượng nhận diện do AI/BE kiểm tra khi duyệt.
+                      Chọn ảnh nhìn thẳng, đủ sáng và chỉ có một khuôn mặt. Dùng JPG, PNG hoặc WebP, tối đa 2 MiB.
                     </Text>
 
                     {!isCameraCaptureOpen && (
@@ -842,15 +834,10 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
                           />
                           <View style={{ flex: 1 }}>
                             <Text style={styles.previewFileName} numberOfLines={1}>
-                              {previewValidation?.normalizedFileName ||
-                                selectedCandidate.fileName ||
-                                'staff-avatar.jpg'}
+                              Ảnh đã chọn
                             </Text>
                             <Text style={styles.previewMetaText}>
-                              {previewValidation?.normalizedMimeType ||
-                                selectedCandidate.mimeType ||
-                                'Ảnh đã chọn'}{' '}
-                              · {formatFileSizeVi(selectedCandidate.fileSize)}
+                              {formatFileSizeVi(selectedCandidate.fileSize)}
                             </Text>
                             {previewValidation && !previewValidation.valid && (
                               <Text style={styles.previewErrorText}>
@@ -953,7 +940,7 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
                     <View style={{ flex: 1, marginLeft: 6 }}>
                       <Text style={styles.infoGridLabel}>MÃ NHÂN VIÊN</Text>
                       <Text style={styles.infoGridValue}>
-                        {staffData?.staffProfile?.staffCode || 'STF-TEST-001'}
+                        {staffData?.staffProfile?.staffCode || 'Chưa cập nhật'}
                       </Text>
                     </View>
                   </View>
@@ -972,7 +959,7 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
 
               {/* Active Shifts */}
               <View style={styles.infoSection}>
-                <Text style={styles.sectionHeaderTitle}>CA TRỰC ĐANG HIỆU LỰC (SHIFTS)</Text>
+                <Text style={styles.sectionHeaderTitle}>CA TRỰC HIỆN TẠI</Text>
                 {activeShift ? (
                   <View style={styles.shiftCard}>
                     <View style={styles.shiftCardTop}>
@@ -1005,7 +992,7 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
                   </View>
                 ) : (
                   <View style={styles.shiftCard}>
-                    <Text style={styles.shiftTitle}>Backend chưa có ca trực được phân công.</Text>
+                    <Text style={styles.shiftTitle}>Chưa có ca trực được phân công.</Text>
                   </View>
                 )}
               </View>
@@ -1017,7 +1004,7 @@ export const StaffHeader: React.FC<StaffHeaderProps> = ({
                 setIsCameraCaptureOpen(false);
                 setShowProfileModal(false);
                 navigation.navigate('FirstLoginPasswordChange', {
-                  username: user?.username || staffData?.account?.username || 'staff1',
+                  username: user?.username || staffData?.account?.username || '',
                   staffCode: staffData?.staffProfile?.staffCode || user?.accountCode || 'STF-001',
                 });
               }}
@@ -1243,11 +1230,6 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     color: Colors.textSecondary,
     marginBottom: 6,
-  },
-  faceVersionText: {
-    fontSize: 11,
-    color: Colors.textMuted,
-    marginBottom: 8,
   },
   faceGuidanceBox: {
     flexDirection: 'row',

@@ -31,7 +31,6 @@ import {
   BadgeCheck,
 } from 'lucide-react-native';
 import { useAuthStore } from '../../store/useAuthStore';
-import { apiClient } from '../../api/client';
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList, 'FirstLoginPasswordChange'>;
 type ScreenRouteProp = RouteProp<RootStackParamList, 'FirstLoginPasswordChange'>;
@@ -40,20 +39,11 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
   const navigation = useNavigation<NavigationProp>();
   const route = useRoute<ScreenRouteProp>();
 
-  const {
-    username: initialUsername = '',
-    currentPassword: initialCurrentPassword = '',
-    staffCode: initialStaffCode = '',
-  } = route.params || {};
-
+  const initialUsername = route.params?.username || '';
   const { changePassword, login, logout, isLoading, error: storeError, clearError } = useAuthStore();
 
-  // Bắt buộc nhập Mã nhân viên (Staff Code) để xác định đúng tài khoản y tế
-  const [staffCode, setStaffCode] = useState(
-    initialStaffCode || (initialUsername ? initialUsername.toUpperCase() : 'STF-001')
-  );
-  const [accountUsername, setAccountUsername] = useState(initialUsername || 'staff1');
-  const [currentPassword, setCurrentPassword] = useState(initialCurrentPassword || '12345678');
+  const [accountUsername, setAccountUsername] = useState(initialUsername);
+  const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
 
@@ -65,7 +55,7 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Tiêu chuẩn kiểm tra
-  const hasStaffCode = staffCode.trim().length > 0;
+  const hasUsername = accountUsername.trim().length > 0;
   const hasMinLength = newPassword.length >= 8;
   const isDifferentFromCurrent = newPassword.length > 0 && newPassword !== currentPassword;
   const isMatchingConfirm = confirmPassword.length > 0 && newPassword === confirmPassword;
@@ -109,11 +99,9 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
     setErrorMessage('');
     clearError();
 
-    const cleanStaffCode = staffCode.trim();
-    const cleanUsername = accountUsername.trim() || 'staff1';
-
-    if (!cleanStaffCode) {
-      setErrorMessage('Vui lòng nhập Mã nhân viên (Staff Code) để xác định tài khoản cần đổi mật khẩu.');
+    const cleanUsername = accountUsername.trim();
+    if (!cleanUsername) {
+      setErrorMessage('Vui lòng nhập tên tài khoản của bạn.');
       return;
     }
     if (!currentPassword) {
@@ -135,19 +123,10 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
 
     setIsSubmitting(true);
     try {
-      // 1. Kiểm tra phiên xác thực (ưu tiên token đã có sẵn trong apiClient hoặc useAuthStore)
-      const existingToken = apiClient.getToken() || useAuthStore.getState().token;
-      if (!existingToken) {
-        // Chỉ đăng nhập nếu chưa có session
+      if (!useAuthStore.getState().mustChangePassword || initialUsername !== cleanUsername) {
         const loggedIn = await login(cleanUsername, currentPassword);
         if (!loggedIn) {
-          const authError = useAuthStore.getState().error;
-          if (authError?.includes('khóa tạm thời')) {
-            setErrorMessage('Tài khoản ' + cleanUsername + ' đang bị khóa tạm thời do nhập sai mật khẩu quá 5 lần. Vui lòng đợi 15 phút hoặc thử tài khoản khác (ví dụ: staff2).');
-          } else {
-            setErrorMessage(authError || 'Tên đăng nhập hoặc mật khẩu tạm thời không đúng. Vui lòng kiểm tra lại!');
-          }
-          setIsSubmitting(false);
+          setErrorMessage(useAuthStore.getState().error || 'Hãy kiểm tra tài khoản và mật khẩu tạm thời.');
           return;
         }
       }
@@ -155,13 +134,7 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
       // 2. Gọi API đổi mật khẩu (PUT /api/v1/auth/change-password)
       const changed = await changePassword(currentPassword, newPassword);
       if (!changed) {
-        const authError = storeError || useAuthStore.getState().error;
-        if (authError?.includes('khóa tạm thời')) {
-          setErrorMessage('Tài khoản đang bị khóa tạm thời. Vui lòng đợi 15 phút để hệ thống tự động mở khóa.');
-        } else {
-          setErrorMessage(authError || 'Không thể đổi mật khẩu. Vui lòng kiểm tra lại mật khẩu tạm thời hiện tại!');
-        }
-        setIsSubmitting(false);
+        setErrorMessage(useAuthStore.getState().error || 'Không thể đổi mật khẩu. Vui lòng thử lại.');
         return;
       }
 
@@ -170,7 +143,7 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
       if (reLoggedIn) {
         Alert.alert(
           'Kích hoạt tài khoản thành công',
-          `Tài khoản nhân viên [${cleanStaffCode}] (${cleanUsername}) đã được cập nhật mật khẩu mới và kích hoạt thành công trên hệ thống MediAssistRover.`,
+          'Bạn có thể bắt đầu ca trực bằng mật khẩu mới.',
           [
             {
               text: 'Bắt đầu sử dụng',
@@ -197,13 +170,8 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
           ]
         );
       }
-    } catch (err: any) {
-      const msg = err?.message || '';
-      if (msg.includes('khóa tạm thời')) {
-        setErrorMessage('Tài khoản đang bị khóa tạm thời trong 15 phút do nhập sai mật khẩu 5 lần. Vui lòng chờ mở khóa.');
-      } else {
-        setErrorMessage(msg || 'Có lỗi xảy ra khi đổi mật khẩu. Vui lòng thử lại.');
-      }
+    } catch {
+      setErrorMessage('Không thể đổi mật khẩu. Vui lòng thử lại.');
     } finally {
       setIsSubmitting(false);
     }
@@ -219,14 +187,6 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
-        {/* Banner cảnh báo bắt buộc */}
-        <View style={styles.topNotice}>
-          <ShieldAlert size={20} color="#B45309" />
-          <Text style={styles.topNoticeText}>
-            YÊU CẦU MÃ NHÂN VIÊN ĐỂ XÁC THỰC ĐỔI MẬT KHẨU LẦN ĐẦU
-          </Text>
-        </View>
-
         {/* Header màn hình */}
         <View style={styles.headerBox}>
           <View style={styles.iconCircle}>
@@ -234,31 +194,8 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
           </View>
           <Text style={styles.title}>Kích hoạt & Đổi mật khẩu</Text>
           <Text style={styles.subtitle}>
-            Nhập chính xác Mã nhân viên y tế được cấp để hệ thống nhận diện đúng tài khoản và cập nhật mật khẩu mới.
+            Dùng mật khẩu tạm thời do quản trị viên cấp để đặt mật khẩu mới.
           </Text>
-        </View>
-
-        {/* Thẻ hiển thị tài khoản nhận diện */}
-        <View style={styles.accountCard}>
-          <View style={styles.accountRow}>
-            <View style={styles.accountAvatar}>
-              <BadgeCheck size={20} color={Colors.primary} />
-            </View>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.accountLabel}>ĐỊNH DANH NHÂN VIÊN</Text>
-              <Text style={styles.accountUsername}>
-                {staffCode.trim() ? staffCode.trim().toUpperCase() : 'Chưa nhập mã nhân viên'}
-              </Text>
-              <Text style={styles.accountSubUsername}>
-                Tài khoản: {accountUsername.trim() || 'staff1'}
-              </Text>
-            </View>
-            <View style={[styles.statusBadge, hasStaffCode && styles.statusBadgeActive]}>
-              <Text style={[styles.statusBadgeText, hasStaffCode && styles.statusBadgeTextActive]}>
-                {hasStaffCode ? 'Đã nhận diện' : 'Cần nhập mã'}
-              </Text>
-            </View>
-          </View>
         </View>
 
         {/* Hộp thông báo lỗi nếu có */}
@@ -271,33 +208,9 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
 
         {/* Form nhập liệu */}
         <View style={styles.formCard}>
-          {/* 1. MÃ NHÂN VIÊN (STAFF CODE) - BẮT BUỘC */}
-          <Text style={styles.label}>
-            Mã nhân viên (Staff Code) <Text style={styles.requiredMark}>*</Text>
-          </Text>
-          <View style={[styles.inputWrapper, !hasStaffCode && styles.inputWrapperHighlight]}>
-            <BadgeCheck size={18} color={hasStaffCode ? Colors.primary : Colors.textMuted} style={styles.inputIcon} />
-            <TextInput
-              style={styles.input}
-              value={staffCode}
-              onChangeText={(text) => {
-                setStaffCode(text);
-                if (!accountUsername) {
-                  setAccountUsername(text.toLowerCase());
-                }
-              }}
-              placeholder="VD: STF-001 hoặc staff1"
-              placeholderTextColor={Colors.textMuted}
-              autoCapitalize="characters"
-            />
-          </View>
-          <Text style={styles.inputHelperText}>
-            Mã nhân viên y tế do điều phối bệnh viện hoặc phòng CNTT cấp.
-          </Text>
-
           {/* 2. TÊN TÀI KHOẢN (USERNAME) */}
           <Text style={[styles.label, { marginTop: 14 }]}>
-            Tên đăng nhập (Username)
+            Tên tài khoản
           </Text>
           <View style={styles.inputWrapper}>
             <User size={18} color={Colors.textMuted} style={styles.inputIcon} />
@@ -305,7 +218,7 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
               style={styles.input}
               value={accountUsername}
               onChangeText={setAccountUsername}
-              placeholder="VD: staff1 hoặc staff2"
+              placeholder="Nhập tên tài khoản"
               placeholderTextColor={Colors.textMuted}
               autoCapitalize="none"
             />
@@ -418,17 +331,6 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
           {/* Danh sách tiêu chuẩn mật khẩu */}
           <View style={styles.criteriaList}>
             <View style={styles.criteriaItem}>
-              {hasStaffCode ? (
-                <Check size={15} color="#059669" />
-              ) : (
-                <X size={15} color="#94A3B8" />
-              )}
-              <Text style={[styles.criteriaText, hasStaffCode && styles.criteriaTextValid]}>
-                Đã cung cấp Mã nhân viên hợp lệ
-              </Text>
-            </View>
-
-            <View style={styles.criteriaItem}>
               {hasMinLength ? (
                 <Check size={15} color="#059669" />
               ) : (
@@ -468,17 +370,17 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
           <TouchableOpacity
             style={[
               styles.submitBtn,
-              (!hasStaffCode || !hasMinLength || !isDifferentFromCurrent || !isMatchingConfirm || isSubmitting || isLoading) &&
+              (!hasUsername || !hasMinLength || !isDifferentFromCurrent || !isMatchingConfirm || isSubmitting || isLoading) &&
                 styles.submitBtnDisabled,
             ]}
             onPress={handleSubmit}
-            disabled={!hasStaffCode || !hasMinLength || !isDifferentFromCurrent || !isMatchingConfirm || isSubmitting || isLoading}
+            disabled={!hasUsername || !hasMinLength || !isDifferentFromCurrent || !isMatchingConfirm || isSubmitting || isLoading}
           >
             {isSubmitting || isLoading ? (
               <ActivityIndicator size="small" color="#FFFFFF" />
             ) : (
               <>
-                <Text style={styles.submitBtnText}>Xác thực mã nhân viên & Kích hoạt</Text>
+                <Text style={styles.submitBtnText}>Kích hoạt tài khoản</Text>
                 <ArrowRight size={18} color="#FFFFFF" />
               </>
             )}

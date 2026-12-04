@@ -45,7 +45,7 @@ import {
 import WebView from 'react-native-webview';
 import type { WebViewMessageEvent } from 'react-native-webview';
 import { Colors } from '../../constants/theme';
-import { apiClient } from '../../api/client';
+import { userMessage } from '../../api/userMessage';
 import {
   mediaSessionApi,
   MediaSessionMode,
@@ -194,8 +194,6 @@ export function statusColor(s: CallStatus): string {
 // ─── Build injectable HTML page ──────────────────────────────────────────────
 
 export function buildMediaCallHtml(params: {
-  baseUrl: string;
-  token?: string;
   livekitUrl?: string;
   livekitToken?: string;
   robotId?: string;
@@ -203,11 +201,17 @@ export function buildMediaCallHtml(params: {
   incidentId?: string;
   existingSessionId?: string;
 }): string {
-  const { baseUrl, token, livekitUrl, livekitToken, robotId, mode, incidentId, existingSessionId } = params;
+  const { livekitUrl, livekitToken, robotId, mode, incidentId, existingSessionId } = params;
+  const scriptValue = (value: string | undefined) =>
+    JSON.stringify(value || '')
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
   const isViewOnly = mode !== 'ASSIST';
   // LiveKit Client kết nối trực tiếp phòng media.
   // Chế độ MONITOR (isViewOnly === true): không tạo <audio>, autoSubscribe = false, chỉ subscribe track Video từ đúng robot-<robotId>.
-  // Ưu tiên dùng livekitUrl và livekitToken từ BE cấp riêng cho phiên mà không cần nhúng Staff JWT vào WebView.
+  // WebView only receives the short-lived, session-scoped LiveKit credentials.
   return `
 <!DOCTYPE html>
 <html lang="vi">
@@ -271,19 +275,17 @@ export function buildMediaCallHtml(params: {
       window.ReactNativeWebView.postMessage(JSON.stringify({
         type: 'status',
         status: 'ERROR',
-        error: 'JS Error: ' + msg
+        error: 'Không thể kết nối camera robot.'
       }));
     } catch(e) {}
   };
-  const API = '${baseUrl}';
-  const TOKEN = '${token || ''}';
-  const DIRECT_URL = '${livekitUrl || ''}';
-  const DIRECT_TOKEN = '${livekitToken || ''}';
-  const ROBOT_ID = '${robotId || ''}';
-  const MODE = '${mode}';
+  const DIRECT_URL = ${scriptValue(livekitUrl)};
+  const DIRECT_TOKEN = ${scriptValue(livekitToken)};
+  const ROBOT_ID = ${scriptValue(robotId)};
+  const MODE = ${scriptValue(mode)};
   const IS_VIEW_ONLY = ${isViewOnly ? 'true' : 'false'};
-  const INCIDENT_ID = '${incidentId || ''}';
-  const EXISTING_SESSION = '${existingSessionId || ''}';
+  const INCIDENT_ID = ${scriptValue(incidentId)};
+  const EXISTING_SESSION = ${scriptValue(existingSessionId)};
 
   const videoEl = document.getElementById('remote-video');
   const audioEl = IS_VIEW_ONLY ? null : document.getElementById('remote-audio');
@@ -295,7 +297,6 @@ export function buildMediaCallHtml(params: {
   let currentSessionId = EXISTING_SESSION || null;
   let micTrack = null;
   let isMicEnabled = false;
-  let statusPollTimer = null;
   let hasVideoFrame = false;
   let videoTimeoutTimer = null;
   let attachedVideoTrack = null;
@@ -314,56 +315,6 @@ export function buildMediaCallHtml(params: {
     } else {
       statusOverlay.classList.remove('hidden');
       liveBadge.classList.remove('show');
-    }
-  }
-
-  async function apiCall(method, path, body) {
-    const opts = {
-      method,
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'Authorization': 'Bearer ' + TOKEN
-      }
-    };
-    if (body) opts.body = JSON.stringify(body);
-    const res = await fetch(API + path, opts);
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.message || 'API error ' + res.status);
-    }
-    return res.json();
-  }
-
-  function generateViewerUuid() {
-    if (typeof window !== 'undefined' && window.crypto && typeof window.crypto.randomUUID === 'function') {
-      try {
-        return window.crypto.randomUUID();
-      } catch(e) {}
-    }
-    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
-      var r = (Math.random() * 16) | 0;
-      var v = c === 'x' ? r : (r & 0x3) | 0x8;
-      return v.toString(16);
-    });
-  }
-
-  async function requestObserverToken(targetSessionId) {
-    var viewerId = generateViewerUuid();
-    var deadline = Date.now() + 10000;
-    while (true) {
-      try {
-        return await apiCall('POST', '/media-sessions/' + encodeURIComponent(targetSessionId) + '/observer-token', {
-          viewerId: viewerId
-        });
-      } catch (err) {
-        var msg = String((err && err.message) || '').toUpperCase();
-        if (!msg.includes('MEDIA_CAMERA_CONNECTING') || Date.now() >= deadline) {
-          throw err;
-        }
-        setStatus('Đang chờ robot kết nối camera...', false);
-        await new Promise(function(resolve) { setTimeout(resolve, 400); });
-      }
     }
   }
 
@@ -392,67 +343,17 @@ export function buildMediaCallHtml(params: {
 
   async function startCall() {
     try {
-      let joinUrl = DIRECT_URL;
-      let joinToken = DIRECT_TOKEN;
-
-      // Nếu chưa có sẵn URL/Token LiveKit từ Native App, đàm phán qua API Backend
+      const joinUrl = DIRECT_URL;
+      const joinToken = DIRECT_TOKEN;
       if (!joinUrl || !joinToken) {
-        if (!TOKEN) throw new Error('Không có vé LiveKit hoặc mã phiên kết nối.');
-        sendToApp('status', { status: 'LOGGING_IN' });
-        setStatus('Đang xác thực...', false);
-        const me = await apiCall('GET', '/auth/me');
-        sendToApp('user', { name: me.fullName, role: me.role });
-
-        let session;
-        if (EXISTING_SESSION) {
-          if (!IS_VIEW_ONLY) {
-            sendToApp('status', { status: 'ACCEPTING' });
-            setStatus('Đang nhận phiên khẩn cấp...', false);
-            try {
-              session = await apiCall('POST', '/media-sessions/' + EXISTING_SESSION + '/accept', {});
-            } catch(e) {
-              session = await apiCall('GET', '/media-sessions/' + EXISTING_SESSION);
-            }
-          } else {
-            session = await apiCall('GET', '/media-sessions/' + EXISTING_SESSION);
-            if (!session.staffAccountId || session.state === 'RINGING') {
-              try {
-                session = await apiCall('POST', '/media-sessions/' + EXISTING_SESSION + '/accept', {});
-              } catch(e) {}
-            }
-          }
-        } else if (ROBOT_ID) {
-          sendToApp('status', { status: 'CREATING_SESSION' });
-          setStatus(IS_VIEW_ONLY ? 'Đang kết nối camera chỉ xem...' : 'Đang kết nối camera & loa mic...', false);
-          const body = { robotId: ROBOT_ID, mode: IS_VIEW_ONLY ? 'MONITOR' : 'ASSIST' };
-          if (INCIDENT_ID) body.incidentId = INCIDENT_ID;
-          session = await apiCall('POST', '/media-sessions', body);
-          if ((!IS_VIEW_ONLY || INCIDENT_ID || !session.staffAccountId) && session.state === 'RINGING') {
-            sendToApp('status', { status: 'ACCEPTING' });
-            session = await apiCall('POST', '/media-sessions/' + session.sessionId + '/accept', {});
-          }
-        } else {
-          throw new Error('Chưa có ID robot hoặc phiên đang mở');
-        }
-
-        currentSessionId = session.sessionId;
-        sendToApp('session', { sessionId: session.sessionId });
-
-        sendToApp('status', { status: 'CONNECTING' });
-        setStatus('Đang kết nối LiveKit WebRTC...', false);
-        const join = IS_VIEW_ONLY
-          ? await requestObserverToken(session.sessionId)
-          : await apiCall('POST', '/media-sessions/' + session.sessionId + '/join-token', {});
-        joinUrl = join.url;
-        joinToken = join.token;
-      } else {
-        if (currentSessionId) {
-          sendToApp('session', { sessionId: currentSessionId });
-        }
+        throw new Error('SESSION_NOT_READY');
+      }
+      if (currentSessionId) {
+        sendToApp('session', { sessionId: currentSessionId });
       }
 
       sendToApp('status', { status: 'CONNECTING' });
-      setStatus('Đang kết nối LiveKit WebRTC...', false);
+      setStatus('Đang kết nối camera robot...', false);
 
       room = new LivekitClient.Room({
         adaptiveStream: true,
@@ -633,50 +534,22 @@ export function buildMediaCallHtml(params: {
           isMicEnabled = true;
           sendToApp('mic', { enabled: true });
         } catch(e) {
-          console.warn('Mic auto-enable error:', e);
+          console.warn('Unable to enable microphone.');
           isMicEnabled = false;
-          sendToApp('mic', { enabled: false, error: 'Chưa thể bật micro: ' + (e.message || 'Kiểm tra quyền micro') });
+          sendToApp('mic', { enabled: false, error: 'Chưa thể bật micro. Hãy kiểm tra quyền truy cập.' });
         }
 
         // Khởi động phát âm thanh loa từ robot
         await room.startAudio().catch(() => {});
       }
 
-      // Start status polling nếu có TOKEN
-      if (currentSessionId && TOKEN) {
-        statusPollTimer = setInterval(async () => {
-          try {
-            const s = await apiCall('GET', '/media-sessions/' + currentSessionId);
-            if (s.state === 'ENDED' || s.state === 'FAILED' || s.state === 'EXPIRED') {
-              sendToApp('status', {
-                status: s.state,
-                sessionId: currentSessionId,
-                reason: s.endReason,
-                backendSession: s,
-              });
-              setStatus(
-                s.state === 'ENDED'
-                  ? 'Phiên đã kết thúc'
-                  : s.state === 'EXPIRED'
-                  ? 'Phiên đã hết hạn'
-                  : 'Phiên gặp lỗi',
-                false
-              );
-              cleanup();
-            }
-          } catch(e) {}
-        }, 5000);
-      }
-
     } catch (err) {
-      const msg = err.message || 'Lỗi không xác định';
-      sendToApp('status', { status: 'ERROR', error: msg });
-      setStatus('Lỗi: ' + msg, false);
+      sendToApp('status', { status: 'ERROR', error: 'Không thể kết nối camera robot.' });
+      setStatus('Không thể kết nối camera robot. Vui lòng thử lại.', false);
     }
   }
 
   function cleanup() {
-    if (statusPollTimer) { clearInterval(statusPollTimer); statusPollTimer = null; }
     if (room) { room.disconnect(); room = null; }
   }
 
@@ -694,10 +567,6 @@ export function buildMediaCallHtml(params: {
         cleanup();
       } else if (msg.type === 'endCall') {
         const reason = msg.reason || (IS_VIEW_ONLY ? 'STAFF_ENDED_VIEW' : 'STAFF_ENDED');
-        if (currentSessionId && (!IS_VIEW_ONLY || INCIDENT_ID)) {
-          apiCall('POST', '/media-sessions/' + currentSessionId + '/end', { reason })
-            .catch(() => {});
-        }
         cleanup();
         sendToApp('status', { status: 'ENDED', sessionId: currentSessionId, reason });
       } else if (msg.type === 'toggleAudio') {
@@ -828,7 +697,9 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
           const nextStatus = msg.status as CallStatus;
           const resolvedSessionId = (msg.sessionId || sessionId || existingSessionId) || undefined;
           setCallStatus(nextStatus);
-          if (msg.error) setErrorMsg(msg.error);
+          if (msg.error) {
+            setErrorMsg(userMessage(msg.error, 'Không thể kết nối camera robot.'));
+          }
 
           if (nextStatus === 'ENDED' && !isEndingRef.current) {
             emitSessionEndOnce({
@@ -894,7 +765,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
         case 'mic':
           setMicEnabled(!!msg.enabled);
           if (msg.error) {
-            setMicError(msg.error);
+            setMicError(userMessage(msg.error, 'Chưa thể bật micro. Hãy kiểm tra quyền truy cập.'));
           } else {
             setMicError(null);
           }
@@ -972,7 +843,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
       } catch (err: any) {
         endErrorMessage = err?.message || null;
         endErrorStatus = typeof err?.status === 'number' ? err.status : undefined;
-        console.log('Error ending media session on server:', err);
+        console.warn('Unable to end media session on server.', endErrorStatus || 'request failed');
         backendSession = await mediaSessionApi.getSession(targetSessionId).catch(() => null);
       }
 
@@ -990,10 +861,12 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
         const label = mode === 'ASSIST' ? 'Kết thúc cuộc gọi' : 'Kết thúc xem';
         Alert.alert(
           'Chưa kết thúc được phiên trên máy chủ',
-          endErrorMessage ||
-            (srvState
-              ? `Phiên media vẫn đang ở trạng thái ${srvState}. Vui lòng bấm "${label}" để thử lại.`
-              : `Không thể xác nhận đã kết thúc phiên với máy chủ. Vui lòng thử bấm "${label}" lại.`)
+          userMessage(
+            endErrorMessage,
+            srvState
+              ? `Phiên chưa kết thúc trên máy chủ (${srvState}). Vui lòng bấm "${label}" để thử lại.`
+              : `Không thể xác nhận đã kết thúc phiên. Vui lòng bấm "${label}" lại.`
+          )
         );
         return;
       }
@@ -1007,7 +880,9 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
         robotId,
         uiStatus: srvState || 'ENDED',
         endReason: backendSession?.endReason || endReason,
-        error: endErrorMessage || undefined,
+        error: endErrorMessage
+          ? userMessage(endErrorMessage, 'Không thể kết thúc phiên media.')
+          : undefined,
         backendSession,
       });
       onClose({ sessionId: targetSessionId, incidentId });
@@ -1101,12 +976,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
   }, [callStatus, mode, handleDismissOnly, performEndCall]);
 
   // Build the HTML
-  const baseUrl = apiClient.getBaseUrl();
-  // Nếu đã có vé LiveKit riêng từ BE thì giữ Staff JWT an toàn bên ngoài WebView
-  const token = livekitToken ? '' : (apiClient.getToken() || '');
   const htmlContent = buildMediaCallHtml({
-    baseUrl,
-    token,
     livekitUrl,
     livekitToken,
     robotId,
@@ -1115,16 +985,16 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
     existingSessionId,
   });
 
-  const displayErrorText =
-    externalError ||
-    errorMsg ||
-    (callStatus === 'TIMEOUT'
+  const displayErrorText = userMessage(
+    externalError || errorMsg,
+    callStatus === 'TIMEOUT'
       ? 'Hết thời gian chờ khung hình camera robot. Vui lòng thử lại.'
       : callStatus === 'CAMERA_LOST'
       ? 'Mất tín hiệu hình ảnh từ camera robot.'
       : callStatus === 'EXPIRED'
       ? 'Phiên xem camera đã hết hạn.'
-      : 'Không thể kết nối camera robot.');
+      : 'Không thể kết nối camera robot.'
+  );
   const resolvedEndLabel = endButtonLabel || (isAssist ? 'Kết thúc cuộc gọi' : 'Kết thúc xem');
 
   return (
@@ -1166,22 +1036,22 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
 
         {/* WebView */}
         <View style={styles.webviewContainer}>
-          {visible && !externalError && (
+          {visible && !externalError && Boolean(livekitUrl && livekitToken) && (
             <WebView
               key={`${existingSessionId || robotId || 'cam'}-${mode}-${reloadNonce}`}
               ref={webViewRef}
               source={{ html: htmlContent, baseUrl: 'https://mediassistrover.duckdns.org' }}
               style={styles.webview}
-              originWhitelist={['*']}
+              originWhitelist={['https://*', 'http://*', 'about:blank']}
               javaScriptEnabled
               domStorageEnabled
               mediaPlaybackRequiresUserAction={false}
               allowsInlineMediaPlayback
               mediaCapturePermissionGrantType={isAssist ? 'grant' : 'deny'}
               onMessage={handleMessage}
-              onError={(e: any) => {
+              onError={() => {
                 setCallStatus('ERROR');
-                setErrorMsg(e.nativeEvent.description);
+                setErrorMsg('Không thể kết nối camera robot. Vui lòng thử lại.');
               }}
             />
           )}
@@ -1260,7 +1130,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
               incidentStatus === 'CLOSED' ||
               incidentStatus === 'FALSE_ALARM' ? (
               <Text style={styles.verifyHintText}>
-                Sự cố đã chuyển sang trạng thái {incidentStatus}.
+                Sự cố đã kết thúc. Bạn không thể tiếp tục cuộc gọi này.
               </Text>
             ) : canConfirmIncident ? (
               <View style={styles.verifyActionContainer}>

@@ -3,6 +3,7 @@ import type { MediaSessionResponse } from '../../api/modules/mediaSession.api';
 import {
   classifyEmergencyAlertKind,
   EmergencyAlertKind,
+  isBatteryAlert,
   isTerminalIncidentStatus,
   needsIncidentLookupForSosClassification,
 } from './sosDecision';
@@ -85,7 +86,7 @@ export function pickNextUrgentAlertToPrompt(params: {
 
   const candidates: UrgentAlertCandidate[] = [];
   for (const alert of alerts || []) {
-    if (!alert?.alertId || alert.status !== 'OPEN') continue;
+    if (!alert?.alertId || alert.status !== 'OPEN' || isBatteryAlert(alert)) continue;
     if (promptedAlertIds.has(alert.alertId)) continue;
 
     const linkedInc = alert.incidentId ? incidentById.get(alert.incidentId) : undefined;
@@ -139,7 +140,7 @@ export function findMatchingRingingAssistAlert(params: {
     if (!session.incidentId) continue;
 
     const matchingAlert = (alerts || []).find((a) => {
-      if (a.incidentId !== session.incidentId) return false;
+      if (a.incidentId !== session.incidentId || isBatteryAlert(a)) return false;
       const resolvedRobotId = resolveRobotId(a);
       return !resolvedRobotId || !session.robotId || resolvedRobotId === session.robotId;
     });

@@ -131,7 +131,7 @@ export const SOSCallModal: React.FC<SOSCallModalProps> = ({
                   try {
                     await alertApi.acknowledgeAlert(alertId);
                   } catch (err) {
-                    console.log('Error acknowledging SOS alert:', err);
+                    console.warn('Unable to acknowledge SOS alert.');
                   } finally {
                     setIsAccepting(false);
                   }

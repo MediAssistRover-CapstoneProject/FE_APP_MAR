@@ -202,7 +202,7 @@ export const SOSStreamModal: React.FC<SOSStreamModalProps> = ({
               try {
                 await incidentApi.startIncident(incidentId);
               } catch (err) {
-                console.log('Error dispatching robot to incident:', err);
+                console.warn('Unable to start incident dispatch.');
               } finally {
                 setIsDispatching(false);
               }
@@ -286,7 +286,7 @@ export const SOSStreamModal: React.FC<SOSStreamModalProps> = ({
                             await alertApi.resolveAlert(alertId);
                             if (onResolve) onResolve(alertId);
                           } catch (err) {
-                            console.log('Error resolving alert:', err);
+                            console.warn('Unable to resolve SOS alert.');
                           } finally {
                             setIsResolving(false);
                             onClose();

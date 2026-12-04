@@ -64,6 +64,14 @@ export interface MapPlanPoint {
   yM: number;
 }
 
+export interface PatrolMapWaypoint {
+  order: number;
+  xM: number;
+  yM: number;
+  label?: string;
+  status?: 'DONE' | 'RUNNING' | 'PAUSED' | 'QUEUED' | 'FAILED' | 'CANCELLED';
+}
+
 interface BackendHospitalMapProps {
   map: MapResponse;
   metadata?: Record<string, any> | null;
@@ -77,6 +85,7 @@ interface BackendHospitalMapProps {
   isPoseLive?: boolean;
   poseEpoch?: number;
   plannedPath?: MapPlanPoint[] | null;
+  patrolWaypoints?: PatrolMapWaypoint[] | null;
   sosRoute?: SosRenderableRoute | null;
 }
 
@@ -381,6 +390,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
   isPoseLive = false,
   poseEpoch,
   plannedPath,
+  patrolWaypoints,
   sosRoute,
 }) => {
   const [isLoadingImage, setIsLoadingImage] = useState(true);
@@ -1599,6 +1609,63 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                     </SvgText>
                   </>
                 )}
+              </G>
+            );
+          })()}
+
+          {/* Ghim số thứ tự điểm tuần tra (1, 2, 3...) — không nối đường thẳng xuyên tường khi chưa có quỹ đạo Nav2 */}
+          {Array.isArray(patrolWaypoints) && patrolWaypoints.length > 0 && (() => {
+            const pinR = Math.max(4.6, viewWidth / 44);
+            const pinFont = Math.max(5.0, viewWidth / 52);
+            return (
+              <G>
+                {patrolWaypoints.map((wp, idx) => {
+                  if (!Number.isFinite(wp.xM) || !Number.isFinite(wp.yM)) return null;
+                  const pt = geometry.toViewPixel({ x: wp.xM, y: wp.yM });
+                  const st = wp.status || 'QUEUED';
+                  const fillColor =
+                    st === 'DONE'
+                      ? '#10B981'
+                      : st === 'RUNNING'
+                      ? '#0284C7'
+                      : st === 'PAUSED'
+                      ? '#D97706'
+                      : st === 'FAILED'
+                      ? '#DC2626'
+                      : st === 'CANCELLED'
+                      ? '#64748B'
+                      : '#0F172A';
+                  return (
+                    <G key={`patrol-wp-${wp.order}-${idx}`}>
+                      {st === 'RUNNING' && (
+                        <Circle
+                          cx={pt.x}
+                          cy={pt.y}
+                          r={pinR * 1.75}
+                          fill="rgba(2, 132, 199, 0.24)"
+                        />
+                      )}
+                      <Circle
+                        cx={pt.x}
+                        cy={pt.y}
+                        r={pinR}
+                        fill={fillColor}
+                        stroke="#FFFFFF"
+                        strokeWidth={Math.max(1.0, viewWidth / 190)}
+                      />
+                      <SvgText
+                        x={pt.x}
+                        y={pt.y + pinFont * 0.34}
+                        textAnchor="middle"
+                        fontSize={pinFont}
+                        fontWeight="800"
+                        fill="#FFFFFF"
+                      >
+                        {st === 'DONE' ? '✓' : String(wp.order)}
+                      </SvgText>
+                    </G>
+                  );
+                })}
               </G>
             );
           })()}

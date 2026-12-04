@@ -35,6 +35,7 @@ import { facilityApi } from '../../api/modules/facility.api';
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import { incidentApi } from '../../api/modules/incident.api';
 import { apiClient } from '../../api/client';
+import { userMessage } from '../../api/userMessage';
 import {
   RobotDto,
   RobotBatteryResponse,
@@ -530,7 +531,7 @@ export const MapScreen: React.FC = () => {
         await fetchRobotPoseById(selected.robotId, { forceBattery: true });
       }
     } catch (err) {
-      console.log('Error fetching robots:', err);
+      console.warn('Unable to refresh robots.');
     } finally {
       setIsLoadingRobot(false);
     }
@@ -702,8 +703,7 @@ export const MapScreen: React.FC = () => {
           activeMaps.find(
             (map) =>
               map.status === 'ACTIVE' &&
-              (map.mapId === 'e571fe71-d3ea-4aa5-a673-ffd857ac9f09' ||
-                (map.mapName || '').toLowerCase().includes('truong') ||
+              ((map.mapName || '').toLowerCase().includes('truong') ||
                 (map.mapName || '').toLowerCase().includes('final'))
           ) ||
           activeMaps[0];
@@ -722,8 +722,7 @@ export const MapScreen: React.FC = () => {
       setBackendZones(zones);
       setBackendRooms(rooms);
     } catch (err: any) {
-      setFacilityError(err?.message || 'Không thể tải dữ liệu map từ Backend');
-      console.log('Error fetching facility data:', err);
+      setFacilityError(userMessage(err, 'Không thể tải dữ liệu bản đồ. Vui lòng thử lại.'));
     } finally {
       setIsLoadingFacility(false);
     }
@@ -986,7 +985,7 @@ export const MapScreen: React.FC = () => {
       setSosRouteState({
         kind: 'ERROR',
         incidentId,
-        message: err?.message || 'Không thể tải tuyến đường đến SOS từ máy chủ.',
+        message: userMessage(err, 'Không thể tải tuyến đường đến SOS. Vui lòng thử lại.'),
       });
     }
   }, [setActiveSosIncident, clearActiveSosIncident]);
@@ -1076,7 +1075,7 @@ export const MapScreen: React.FC = () => {
       const result = await deliveryApi.getAllDeliveryRequests();
       setDeliveryRequests(result);
     } catch (err) {
-      console.log('Error fetching delivery queue:', err);
+      console.warn('Unable to refresh delivery queue.');
     } finally {
       setIsLoadingQueue(false);
     }
@@ -1109,7 +1108,7 @@ export const MapScreen: React.FC = () => {
       const result = await dispatchApi.getAllJobs();
       setJobs(result);
     } catch (err) {
-      console.log('Error fetching jobs:', err);
+      console.warn('Unable to refresh jobs.');
     } finally {
       setIsLoadingJobs(false);
     }
@@ -1130,7 +1129,7 @@ export const MapScreen: React.FC = () => {
       const events = await facilityApi.getJobEvents(job.jobId);
       setJobEvents(events || []);
     } catch (err) {
-      console.log('Error fetching job events:', err);
+      console.warn('Unable to refresh job events.');
     } finally {
       setIsLoadingJobEvents(false);
     }
@@ -1179,8 +1178,7 @@ export const MapScreen: React.FC = () => {
       );
       await fetchJobs();
     } catch (err: any) {
-      console.log('Error dispatching robot:', err);
-      Alert.alert('Không thể gửi robot', err?.message || 'Lỗi kết nối máy chủ');
+      Alert.alert('Không thể gửi robot', userMessage(err, 'Vui lòng kiểm tra kết nối và thử lại.'));
     } finally {
       setIsDispatching(false);
     }
@@ -1199,7 +1197,7 @@ export const MapScreen: React.FC = () => {
             Alert.alert('Thành công', 'Đã gửi yêu cầu hủy nhiệm vụ robot.');
             await fetchJobs();
           } catch (err: any) {
-            Alert.alert('Lỗi', err?.message || 'Không thể hủy nhiệm vụ');
+            Alert.alert('Không thể hủy nhiệm vụ', userMessage(err, 'Vui lòng thử lại.'));
           } finally {
             setCancellingJobId(null);
           }
@@ -1226,7 +1224,7 @@ export const MapScreen: React.FC = () => {
               Alert.alert('Thành công', 'Đã hủy đơn vận chuyển trong hàng đợi.');
               await Promise.all([fetchDeliveryQueue(), fetchJobs()]);
             } catch (err: any) {
-              Alert.alert('Lỗi', err?.message || 'Không thể hủy đơn vận chuyển');
+            Alert.alert('Không thể hủy đơn vận chuyển', userMessage(err, 'Vui lòng thử lại.'));
             } finally {
               setCancellingRequestId(null);
             }
@@ -1243,14 +1241,22 @@ export const MapScreen: React.FC = () => {
     fetchJobs();
   }, [fetchRobot, fetchFacilityData, fetchJobs]);
 
+  const queuePollInFlightRef = useRef(false);
   useEffect(() => {
     if (!showQueueSheet || !isFocused || appState !== 'active') return;
-    void fetchDeliveryQueue();
-    void fetchJobs();
+    const syncQueueOnce = async () => {
+      if (queuePollInFlightRef.current) return;
+      queuePollInFlightRef.current = true;
+      try {
+        await Promise.all([fetchDeliveryQueue(), fetchJobs()]);
+      } finally {
+        queuePollInFlightRef.current = false;
+      }
+    };
+    void syncQueueOnce();
     const timer = setInterval(() => {
-      void fetchDeliveryQueue();
-      void fetchJobs();
-    }, 4000);
+      void syncQueueOnce();
+    }, 10_000);
     return () => clearInterval(timer);
   }, [showQueueSheet, isFocused, appState, fetchDeliveryQueue, fetchJobs]);
 
@@ -1321,11 +1327,6 @@ export const MapScreen: React.FC = () => {
     timelineDelivery?.request?.title ||
     timelineDisplay?.title ||
     'Chi tiết nhiệm vụ';
-  const timelineCode =
-    selectedTimelineJob?.jobCode ||
-    timelineDelivery?.request?.requestCode ||
-    resolveDeliveryRequestId(timelineDelivery) ||
-    '';
   const timelineStatusBadge = selectedTimelineJob
     ? formatJobStatusVi(selectedTimelineJob.status, {
         cancelRequestedAt: selectedTimelineJob.cancelRequestedAt,
@@ -1360,13 +1361,9 @@ export const MapScreen: React.FC = () => {
       OPEN_PATROL_JOB_STATUSES.has(String(j.status || ''))
   );
   const batteryPolicySummary = formatBatteryPolicySummary(
-    robotBatteryPolicy?.robotId === robotData?.robotId ? robotBatteryPolicy : null,
-    robotBatteryDisplay.normalized.percent
+    robotBatteryPolicy?.robotId === robotData?.robotId ? robotBatteryPolicy : null
   );
-  const showHeroLowBatteryStrip =
-    batteryPolicySummary.isAlert ||
-    (robotBatteryDisplay.normalized.percent !== null &&
-      robotBatteryDisplay.normalized.percent <= 15);
+  const showHeroLowBatteryStrip = batteryPolicySummary.isAlert;
   const activeMapResolvedHash = resolveActiveMapAssetHash(activeMap, mapPresentation);
   const candidateSosRoute =
     sosRouteState.kind === 'AVAILABLE'
@@ -1415,15 +1412,26 @@ export const MapScreen: React.FC = () => {
                 ]}
               />
               <Text style={styles.heroChipText}>
-                {robotData?.robotCode || 'MAR-01'}
+                {userMessage(robotData?.robotName || robotData?.robotCode, 'Robot')}
               </Text>
             </View>
 
-            <View style={styles.heroBatteryBadge}>
+            <TouchableOpacity
+              style={styles.heroBatteryBadge}
+              onPress={() => {
+                setPatrolModalInitialTab('live');
+                setShowPatrolModal(true);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Xem trạng thái pin và trạm sạc tự động"
+              activeOpacity={0.8}
+            >
               <Text style={styles.heroBatteryText}>
-                🔋 {robotBatteryDisplay.badgeText}
+                {batteryPolicySummary.isReturningToCharger
+                  ? `⚡ ${robotBatteryDisplay.badgeText} · Đang về sạc`
+                  : `🔋 ${robotBatteryDisplay.badgeText} · Trạm sạc`}
               </Text>
-            </View>
+            </TouchableOpacity>
           </View>
 
           {/* Middle: Title & Current Job */}
@@ -1433,7 +1441,10 @@ export const MapScreen: React.FC = () => {
             </Text>
             <Text style={styles.heroTitle} numberOfLines={2}>
               {activeRobotJob
-                ? getJobDisplayInfo(activeRobotJob, endpoints, activeRobotJobDelivery).title
+                ? userMessage(
+                    getJobDisplayInfo(activeRobotJob, endpoints, activeRobotJobDelivery).title,
+                    'Nhiệm vụ đang thực hiện'
+                  )
                 : robotData?.status === 'BUSY'
                 ? 'Đang di chuyển'
                 : robotData?.status === 'IDLE'
@@ -1664,8 +1675,8 @@ export const MapScreen: React.FC = () => {
                         : sosRouteState.kind === 'HASH_MISMATCH'
                         ? 'Phiên bản ảnh bản đồ không khớp'
                         : sosRouteState.fallbackLocations
-                        ? `Đã ghi nhận vị trí · Chưa có đường đi (${sosRouteState.rawStatus})`
-                        : `Chưa có tuyến đi bộ (${sosRouteState.rawStatus})`}
+                        ? 'Đã ghi nhận vị trí · Chưa có đường đi'
+                        : 'Chưa có tuyến đi bộ'}
                     </Text>
                     <TouchableOpacity onPress={handleCloseSosRoute}>
                       <X size={16} color="#64748B" />
@@ -1673,8 +1684,8 @@ export const MapScreen: React.FC = () => {
                   </View>
                   <Text style={styles.sosRouteMeta}>
                     {sosRouteState.kind === 'ERROR' || sosRouteState.kind === 'HASH_MISMATCH'
-                      ? sosRouteState.message
-                      : sosRouteState.reason}
+                      ? userMessage(sosRouteState.message, 'Vui lòng thử tải lại tuyến đường.')
+                      : userMessage(sosRouteState.reason, 'Chưa thể tính tuyến đường từ dữ liệu hiện có.')}
                   </Text>
                   {sosRouteState.kind === 'UNAVAILABLE' && sosRouteState.fallbackLocations ? (
                     <Text style={styles.sosRouteMeta}>
@@ -1846,7 +1857,7 @@ export const MapScreen: React.FC = () => {
                                 {display.icon} {display.title}
                               </Text>
                               <Text style={styles.jobSubtitleText}>
-                                {display.category} · Mã: {job.jobCode}
+                                {display.category}
                               </Text>
                             </View>
                             <View style={[styles.jobBadge, { backgroundColor: statusBadge.bg }]}>
@@ -1959,7 +1970,7 @@ export const MapScreen: React.FC = () => {
                         <View style={styles.queueCardContent}>
                           <View style={styles.deliveryQueueHeaderRow}>
                             <Text style={[styles.queueItemTitle, { flex: 1 }]} numberOfLines={1}>
-                              📦 {itemTitle}
+                              📦 {userMessage(itemTitle, 'Đơn vận chuyển')}
                             </Text>
                             <View style={[styles.jobBadge, { backgroundColor: reqStatusBadge.bg }]}>
                               <Text style={[styles.jobBadgeText, { color: reqStatusBadge.color }]}>
@@ -1973,9 +1984,6 @@ export const MapScreen: React.FC = () => {
                               : `Đến: ${req.recipientName || 'Nhân viên trực'}`}
                             {req.recipientName ? ` · Nhận: ${req.recipientName}` : ''}
                           </Text>
-                          {req.request?.requestCode && (
-                            <Text style={styles.queueReqCodeText}>#{req.request.requestCode}</Text>
-                          )}
                           {canCancelPendingReq && reqId && (
                             <TouchableOpacity
                               style={[styles.jobCancelBtn, { marginTop: 6 }]}
@@ -2042,8 +2050,9 @@ export const MapScreen: React.FC = () => {
                   )}
                 </View>
                 <View style={styles.taskDetailInfo}>
-                  <Text style={styles.taskDetailCode}>{timelineCode ? `#${timelineCode}` : 'DỮ LIỆU TỪ MÁY CHỦ'}</Text>
-                  <Text style={styles.taskDetailTitle}>{timelineTitle}</Text>
+                  <Text style={styles.taskDetailTitle}>
+                    {userMessage(timelineTitle, 'Chi tiết nhiệm vụ')}
+                  </Text>
                   <Text style={styles.taskDetailSubtitle}>Trạng thái: {timelineStatus}</Text>
                 </View>
               </View>
@@ -2330,7 +2339,7 @@ export const MapScreen: React.FC = () => {
             <View {...headerPanHandlers} style={styles.mapPickerModalHeader}>
               <View>
                 <Text style={styles.sheetCategoryLabel}>BẢN ĐỒ TRÊN BACKEND</Text>
-                <Text style={styles.queueSheetTitle}>Chọn Map ID</Text>
+                <Text style={styles.queueSheetTitle}>Chọn bản đồ</Text>
               </View>
               <TouchableOpacity onPress={requestDismiss}>
                 <X size={20} color={Colors.textSecondary} />
@@ -2369,14 +2378,13 @@ export const MapScreen: React.FC = () => {
                             map.status === 'ACTIVE' ? styles.mapStatusPillActive : styles.mapStatusPillInactive,
                           ]}
                         >
-                          <Text style={styles.mapStatusPillText}>{map.status}</Text>
+                          <Text style={styles.mapStatusPillText}>
+                            {map.status === 'ACTIVE' ? 'Đang hoạt động' : 'Tạm ngưng'}
+                          </Text>
                         </View>
                       </View>
                       <Text style={styles.mapPickerItemMeta}>
-                        {map.mapCode} · v{map.versionNo} · {floor?.floorName || map.floorId}
-                      </Text>
-                      <Text style={styles.mapPickerItemId} numberOfLines={1}>
-                        {map.mapId}
+                        {floor?.floorName || 'Bản đồ bệnh viện'}
                       </Text>
                     </View>
                     {selected && <Check size={20} color={Colors.primary} strokeWidth={3} />}
@@ -2409,7 +2417,7 @@ export const MapScreen: React.FC = () => {
       />
 
       {/* ========================================================
-          MODAL 8: TUẦN TRA, ĐẶT LỊCH, SSE JOB & CHÍNH SÁCH PIN <= 10%
+          MODAL 8: TUẦN TRA, ĐẶT LỊCH, SSE JOB & CHÍNH SÁCH PIN
       ======================================================== */}
       <PatrolScheduleModal
         visible={showPatrolModal}
@@ -3025,7 +3033,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   taskDetailInfo: { flex: 1 },
-  taskDetailCode: { fontSize: 11, fontWeight: '600', color: Colors.textMuted },
   taskDetailTitle: { fontSize: 18, fontWeight: '700', color: Colors.textPrimary },
   taskDetailSubtitle: { fontSize: 12, color: Colors.textSecondary },
 
@@ -3656,11 +3663,6 @@ const styles = StyleSheet.create({
     color: Colors.textMuted,
     fontWeight: '500',
   },
-  jobCode: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: Colors.textPrimary,
-  },
   jobBadge: {
     paddingHorizontal: 8,
     paddingVertical: 3,
@@ -3727,12 +3729,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
-  },
-  queueReqCodeText: {
-    fontSize: 11,
-    color: Colors.textMuted,
-    marginTop: 2,
-    fontWeight: '600',
   },
   // --- HOSPITAL SVG MAP & ROBOT INTERFACE STYLES ---
   viewModeBar: {

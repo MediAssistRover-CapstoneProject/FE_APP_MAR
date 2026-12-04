@@ -35,6 +35,7 @@ import {
   PackageCheck,
   Truck,
   Bell,
+  BatteryLow,
   ArrowRight,
   Lock,
   Calendar,
@@ -51,6 +52,7 @@ import { dispatchApi } from '../../api/modules/dispatch.api';
 import { mediaSessionApi, MediaSessionMode } from '../../api/modules/mediaSession.api';
 import { getAlertPollingPlan } from '../../api/pollingPolicy';
 import { apiClient } from '../../api/client';
+import { userMessage } from '../../api/userMessage';
 import { IncidentResponse, AlertResponse, JobResponse } from '../../api/types';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useStaffProfileStore } from '../../store/useStaffProfileStore';
@@ -120,6 +122,7 @@ import {
   extractSosConfirmationMeta,
   getFallConfirmationActionState,
   getMediaViewerPolicyForMode,
+  isBatteryAlert,
   isCameraViewOnlyEmergency,
   isNonVoluntaryEndReason,
   isSosButtonIncident,
@@ -139,6 +142,8 @@ import {
   mergeBackgroundOpenAlerts,
   pickNextUrgentAlertToPrompt,
 } from './sosAlertWatchdog';
+
+const MODAL_DISMISS_SETTLE_MS = Platform.OS === 'ios' ? 480 : 120;
 
 interface ActiveCallTarget {
   robotId: string;
@@ -161,6 +166,25 @@ function formatShortTime(iso?: string): string | null {
   return parsed.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
 }
 
+function formatIncidentStatusVi(status?: string | null): string {
+  switch (String(status || '').toUpperCase()) {
+    case 'OPEN':
+      return 'Chưa xử lý';
+    case 'ACKNOWLEDGED':
+      return 'Đã tiếp nhận';
+    case 'IN_PROGRESS':
+      return 'Đang xử lý';
+    case 'RESOLVED':
+      return 'Đã xử lý';
+    case 'CLOSED':
+      return 'Đã đóng';
+    case 'FALSE_ALARM':
+      return 'Đã báo nhầm';
+    default:
+      return 'Đã cập nhật';
+  }
+}
+
 function getSosRoutingStatusLabel(status?: string): string | null {
   switch ((status || '').toUpperCase()) {
     case 'ASSIGNED':
@@ -174,7 +198,7 @@ function getSosRoutingStatusLabel(status?: string): string | null {
     case 'AMBIGUOUS_SHIFT':
       return 'Trùng nhiều ca trực hoạt động';
     default:
-      return status || null;
+      return status ? 'Đang cập nhật trạng thái phân công' : null;
   }
 }
 
@@ -201,7 +225,7 @@ export const AlertScreen: React.FC = () => {
   const [decisionInFlightIncidentId, setDecisionInFlightIncidentId] = useState<string | null>(null);
   const [recentFocusedIncidentId, setRecentFocusedIncidentId] = useState<string | null>(null);
   const scrollViewRef = useRef<React.ElementRef<typeof ScrollView> | null>(null);
-  const cardYByIncidentRef = useRef<Record<string, number>>({});
+  const alertCardPositions = useRef<Record<string, number>>({});
   const inFlightDecisionSetRef = useRef<Set<string>>(new Set());
   const handledSessionIdsRef = useRef<Set<string>>(new Set());
   const resolvingPopupAlertIdsRef = useRef<Set<string>>(new Set());
@@ -319,7 +343,7 @@ export const AlertScreen: React.FC = () => {
   const [normalUnreadOnly, setNormalUnreadOnly] = useState(false);
   const [sosSubView, setSosSubView] = useState<'fb_feed' | 'emergency'>('fb_feed');
   const [sosFeedFilter, setSosFeedFilter] = useState<SosFeedFilterTab>('all');
-  const pendingScrollIncidentIdRef = useRef<string | null>(null);
+  const pendingAlertScrollKey = useRef<string | null>(null);
   const [selectedDeliveryMonth, setSelectedDeliveryMonth] = useState<string>('ALL');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const deliveryScopeKey = buildDeliveryNotificationScopeKey(
@@ -444,11 +468,51 @@ export const AlertScreen: React.FC = () => {
       fn();
       return;
     }
+    // iOS cần đợi hết animation đóng Modal (slide ~350-450ms) rồi mới được present Modal kế tiếp.
+    // Nếu present chồng lên Modal đang đóng, iOS bỏ qua lệnh present và để lại lớp phủ trong suốt chặn cảm ứng.
     transitionTimerRef.current = setTimeout(() => {
       transitionTimerRef.current = null;
       fn();
-    }, 90);
+    }, MODAL_DISMISS_SETTLE_MS);
   }, []);
+
+  // Watchdog chống kẹt khóa "đang xử lý": nếu 1 thao tác mở camera/cuộc gọi treo quá 30s thì tự nhả khóa
+  // để các nút ở thẻ cảnh báo bấm lại được thay vì bị vô hiệu hóa vĩnh viễn.
+  useEffect(() => {
+    if (!inFlightAlertId) return;
+    const timer = setTimeout(() => {
+      if (inFlightAlertIdRef.current === inFlightAlertId) {
+        inFlightAlertIdRef.current = null;
+        setInFlightAlertIdState(null);
+        setIsRetryingCamera(false);
+      }
+    }, 30_000);
+    return () => clearTimeout(timer);
+  }, [inFlightAlertId]);
+
+  // Dọn sạch lớp phủ Modal native bị kẹt: khi toàn bộ modal SOS đã đóng ổn định, remount các Modal
+  // (đổi key) để iOS hủy mọi ViewController phủ còn sót lại sau các lần chuyển modal liên tiếp.
+  const [modalEpoch, setModalEpoch] = useState(0);
+  const anyModalOpen =
+    activeCall !== null ||
+    falseAlarmTarget !== null ||
+    completeTarget !== null ||
+    showFallDetail ||
+    showSOSCall ||
+    showSOSStream;
+  const wasAnyModalOpenRef = useRef(false);
+  useEffect(() => {
+    if (anyModalOpen) {
+      wasAnyModalOpenRef.current = true;
+      return;
+    }
+    if (!wasAnyModalOpenRef.current) return;
+    const timer = setTimeout(() => {
+      wasAnyModalOpenRef.current = false;
+      setModalEpoch((n) => n + 1);
+    }, MODAL_DISMISS_SETTLE_MS + 400);
+    return () => clearTimeout(timer);
+  }, [anyModalOpen]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextAppState) => {
@@ -509,7 +573,7 @@ export const AlertScreen: React.FC = () => {
   const hasUrgent =
     isSosDuty &&
     liveAlerts.some((a) => {
-      if (a.status !== 'OPEN') return false;
+      if (a.status !== 'OPEN' || isBatteryAlert(a)) return false;
       const kind = getAlertKind(a);
       return (
         a.severity === 'CRITICAL' ||
@@ -540,6 +604,7 @@ export const AlertScreen: React.FC = () => {
     alertItem: AlertResponse,
     opts?: { isRetry?: boolean }
   ) => {
+    if (isBatteryAlert(alertItem)) return;
     const isRetry = Boolean(opts?.isRetry);
     if (!isRetry && inFlightAlertIdRef.current) return;
     if (isRetry) {
@@ -569,7 +634,7 @@ export const AlertScreen: React.FC = () => {
             upsertIncident(fresh);
           }
         } catch (detailErr) {
-          console.log('Error fetching incident detail for camera view:', detailErr);
+          console.warn('Unable to load incident details for camera view.');
         }
       }
 
@@ -577,7 +642,7 @@ export const AlertScreen: React.FC = () => {
         if (isRetry) setActiveCall(null);
         Alert.alert(
           'Sự cố đã kết thúc',
-          `Sự cố này đã ở trạng thái ${currentIncident.status}. Không cần mở camera xem lại.`
+          `Sự cố ở trạng thái ${formatIncidentStatusVi(currentIncident.status).toLowerCase()}. Không cần mở camera xem lại.`
         );
         return;
       }
@@ -589,6 +654,7 @@ export const AlertScreen: React.FC = () => {
         await handleAcceptSosCall(alertItem);
         return;
       }
+      if (verifiedKind !== 'AUTO_FALL' && verifiedKind !== 'AUTO_GESTURE_SOS') return;
 
       const targetRobotId = currentIncident?.robotId || getRobotIdFromAlert(alertItem);
       if (!targetRobotId) {
@@ -602,9 +668,14 @@ export const AlertScreen: React.FC = () => {
       }
 
       const robotDisplayName =
-        alertItem.dataJson?.robot_code ||
-        alertItem.dataJson?.robot ||
-        `Robot ${targetRobotId.slice(0, 8)}`;
+        (typeof alertItem.dataJson?.robot_code === 'string' &&
+        /^[A-Za-z][A-Za-z0-9_-]{0,19}$/.test(alertItem.dataJson.robot_code)
+          ? alertItem.dataJson.robot_code
+          : null) ||
+        (typeof alertItem.dataJson?.robot === 'string' &&
+        /^[A-Za-z][A-Za-z0-9_-]{0,19}$/.test(alertItem.dataJson.robot)
+          ? alertItem.dataJson.robot
+          : 'Robot');
 
       const isAdminActor = (currentUser?.role || '').toUpperCase().replace(/^ROLE_/, '') === 'ADMIN';
       const isAuthorizedForAlertAck =
@@ -616,7 +687,7 @@ export const AlertScreen: React.FC = () => {
       // để tránh làm kẹt quyền khi POST /confirm trên BE (BE sẽ tự acknowledge cho đúng sosResponder)
       if (alertItem.status === 'OPEN' && isAuthorizedForAlertAck) {
         await alertApi.acknowledgeAlert(alertItem.alertId).catch((err) => {
-          console.log('Error acknowledging alert on view camera:', err);
+          console.warn('Unable to acknowledge camera alert.');
         });
       }
 
@@ -797,13 +868,13 @@ export const AlertScreen: React.FC = () => {
         });
       }
     } catch (err: any) {
-      console.log('Error in openViewOnlyCameraForAlert:', err);
-      const fallbackMsg = err?.message || 'Không thể mở camera robot.';
+      console.warn('Unable to open view-only robot camera.');
+      const fallbackMsg = userMessage(err, 'Không thể mở camera robot.');
       const targetRobotId = getRobotIdFromAlert(alertItem) || '';
       if (targetRobotId) {
         setActiveCall({
           robotId: targetRobotId,
-          robotName: `Robot ${targetRobotId.slice(0, 8)}`,
+          robotName: 'Robot',
           mode: 'MONITOR',
           incidentId: alertItem.incidentId || undefined,
           alertId: alertItem.alertId,
@@ -827,7 +898,7 @@ export const AlertScreen: React.FC = () => {
 
   // Tiếp nhận SOS bấm nút: Mở phiên ASSIST, lấy LiveKit join token và hiển thị đàm thoại 2 chiều
   const handleAcceptSosCall = async (alertItem: AlertResponse) => {
-    if (inFlightAlertIdRef.current) return; // Chặn bấm kép
+    if (isBatteryAlert(alertItem) || inFlightAlertIdRef.current) return;
     setInFlightAlertId(alertItem.alertId);
     setShowFallDetail(false);
     setShowSOSCall(false);
@@ -851,16 +922,18 @@ export const AlertScreen: React.FC = () => {
             targetRobotId = currentIncident.robotId;
           }
         } catch (detailErr) {
-          console.log('Error fetching incident detail for SOS call:', detailErr);
+          console.warn('Unable to load incident details for SOS call.');
         }
       }
 
       // Bảo vệ: Nếu phát hiện thực tế là cảnh báo AI té ngã hoặc SOS tự động (GESTURE_SOS), chuyển sang luồng MONITOR chỉ xem
-      if (isCameraViewOnlyEmergency(alertItem, currentIncident)) {
+      const kind = classifyEmergencyAlertKind(alertItem, currentIncident);
+      if (kind === 'AUTO_FALL' || kind === 'AUTO_GESTURE_SOS') {
         setInFlightAlertId(null);
         await openViewOnlyCameraForAlert(alertItem);
         return;
       }
+      if (kind !== 'BUTTON_SOS') return;
 
       // Kiểm tra trạng thái sự cố có hợp lệ để mở cuộc gọi không
       if (currentIncident) {
@@ -871,7 +944,7 @@ export const AlertScreen: React.FC = () => {
         if (isTerminal) {
           Alert.alert(
             'Sự cố đã kết thúc',
-            `Sự cố này đã ở trạng thái ${currentIncident.status}. Không thể mở cuộc gọi hỗ trợ.`
+            `Sự cố ở trạng thái ${formatIncidentStatusVi(currentIncident.status).toLowerCase()}. Không thể mở cuộc gọi hỗ trợ.`
           );
           return;
         }
@@ -888,7 +961,7 @@ export const AlertScreen: React.FC = () => {
       // Acknowledge alert & incident trên BE nếu đang OPEN (tuyệt đối KHÔNG tự gọi startIncident).
       if (alertItem.status === 'OPEN') {
         await alertApi.acknowledgeAlert(alertItem.alertId).catch((err) => {
-          console.log('Error acknowledging alert on accept:', err);
+          console.warn('Unable to acknowledge alert before SOS call.');
         });
       }
       if (incidentId && (!currentIncident || currentIncident.status === 'OPEN')) {
@@ -914,7 +987,7 @@ export const AlertScreen: React.FC = () => {
           try {
             targetSession = await mediaSessionApi.acceptSession(targetSession.sessionId);
           } catch (accErr) {
-            console.log('Error accepting existing session:', accErr);
+            console.warn('Unable to accept existing media session.');
           }
         }
       } else {
@@ -929,10 +1002,10 @@ export const AlertScreen: React.FC = () => {
             targetSession = await mediaSessionApi.acceptSession(targetSession.sessionId);
           }
         } catch (createErr: any) {
-          console.log('Error creating media session:', createErr);
+          console.warn('Unable to create media session.');
           Alert.alert(
             'Không thể mở phiên đàm thoại',
-            createErr?.message || 'Robot chưa sẵn sàng nhận cuộc gọi hoặc thiếu quyền.'
+            userMessage(createErr, 'Robot chưa sẵn sàng nhận cuộc gọi hoặc thiếu quyền.')
           );
           return;
         }
@@ -953,7 +1026,7 @@ export const AlertScreen: React.FC = () => {
           livekitToken = joinRes.token;
         }
       } catch (tokenErr) {
-        console.log('Error fetching LiveKit join token:', tokenErr);
+        console.warn('Unable to obtain scoped LiveKit credentials.');
       }
 
       if (!livekitToken || !livekitUrl) {
@@ -965,9 +1038,14 @@ export const AlertScreen: React.FC = () => {
       }
 
       const robotDisplayName =
-        alertItem.dataJson?.robot_code ||
-        alertItem.dataJson?.robot ||
-        `Robot ${targetRobotId.slice(0, 8)}`;
+        (typeof alertItem.dataJson?.robot_code === 'string' &&
+        /^[A-Za-z][A-Za-z0-9_-]{0,19}$/.test(alertItem.dataJson.robot_code)
+          ? alertItem.dataJson.robot_code
+          : null) ||
+        (typeof alertItem.dataJson?.robot === 'string' &&
+        /^[A-Za-z][A-Za-z0-9_-]{0,19}$/.test(alertItem.dataJson.robot)
+          ? alertItem.dataJson.robot
+          : 'Robot');
 
       setActiveCall({
         robotId: targetRobotId,
@@ -991,8 +1069,8 @@ export const AlertScreen: React.FC = () => {
         });
       }
     } catch (err: any) {
-      console.log('Error in handleAcceptSosCall:', err);
-      Alert.alert('Lỗi', err?.message || 'Không thể mở cuộc gọi và camera tới robot.');
+      console.warn('Unable to accept SOS call.');
+      Alert.alert('Lỗi', userMessage(err, 'Không thể mở cuộc gọi và camera tới robot.'));
     } finally {
       setInFlightAlertId(null);
       fetchAlerts();
@@ -1110,7 +1188,7 @@ export const AlertScreen: React.FC = () => {
           }
         }
       } catch (err) {
-        console.log('Error fetching live incidents:', err);
+        console.warn('Unable to refresh live incidents.');
       } finally {
         setIsLoadingIncidents(false);
       }
@@ -1134,12 +1212,16 @@ export const AlertScreen: React.FC = () => {
       setLiveAlerts(result);
       return result;
     } catch (err) {
-      console.log('Error fetching live alerts:', err);
+        console.warn('Unable to refresh live alerts.');
       return [];
     } finally {
       setIsLoadingAlerts(false);
     }
   }, []);
+
+  const lastBatchProgressSyncAtRef = useRef(0);
+  const lastNormalBgPollAtRef = useRef(0);
+  const lastIdleMediaSessionPollAtRef = useRef(0);
 
   const syncDeliveryProgressDetails = useCallback(
     async (alertsInput?: AlertResponse[], forAccountId?: string) => {
@@ -1195,18 +1277,58 @@ export const AlertScreen: React.FC = () => {
         if (v) currentDeliveries[k.toLowerCase()] = v;
       }
 
-      const [batchJobsPage, batchDeliveriesPage] = await Promise.all([
-        dispatchApi.getJobs({ page: 0, size: 100 }).catch(() => null),
-        hasUuidTarget
-          ? deliveryApi
-              .getDeliveryRequests({
-                receiverId: targetAccountId!.trim(),
-                page: 0,
-                size: 100,
-              })
-              .catch(() => null)
-          : Promise.resolve(null),
-      ]);
+      // Kiểm tra xem có đơn nào thực sự chưa có cache hoặc còn đang chạy trong ngày không để tránh quét DB liên tục
+      let hasUncachedItem = false;
+      let hasActiveTodayItem = false;
+      for (const alert of deliveryAlerts) {
+        const jId = extractJobIdFromAlert(alert);
+        if (!jId || isMissingJob(jId)) continue;
+        const cachedJob = currentJobs[jId.toLowerCase()];
+        if (!cachedJob) {
+          hasUncachedItem = true;
+          break;
+        }
+        const st = String(cachedJob.status || '').trim().toUpperCase();
+        const isTerminalJob =
+          st === 'SUCCEEDED' ||
+          st === 'CANCELLED' ||
+          st === 'FAILED' ||
+          st === 'RECOVERY_REQUIRED';
+        if (!isTerminalJob && !isPastCalendarDay(alert.createdAt)) {
+          hasActiveTodayItem = true;
+        }
+        const rId = (cachedJob.serviceRequestId || extractServiceRequestIdFromAlert(alert) || '').trim();
+        if (rId && !isMissingDelivery(rId) && !currentDeliveries[rId.toLowerCase()]) {
+          hasUncachedItem = true;
+          break;
+        }
+      }
+
+      if (!hasUncachedItem && !hasActiveTodayItem) {
+        return;
+      }
+
+      const nowMs = Date.now();
+      const shouldRunBatchQuery =
+        hasUncachedItem || nowMs - lastBatchProgressSyncAtRef.current >= 15_000;
+      if (shouldRunBatchQuery) {
+        lastBatchProgressSyncAtRef.current = nowMs;
+      }
+
+      const [batchJobsPage, batchDeliveriesPage] = shouldRunBatchQuery
+        ? await Promise.all([
+            dispatchApi.getJobs({ page: 0, size: 100 }).catch(() => null),
+            hasUuidTarget
+              ? deliveryApi
+                  .getDeliveryRequests({
+                    receiverId: targetAccountId!.trim(),
+                    page: 0,
+                    size: 100,
+                  })
+                  .catch(() => null)
+              : Promise.resolve(null),
+          ])
+        : [null, null];
       if (forAccountId && userAccountIdRef.current !== forAccountId) return;
 
       const nextJobs = { ...alertJobsByIdRef.current };
@@ -1435,7 +1557,8 @@ export const AlertScreen: React.FC = () => {
     setNormalUnreadOnly(false);
     setSosSubView('fb_feed');
     setSosFeedFilter('all');
-    pendingScrollIncidentIdRef.current = null;
+    pendingAlertScrollKey.current = null;
+    alertCardPositions.current = {};
     setSelectedDeliveryMonth('ALL');
     incidentLookupCooldownRef.current = {};
     liveAlertsRef.current = [];
@@ -1463,7 +1586,9 @@ export const AlertScreen: React.FC = () => {
       for (const s of sessions || []) {
         if (s.state === 'ENDED' && s.incidentId && !isNonVoluntaryEndReason(s.endReason)) {
           const inc = liveIncidentsRef.current.find((i) => i.incidentId === s.incidentId);
-          const matchedAlert = liveAlertsRef.current.find((a) => a.incidentId === s.incidentId);
+          const matchedAlert = liveAlertsRef.current.find(
+            (a) => a.incidentId === s.incidentId && !isBatteryAlert(a)
+          );
           const kind = classifyEmergencyAlertKind(matchedAlert, inc);
           const expectedMode = kind === 'BUTTON_SOS' ? 'ASSIST' : 'MONITOR';
           if (
@@ -1538,6 +1663,13 @@ export const AlertScreen: React.FC = () => {
     const accountAtStart = userAccountIdRef.current;
 
     if (!isSosDuty) {
+      if (alertPollingPlan.mode === 'BACKGROUND_WATCHDOG') {
+        const now = Date.now();
+        if (now - lastNormalBgPollAtRef.current < 18_000) {
+          return;
+        }
+        lastNormalBgPollAtRef.current = now;
+      }
       isPollingRef.current = true;
       try {
         if (alertPollingPlan.mode === 'FOCUSED_LIST') {
@@ -1548,6 +1680,7 @@ export const AlertScreen: React.FC = () => {
           if (accountAtStart && userAccountIdRef.current !== accountAtStart) return;
           await syncDeliveryProgressDetails(freshAlerts, accountAtStart);
         } else {
+          // DeliveryNotificationMonitor đã đồng bộ DELIVERY_CREATED toàn app; ở nền chỉ lấy nhẹ OPEN cho chuông đỏ
           const openPage = await alertApi.getAlerts({
             status: 'OPEN',
             page: 0,
@@ -1559,20 +1692,16 @@ export const AlertScreen: React.FC = () => {
           const mergedAlerts = mergeBackgroundOpenAlerts(liveAlertsRef.current, openAlerts, 60);
           liveAlertsRef.current = mergedAlerts;
           setLiveAlerts(mergedAlerts);
-          await syncDeliveryNotifications().catch(() => []);
-          const hasFreshDelivery = openAlerts.some((a) => {
-            if (!isDeliveryNotificationAlert(a)) return false;
-            if (!prevIds.has(a.alertId)) return true;
-            const jId = extractJobIdFromAlert(a);
-            return Boolean(jId && !alertJobsByIdRef.current[jId.toLowerCase()]);
-          });
-          if (hasFreshDelivery) {
+          const hasBrandNewDeliveryAlert = openAlerts.some(
+            (a) => isDeliveryNotificationAlert(a) && !prevIds.has(a.alertId)
+          );
+          if (hasBrandNewDeliveryAlert) {
             await syncDeliveryProgressDetails(mergedAlerts, accountAtStart);
           }
         }
         setNowMs(Date.now());
       } catch (err) {
-        console.log('Delivery notification poll tick error:', err);
+        console.warn('Delivery notification refresh failed.');
       } finally {
         isPollingRef.current = false;
       }
@@ -1595,7 +1724,7 @@ export const AlertScreen: React.FC = () => {
             : Promise.resolve(),
         ]);
       } else {
-        // Watchdog nhẹ khi đang ở tab khác (ví dụ tab Bản đồ): cập nhật alert OPEN + incident còn thiếu trước khi khớp media-sessions
+        // Watchdog nhẹ khi đang ở tab khác (ví dụ tab Bản đồ): chỉ ưu tiên phát hiện SOS / té ngã tức thì, không quét lại batch đơn giao hàng
         const openPage = await alertApi.getAlerts({
           status: 'OPEN',
           page: 0,
@@ -1610,22 +1739,25 @@ export const AlertScreen: React.FC = () => {
         // Chỉ lấy thêm incidents khi thực sự có alert OPEN chưa có incident trong cache
         const hasMissingIncident = openAlerts.some(
           (a) =>
-            a.incidentId &&
+            a.incidentId && !isBatteryAlert(a) &&
             !liveIncidentsRef.current.some((inc) => inc.incidentId === a.incidentId)
         );
         if (hasMissingIncident) {
           await fetchIncidents(accountAtStart, 20);
         }
         if (accountAtStart && userAccountIdRef.current !== accountAtStart) return;
-        await Promise.all([
-          fetchMediaSessions(accountAtStart),
-          openAlerts.some(isDeliveryNotificationAlert)
-            ? syncDeliveryProgressDetails(mergedAlerts, accountAtStart)
-            : Promise.resolve(),
-        ]);
+
+        const hasActiveEmergencyOpen = openAlerts.some(
+          (a) => !isDeliveryNotificationAlert(a) && !isBatteryAlert(a)
+        );
+        const now = Date.now();
+        if (hasActiveEmergencyOpen || now - lastIdleMediaSessionPollAtRef.current >= 18_000) {
+          lastIdleMediaSessionPollAtRef.current = now;
+          await fetchMediaSessions(accountAtStart);
+        }
       }
     } catch (err) {
-      console.log('Poll tick error:', err);
+        console.warn('Alert refresh failed.');
     } finally {
       isPollingRef.current = false;
     }
@@ -1735,7 +1867,7 @@ export const AlertScreen: React.FC = () => {
     const alertId = alertItem.alertId;
     setResolvingAlertId(alertId);
     try {
-      if (alertItem.incidentId) {
+      if (alertItem.incidentId && !isBatteryAlert(alertItem)) {
         await incidentApi
           .resolveIncident(
             alertItem.incidentId,
@@ -1746,37 +1878,30 @@ export const AlertScreen: React.FC = () => {
       await alertApi.resolveAlert(alertId);
       Alert.alert('Thành công', 'Đã đánh dấu giải quyết cảnh báo.');
       await fetchAlerts();
-      await fetchIncidents();
+      if (!isBatteryAlert(alertItem)) await fetchIncidents();
     } catch (err: any) {
-      console.log('Error resolving alert:', err);
-      Alert.alert('Lỗi', err?.message || 'Không thể cập nhật trạng thái cảnh báo');
+      console.warn('Unable to resolve alert.');
+          Alert.alert('Lỗi', userMessage(err, 'Không thể cập nhật trạng thái cảnh báo.'));
     } finally {
       setResolvingAlertId(null);
     }
   };
 
   const handleAcknowledgeAlert = async (alertItem: AlertResponse) => {
-    setSelectedAlert(alertItem);
+    if (inFlightAlertIdRef.current) return;
+    setInFlightAlertId(alertItem.alertId);
     try {
-      let linkedInc = getLinkedIncidentForAlert(alertItem);
-      if (alertItem.incidentId && !linkedInc) {
-        linkedInc = (await refreshSingleIncident(alertItem.incidentId)) || undefined;
-      }
-      const kind = classifyEmergencyAlertKind(alertItem, linkedInc);
-      if (kind === 'AUTO_FALL' || kind === 'AUTO_GESTURE_SOS') {
-        await openViewOnlyCameraForAlert(alertItem);
-        return;
-      }
       await alertApi.acknowledgeAlert(alertItem.alertId);
-      if (alertItem.incidentId) {
+      if (alertItem.incidentId && !isBatteryAlert(alertItem)) {
         await incidentApi.acknowledgeIncident(alertItem.incidentId).catch(() => null);
       }
       await fetchAlerts();
-      await fetchIncidents();
-      await handleAcceptSosCall(alertItem);
+      if (!isBatteryAlert(alertItem)) await fetchIncidents();
     } catch (err: any) {
-      console.log('Error acknowledging alert:', err);
-      Alert.alert('Lỗi', err?.message || 'Không thể tiếp nhận cảnh báo');
+      console.warn('Unable to acknowledge alert.');
+      Alert.alert('Lỗi', userMessage(err, 'Không thể tiếp nhận cảnh báo.'));
+    } finally {
+      setInFlightAlertId(null);
     }
   };
 
@@ -1856,7 +1981,7 @@ export const AlertScreen: React.FC = () => {
             });
           }
           setRecentFocusedIncidentId(outcome.record.incidentId);
-          const targetY = cardYByIncidentRef.current[outcome.record.incidentId];
+          const targetY = alertCardPositions.current[`incident:${outcome.record.incidentId}`];
           if (typeof targetY === 'number') {
             setTimeout(() => {
               scrollViewRef.current?.scrollTo({ y: Math.max(0, targetY - 12), animated: true });
@@ -1957,15 +2082,17 @@ export const AlertScreen: React.FC = () => {
         } else {
           Alert.alert(
             'Chưa có phiên xem camera trực tiếp',
-            res.error?.message ||
+            userMessage(
+              res.error,
               'Cần mở "Xem camera robot" và bấm "Xác nhận sự cố" ngay khi camera đang hiển thị hình ảnh.'
+            )
           );
         }
       } else {
         await Promise.all([fetchIncidents(), fetchAlerts()]);
         Alert.alert(
           'Không thể xác nhận sự cố',
-          res.error?.message || 'Đã làm mới trạng thái sự cố từ máy chủ. Vui lòng thử lại.'
+          userMessage(res.error, 'Đã làm mới trạng thái sự cố từ máy chủ. Vui lòng thử lại.')
         );
       }
     },
@@ -2042,7 +2169,7 @@ export const AlertScreen: React.FC = () => {
     } else {
       await Promise.all([fetchIncidents(), fetchAlerts()]);
       setFalseAlarmNoteError(
-        res.error?.message || 'Không thể gửi báo nhầm. Đã làm mới trạng thái sự cố từ máy chủ.'
+        userMessage(res.error, 'Không thể gửi báo nhầm. Đã làm mới trạng thái sự cố từ máy chủ.')
       );
     }
   }, [
@@ -2145,9 +2272,10 @@ export const AlertScreen: React.FC = () => {
           'Sự cố đã chuyển sang trạng thái Đã đóng (CLOSED) và cập nhật tuyến SOS.'
         );
       } else {
-        const msg =
-          res.error?.message ||
-          'Chưa thể đóng sự cố trên máy chủ. Dữ liệu đã được làm mới, vui lòng thử lại.';
+        const msg = userMessage(
+          res.error,
+          'Chưa thể đóng sự cố trên máy chủ. Dữ liệu đã được làm mới, vui lòng thử lại.'
+        );
         setCallFeedbackByIncident((prev) => ({
           ...prev,
           [incidentId]: msg,
@@ -2265,7 +2393,7 @@ export const AlertScreen: React.FC = () => {
       setCompleteNote('');
       Alert.alert(
         'Sự cố đã đóng trước đó',
-        res.error?.message || 'Sự cố này đã ở trạng thái CLOSED trên máy chủ.'
+        userMessage(res.error, 'Sự cố này đã đóng trên máy chủ.')
       );
       return;
     }
@@ -2273,9 +2401,10 @@ export const AlertScreen: React.FC = () => {
     if (res.outcomeKind === 'RESOLVED_CLOSE_FAILED' || res.outcomeKind === 'RESOLVED_ONLY') {
       setCompleteTarget(null);
       setCompleteNote('');
-      const msg =
-        res.error?.message ||
-        'Đã ghi nhận Đã giải quyết (RESOLVED), nhưng bước đóng hoàn tất (CLOSED) gặp lỗi. Vui lòng bấm lại để chỉ thử bước đóng.';
+      const msg = userMessage(
+        res.error,
+        'Đã ghi nhận sự cố đã giải quyết, nhưng chưa đóng hoàn tất. Vui lòng thử lại bước đóng.'
+      );
       setCallFeedbackByIncident((prev) => ({
         ...prev,
         [incidentId]: `Đã resolve (RESOLVED), lỗi khi đóng: ${msg}`,
@@ -2287,12 +2416,12 @@ export const AlertScreen: React.FC = () => {
     if (res.outcomeKind === 'FALSE_ALARM') {
       setCompleteTarget(null);
       setCompleteNote('');
-      Alert.alert('Sự cố đã báo nhầm', res.error?.message || 'Sự cố đã chuyển sang FALSE_ALARM.');
+      Alert.alert('Sự cố đã báo nhầm', userMessage(res.error, 'Sự cố đã được cập nhật.'));
       return;
     }
 
     setCompleteNoteError(
-      res.error?.message || 'Không thể xác nhận kết thúc SOS. Trạng thái sự cố đã được làm mới.'
+      userMessage(res.error, 'Không thể xác nhận kết thúc SOS. Trạng thái đã được làm mới.')
     );
   }, [
     completeTarget,
@@ -2307,16 +2436,16 @@ export const AlertScreen: React.FC = () => {
 
   const handleCloseAlert = async (alertItem: AlertResponse) => {
     try {
-      if (alertItem.incidentId) {
+      if (alertItem.incidentId && !isBatteryAlert(alertItem)) {
         await incidentApi.closeIncident(alertItem.incidentId).catch(() => null);
       }
       await alertApi.closeAlert(alertItem.alertId);
       Alert.alert('Thành công', 'Đã đóng hoàn tất cảnh báo.');
       await fetchAlerts();
-      await fetchIncidents();
+      if (!isBatteryAlert(alertItem)) await fetchIncidents();
     } catch (err: any) {
-      console.log('Error closing alert:', err);
-      Alert.alert('Lỗi', err?.message || 'Không thể đóng cảnh báo');
+      console.warn('Unable to close alert.');
+          Alert.alert('Lỗi', userMessage(err, 'Không thể đóng cảnh báo.'));
     }
   };
 
@@ -2326,7 +2455,7 @@ export const AlertScreen: React.FC = () => {
     const result: AlertResponse[] = [];
     for (const a of liveAlerts) {
       if (isDeliveryNotificationAlert(a)) continue;
-      if (a.incidentId) {
+      if (a.incidentId && !isBatteryAlert(a)) {
         if (seenIncidentIds.has(a.incidentId)) continue;
         seenIncidentIds.add(a.incidentId);
       }
@@ -2342,6 +2471,7 @@ export const AlertScreen: React.FC = () => {
   }, [displayAlerts, liveIncidents]);
 
   const getAlertTitle = (alertItem?: AlertResponse | null, incident?: IncidentResponse | null) => {
+    if (isBatteryAlert(alertItem)) return 'Cảnh báo pin robot';
     const kind = getAlertKind(alertItem, incident);
     if (kind === 'AUTO_FALL') {
       return 'Cảnh báo AI: Nghi người bị té ngã';
@@ -2362,10 +2492,10 @@ export const AlertScreen: React.FC = () => {
   const getAlertLocation = (alertItem?: AlertResponse | null) => {
     if (!alertItem) return 'Khu vực bệnh viện';
     const data = alertItem.dataJson || {};
-    if (data.map_name) return data.map_name;
-    if (data.location) return data.location;
-    if (data.room) return data.room;
-    if (alertItem.zoneId) return `Zone ${alertItem.zoneId.substring(0, 8)}`;
+    if (data.map_name) return userMessage(data.map_name, 'Khu vực bệnh viện');
+    if (data.location) return userMessage(data.location, 'Khu vực bệnh viện');
+    if (data.room) return userMessage(data.room, 'Khu vực bệnh viện');
+    if (alertItem.zoneId) return 'Khu vực bệnh viện';
     return 'Vị trí Robot';
   };
 
@@ -2373,14 +2503,13 @@ export const AlertScreen: React.FC = () => {
     if (!alertItem) return 'Chưa xác định';
     const data = alertItem.dataJson || {};
     return (
-      data.robot_code ||
-      data.robot ||
-      (data.robotId ? String(data.robotId).slice(0, 8) : null) ||
-      (data.robot_id ? String(data.robot_id).slice(0, 8) : null) ||
-      (alertItem.incidentId
-        ? liveIncidents.find((i) => i.incidentId === alertItem.incidentId)?.robotId?.slice(0, 8)
+      (typeof data.robot_code === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,19}$/.test(data.robot_code)
+        ? data.robot_code
         : null) ||
-      'ROBOT_MAR'
+      (typeof data.robot === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,19}$/.test(data.robot)
+        ? data.robot
+        : null) ||
+      'Robot'
     );
   };
 
@@ -2574,14 +2703,14 @@ export const AlertScreen: React.FC = () => {
 
   useEffect(() => {
     if (!isSosDuty || sosSubView !== 'emergency') return;
-    const incId = pendingScrollIncidentIdRef.current;
-    if (!incId) return;
+    const key = pendingAlertScrollKey.current;
+    if (!key) return;
     const timer = setTimeout(() => {
-      const y = cardYByIncidentRef.current[incId];
+      const y = alertCardPositions.current[key];
       if (typeof y === 'number') {
         scrollViewRef.current?.scrollTo({ y: Math.max(0, y - 16), animated: true });
       }
-      pendingScrollIncidentIdRef.current = null;
+      pendingAlertScrollKey.current = null;
     }, 120);
     return () => clearTimeout(timer);
   }, [isSosDuty, sosSubView]);
@@ -2774,7 +2903,7 @@ export const AlertScreen: React.FC = () => {
       } catch (err: any) {
         Alert.alert(
           'Không thể hoàn thành đơn nhận hàng',
-          err?.message || 'Chưa thể cập nhật hoàn tất đơn nhận hàng. Vui lòng thử lại.'
+          userMessage(err, 'Chưa thể cập nhật hoàn tất đơn nhận hàng. Vui lòng thử lại.')
         );
       } finally {
         setBusyDeliveryAlertId(null);
@@ -2846,8 +2975,10 @@ export const AlertScreen: React.FC = () => {
         handleOpenDeliveryOrderFromNotification(entry.deliveryItem);
         return;
       }
+      pendingAlertScrollKey.current = entry.incidentId
+        ? `incident:${entry.incidentId}`
+        : `alert:${entry.alertId}`;
       if (entry.incidentId) {
-        pendingScrollIncidentIdRef.current = entry.incidentId;
         setRecentFocusedIncidentId(entry.incidentId);
       }
       setSosSubView('emergency');
@@ -2992,7 +3123,9 @@ export const AlertScreen: React.FC = () => {
             {' · '}
             {item.typeLabel}
             {item.routeSummary ? ` (${item.routeSummary})` : ''}
-            {item.isLocked ? ` — ${item.lockReason || item.message}` : ` — ${item.message}`}
+            {item.isLocked
+              ? ` — ${userMessage(item.lockReason || item.message, 'Đơn giao nhận này cần được kiểm tra.')}`
+              : ` — ${userMessage(item.message, 'Bạn có cập nhật mới về đơn giao nhận.')}`}
           </Text>
 
           <View style={styles.fbMetaLine}>
@@ -3588,18 +3721,20 @@ export const AlertScreen: React.FC = () => {
                             },
                           ]}
                         >
-                          <ShieldAlert
+                          {entry.kind === 'SYSTEM' ? <BatteryLow size={23} color="#B45309" /> : <ShieldAlert
                             size={23}
                             color={
                               entry.sosSubKind === 'FALL' || entry.sosSubKind === 'BUTTON_SOS'
                                 ? '#DC2626'
                                 : '#D97706'
                             }
-                          />
+                          />}
                         </View>
-                        <View style={[styles.fbCornerBadge, { backgroundColor: '#DC2626' }]}>
-                          <ShieldAlert size={11} color="#FFFFFF" />
-                        </View>
+                        {entry.kind !== 'SYSTEM' && (
+                          <View style={[styles.fbCornerBadge, { backgroundColor: '#DC2626' }]}>
+                            <ShieldAlert size={11} color="#FFFFFF" />
+                          </View>
+                        )}
                       </View>
                       <View style={styles.fbRowContent}>
                         <Text style={styles.fbMessageText} numberOfLines={3}>
@@ -3611,12 +3746,14 @@ export const AlertScreen: React.FC = () => {
                           <Text style={[styles.fbTimeText, styles.fbTimeTextUnread]}>
                             {entry.relativeTime}
                           </Text>
-                          <View style={[styles.fbInlineStatusPill, { backgroundColor: '#FEE2E2' }]}>
-                            <Text style={[styles.fbInlineStatusText, { color: '#B91C1C' }]}>
+                          <View style={[styles.fbInlineStatusPill, { backgroundColor: entry.kind === 'SYSTEM' ? '#FEF3C7' : '#FEE2E2' }]}>
+                            <Text style={[styles.fbInlineStatusText, { color: entry.kind === 'SYSTEM' ? '#92400E' : '#B91C1C' }]}>
                               {entry.statusLabel}
                             </Text>
                           </View>
-                          <Text style={styles.fbJumpSosHint}>· Chạm để xử lý SOS →</Text>
+                          <Text style={styles.fbJumpSosHint}>
+                            {entry.kind === 'SYSTEM' ? '· Xem cảnh báo pin' : '· Chạm để xử lý SOS →'}
+                          </Text>
                         </View>
                       </View>
                       <View style={styles.fbUnreadDot} />
@@ -3645,9 +3782,11 @@ export const AlertScreen: React.FC = () => {
                     >
                       <View style={styles.fbAvatarWrap}>
                         <View style={[styles.fbAvatarCircle, { backgroundColor: '#F1F5F9' }]}>
-                          <ShieldAlert size={22} color="#64748B" />
+                          {entry.kind === 'SYSTEM'
+                            ? <BatteryLow size={22} color="#B45309" />
+                            : <ShieldAlert size={22} color="#64748B" />}
                         </View>
-                        <View
+                        {entry.kind !== 'SYSTEM' && <View
                           style={[
                             styles.fbCornerBadge,
                             {
@@ -3656,7 +3795,7 @@ export const AlertScreen: React.FC = () => {
                           ]}
                         >
                           <ShieldAlert size={11} color="#FFFFFF" />
-                        </View>
+                        </View>}
                       </View>
                       <View style={styles.fbRowContent}>
                         <Text style={styles.fbMessageText} numberOfLines={3}>
@@ -3727,7 +3866,8 @@ export const AlertScreen: React.FC = () => {
 
         {displayAlerts.length > 0 ? (
           displayAlerts.map((alertItem) => {
-            const linkedIncident = alertItem.incidentId
+            const batteryAlert = isBatteryAlert(alertItem);
+            const linkedIncident = !batteryAlert && alertItem.incidentId
               ? liveIncidents.find((i) => i.incidentId === alertItem.incidentId)
               : undefined;
             const alertKind = classifyEmergencyAlertKind(alertItem, linkedIncident);
@@ -3751,10 +3891,11 @@ export const AlertScreen: React.FC = () => {
               (alertItem.status === 'ACKNOWLEDGED' || incidentStatus === 'ACKNOWLEDGED');
             const isOpen =
               !isFinalClosedOrFalseAlarm && !isResolvedPendingClose && alertItem.status === 'OPEN';
-            const isCritical = alertItem.severity === 'CRITICAL' || isFall || isAutoGestureSos;
+            const isCritical = !batteryAlert && (alertItem.severity === 'CRITICAL' || isFall || isAutoGestureSos);
             const isResolvingThis = resolvingAlertId === alertItem.alertId;
             const data = alertItem.dataJson || {};
             const metrics = data.metrics || {};
+            const batteryPercent = data.batteryPercent ?? data.battery_percent ?? data.battery;
 
             const sosScopeKey = alertItem.incidentId
               ? buildSosScopeKey({
@@ -3786,9 +3927,10 @@ export const AlertScreen: React.FC = () => {
               <View
                 key={alertItem.alertId}
                 onLayout={(ev) => {
-                  if (alertItem.incidentId) {
-                    cardYByIncidentRef.current[alertItem.incidentId] = ev.nativeEvent.layout.y;
-                  }
+                  const key = !batteryAlert && alertItem.incidentId
+                    ? `incident:${alertItem.incidentId}`
+                    : `alert:${alertItem.alertId}`;
+                  alertCardPositions.current[key] = ev.nativeEvent.layout.y;
                 }}
                 style={[
                   isCritical && isOpen ? styles.cardAlertRed : styles.cardNormal,
@@ -3802,24 +3944,28 @@ export const AlertScreen: React.FC = () => {
               >
                 <View style={styles.cardHeader}>
                   <View style={isCritical ? styles.cardIconBoxRed : styles.cardIconBoxOrange}>
-                    <Text style={{ fontSize: 16 }}>
-                      {isFall ? '🚨' : isAutoGestureSos ? '✋' : isCritical ? '🆘' : '⚠️'}
-                    </Text>
+                    {batteryAlert ? <BatteryLow size={18} color="#B45309" /> : (
+                      <Text style={{ fontSize: 16 }}>
+                        {isFall ? '🚨' : isAutoGestureSos ? '✋' : isCritical ? '🆘' : '⚠️'}
+                      </Text>
+                    )}
                   </View>
                   <View style={styles.cardTitleBox}>
                     <Text style={styles.cardTitle}>{getAlertTitle(alertItem, linkedIncident)}</Text>
-                    {isCameraViewOnly && (data.algorithm || data.source || data.detection_kind) ? (
+                    {batteryAlert && typeof batteryPercent === 'number' &&
+                      batteryPercent >= 0 && batteryPercent <= 100 && (
+                        <Text style={styles.fallSubBadge}>Pin lúc cảnh báo {Math.round(batteryPercent)}%</Text>
+                    )}
+                    {isCameraViewOnly && (data.source || data.detection_kind) ? (
                       <Text style={styles.fallSubBadge}>
                         {data.source === 'PATROL_VISION_AI'
-                          ? 'Nguồn: Tuần tra tự động'
+                          ? 'Tuần tra tự động'
                           : data.source === 'CONTINUOUS_VISION_AI'
-                          ? 'Nguồn: Camera liên tục'
-                          : `AI: ${data.algorithm || 'VISION'}`}
-                        {data.detection_kind ? ` · ${data.detection_kind}` : ''}
+                          ? 'Camera liên tục'
+                          : 'Cảnh báo tự động'}
                         {typeof data.confidence === 'number'
-                          ? ` · ${(data.confidence * 100).toFixed(1)}%`
+                          ? ` · Độ tin cậy ${(data.confidence * 100).toFixed(1)}%`
                           : ''}
-                        {metrics.detection_mode ? ` · ${metrics.detection_mode}` : ''}
                       </Text>
                     ) : null}
                   </View>
@@ -3879,15 +4025,18 @@ export const AlertScreen: React.FC = () => {
                 </View>
 
                 <Text style={styles.cardDesc}>
-                  {alertItem.message || 'Cảnh báo từ hệ thống Robot. Cần nhân viên y tế xác minh.'}
+                  {userMessage(
+                    alertItem.message,
+                    batteryAlert ? 'Robot cần được theo dõi pin.' : 'Cảnh báo từ robot cần xác minh.'
+                  )}
                 </Text>
 
                 {usesPostViewDecisionFlow && (linkedIncident?.sosResponderAccountId || routingLabel) ? (
                   <View style={styles.sosAssignRow}>
                     <Text style={styles.sosAssignText} numberOfLines={2}>
                       {linkedIncident?.sosResponderAccountId
-                        ? `Phân công: ${assignedToMe ? 'Bạn (Staff phụ trách SOS)' : linkedIncident.sosResponderAccountId}`
-                        : 'Chưa gắn tài khoản phân công'}
+                        ? `Phân công: ${assignedToMe ? 'Bạn' : 'Nhân viên được phân công'}`
+                        : 'Chưa phân công'}
                       {routingLabel ? ` · ${routingLabel}` : ''}
                     </Text>
                   </View>
@@ -3896,8 +4045,8 @@ export const AlertScreen: React.FC = () => {
                 {isCameraViewOnly && metrics.reason ? (
                   <View style={styles.sampleAlertBanner}>
                     <Text style={styles.sampleAlertText}>
-                      Lý do AI: {metrics.reason}
-                      {data.floor_evidence ? ` · Bằng chứng sàn: ${data.floor_evidence}` : ''}
+                      Lý do AI: {userMessage(metrics.reason, 'AI phát hiện dấu hiệu cần xác minh.')}
+                      {data.floor_evidence ? ' · Có bằng chứng sàn' : ''}
                     </Text>
                   </View>
                 ) : null}
@@ -3926,7 +4075,9 @@ export const AlertScreen: React.FC = () => {
                     ) : (
                       <>
                         <Check size={18} color="#FFFFFF" strokeWidth={2.5} />
-                        <Text style={styles.sosEmergencyCallBtnText}>Tiếp nhận cảnh báo</Text>
+                        <Text style={styles.sosEmergencyCallBtnText}>
+                          {batteryAlert ? 'Ghi nhận cảnh báo pin' : 'Tiếp nhận cảnh báo'}
+                        </Text>
                       </>
                     )}
                   </TouchableOpacity>
@@ -4033,14 +4184,14 @@ export const AlertScreen: React.FC = () => {
                           </View>
                           {confirmMeta.confirmedByAccountId ? (
                             <Text style={styles.sosConfirmedMeta}>
-                              Người xác nhận: {confirmMeta.confirmedByAccountId}
+                              Người xác nhận: Nhân viên trực
                               {confirmMeta.confirmedAt
                                 ? ` · ${formatShortTime(confirmMeta.confirmedAt) || ''}`
                                 : ''}
                             </Text>
                           ) : confirmMeta.acknowledgedByAccountId ? (
                             <Text style={styles.sosConfirmedMeta}>
-                              Người tiếp nhận: {confirmMeta.acknowledgedByAccountId}
+                              Người tiếp nhận: Nhân viên trực
                               {confirmMeta.acknowledgedAt
                                 ? ` · ${formatShortTime(confirmMeta.acknowledgedAt) || ''}`
                                 : ''}
@@ -4204,8 +4355,8 @@ export const AlertScreen: React.FC = () => {
                               <Text style={styles.sosDecisionHeader}>
                                 {completedCall
                                   ? isCameraViewOnly
-                                    ? `Đã kết thúc xem camera robot (Phiên ${completedCall.sessionId.slice(0, 8)})`
-                                    : `Cuộc gọi ASSIST đã kết thúc (Phiên ${completedCall.sessionId.slice(0, 8)})`
+                                    ? 'Đã kết thúc xem camera robot'
+                                    : 'Cuộc gọi hỗ trợ đã kết thúc'
                                   : 'Bấm "Xem camera robot" rồi bấm "Xác nhận sự cố" hoặc "Báo nhầm" ngay khi đang xem camera.'}
                               </Text>
                               {fallActionState.helperMessage ? (
@@ -4310,7 +4461,7 @@ export const AlertScreen: React.FC = () => {
                   </View>
                 )}
 
-                {!usesPostViewDecisionFlow && !alertItem.incidentId && alertItem.status === 'RESOLVED' && (
+                {!usesPostViewDecisionFlow && (batteryAlert || !alertItem.incidentId) && alertItem.status === 'RESOLVED' && (
                   <TouchableOpacity
                     style={[styles.outlineResolveBtn, styles.outlineResolveBtnDone, { marginTop: 8 }]}
                     onPress={() => handleCloseAlert(alertItem)}
@@ -4351,6 +4502,7 @@ export const AlertScreen: React.FC = () => {
       )}
 
       <SOSCallModal
+        key={`sos-call-${modalEpoch}`}
         visible={
           activeCall === null &&
           falseAlarmTarget === null &&
@@ -4389,6 +4541,7 @@ export const AlertScreen: React.FC = () => {
       />
 
       <SOSStreamModal
+        key={`sos-stream-${modalEpoch}`}
         visible={
           activeCall === null &&
           falseAlarmTarget === null &&
@@ -4442,6 +4595,7 @@ export const AlertScreen: React.FC = () => {
           : null;
         return (
           <FallDetectionModal
+            key={`fall-detail-${modalEpoch}`}
             visible={
               activeCall === null &&
               falseAlarmTarget === null &&
@@ -4525,6 +4679,7 @@ export const AlertScreen: React.FC = () => {
           : null;
         return (
           <MediaCallModal
+            key={`media-call-${modalEpoch}`}
             visible={activeCall !== null}
             onClose={(meta) => {
               setActiveCall((cur) => {
@@ -4608,6 +4763,7 @@ export const AlertScreen: React.FC = () => {
       })()}
 
       <SwipeableOverlaySheet
+        key={`false-alarm-sheet-${modalEpoch}`}
         visible={activeCall === null && falseAlarmTarget !== null}
         onClose={() => {
           if (!decisionInFlightIncidentId) setFalseAlarmTarget(null);
@@ -4705,6 +4861,7 @@ export const AlertScreen: React.FC = () => {
       </SwipeableOverlaySheet>
 
       <SwipeableOverlaySheet
+        key={`complete-sheet-${modalEpoch}`}
         visible={activeCall === null && falseAlarmTarget === null && completeTarget !== null}
         onClose={() => {
           if (!decisionInFlightIncidentId) setCompleteTarget(null);

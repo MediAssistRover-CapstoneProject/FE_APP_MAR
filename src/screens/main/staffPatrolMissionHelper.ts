@@ -9,8 +9,13 @@ import {
   NavigationCreateRequest,
   NavigationResponse,
   PageResponse,
+  PublishedWorkflowSummaryResponse,
   RoomDto,
+  ScheduleResponse,
   ServiceRequestResponse,
+  WorkflowDetailResponse,
+  WorkflowJobCreateRequest,
+  WorkflowJobCreateResult,
 } from '../../api/types';
 
 export type StaffPatrolSpeedPreset = 0.15 | 0.25 | 0.35;
@@ -32,13 +37,44 @@ export interface StaffPatrolCheckpointOption {
   yawRad: number;
 }
 
+export interface AdminPatrolFlowItem {
+  flowId: string;
+  kind: 'FIXED_ROUTE' | 'PUBLISHED_TEMPLATE';
+  workflowId: string;
+  workflowCode: string;
+  flowName: string;
+  description: string;
+  mapId?: string | null;
+  checkpointCount: number;
+  lockedRounds: number;
+  repeatCountSetting?: number;
+  lockedSpeedMps: number;
+  sensingWindowSec?: number | null;
+  fallDetectionEnabled?: boolean;
+  acceptsCheckpointsInput?: boolean;
+  maxDurationSec?: number | null;
+  fixedCheckpoints: StaffPatrolCheckpointOption[];
+  scheduleId?: string | null;
+  publishedAt?: string | null;
+}
+
+export interface OtherMapAdminPatrolWorkflowInfo {
+  workflowId: string;
+  workflowCode: string;
+  workflowName: string;
+  mapId: string;
+  mapName?: string | null;
+  mapStatus?: string | null;
+}
+
 export interface StaffPatrolDraft {
   mapId: string;
+  adminFlow?: AdminPatrolFlowItem | null;
   title?: string;
-  checkpoints: StaffPatrolCheckpointOption[];
-  rounds: number;
-  speedMps: number;
-  priority: StaffPatrolPriorityPreset;
+  checkpoints?: StaffPatrolCheckpointOption[];
+  rounds?: number;
+  speedMps?: number;
+  priority?: StaffPatrolPriorityPreset;
   note?: string;
 }
 
@@ -118,6 +154,8 @@ export interface PatrolMissionSummary {
   missionId: string;
   kind: 'STAFF_BATCH' | 'WORKFLOW_JOB';
   title: string;
+  flowCode?: string | null;
+  flowName?: string | null;
   routeSummary: string;
   mapId: string;
   robotId?: string | null;
@@ -141,7 +179,40 @@ export interface PatrolMissionSummary {
   activeStop?: PatrolMissionStopItem | null;
   stops: PatrolMissionStopItem[];
   routePoints: PatrolMissionRoutePoint[];
+  canPause: boolean;
+  canResume: boolean;
   canCancel: boolean;
+  canDismiss: boolean;
+}
+
+export interface PausedPatrolStopDraft {
+  stopNumber: number;
+  totalStops: number;
+  roundNumber: number;
+  totalRounds: number;
+  endpointId: string | null;
+  endpointGroupId?: string | null;
+  targetMode: 'ENDPOINT' | 'ENDPOINT_GROUP';
+  roomId?: string | null;
+  label: string;
+  code?: string;
+  xM: number;
+  yM: number;
+  payload: NavigationCreateRequest;
+}
+
+export interface PausedPatrolBatchState {
+  batchId: string;
+  pausedAtIso: string;
+  mapId: string;
+  title: string;
+  flowCode?: string | null;
+  flowName?: string | null;
+  speedMps?: number | null;
+  priority: number;
+  totalStops: number;
+  rounds: number;
+  remainingStops: PausedPatrolStopDraft[];
 }
 
 export interface StaffPatrolDispatchApi {
@@ -153,7 +224,14 @@ export interface StaffPatrolDispatchApi {
   getServiceRequest: (serviceRequestId: string) => Promise<ServiceRequestResponse>;
   cancelServiceRequest: (serviceRequestId: string, reason?: string) => Promise<ServiceRequestResponse>;
   cancelJob: (jobId: string, reason: string) => Promise<JobResponse>;
+  suspendJob?: (jobId: string, reason: string) => Promise<JobDetailResponse>;
+  resumeJob?: (jobId: string, reason: string) => Promise<JobDetailResponse>;
   getJobs?: (params?: { requestId?: string; page?: number; size?: number }) => Promise<PageResponse<JobResponse>>;
+  createWorkflowJob?: (
+    workflowId: string,
+    payload: WorkflowJobCreateRequest,
+    idempotencyKey: string
+  ) => Promise<WorkflowJobCreateResult>;
 }
 
 const CHARGER_TYPES = new Set(['CHARGER', 'CHARGING_STATION']);
@@ -162,14 +240,12 @@ const TERMINAL_JOB_STATUSES = new Set<string>([
   'SUCCEEDED',
   'FAILED',
   'CANCELLED',
-  'RECOVERY_REQUIRED',
 ]);
 
 const TERMINAL_REQUEST_STATUSES = new Set<string>([
   'COMPLETED',
   'FAILED',
   'CANCELLED',
-  'RECOVERY_REQUIRED',
 ]);
 
 function isValidNumber(value: unknown): value is number {
@@ -200,8 +276,21 @@ export function isStaffPatrolData(
   return trimmedNote.startsWith('[TUẦN TRA');
 }
 
-export function isNativePatrolJob(job: Partial<JobResponse> | null | undefined): boolean {
-  if (!job?.inputJson || typeof job.inputJson !== 'object') return false;
+export function isNativePatrolJob(
+  job: Partial<JobResponse> | null | undefined,
+  patrolWorkflowById?: Record<string, unknown> | null
+): boolean {
+  if (!job) return false;
+  if (job.workflowId && patrolWorkflowById && Boolean(patrolWorkflowById[job.workflowId])) {
+    return true;
+  }
+  const wfCode = String((job as Record<string, unknown>).workflowCode || '')
+    .trim()
+    .toUpperCase();
+  if (wfCode.startsWith('WF_PATROL_')) {
+    return true;
+  }
+  if (!job.inputJson || typeof job.inputJson !== 'object') return false;
   return Array.isArray((job.inputJson as Record<string, unknown>).checkpoints);
 }
 
@@ -358,14 +447,14 @@ export function buildStaffPatrolCheckpointCatalog(params: {
 }
 
 /**
- * Gợi ý nhanh 3..4 điểm tuần tra trải đều trên mặt bằng bệnh viện (Farthest-point sampling)
+ * Gợi ý nhanh đúng N điểm tuần tra trải đều trên mặt bằng bệnh viện (Farthest-point sampling)
  */
 export function pickQuickSampleCheckpoints(
   catalog: StaffPatrolCheckpointOption[],
   desiredCount = 3
 ): StaffPatrolCheckpointOption[] {
   if (catalog.length <= desiredCount) return [...catalog];
-  const target = Math.max(2, Math.min(6, desiredCount));
+  const target = Math.max(2, Math.min(11, desiredCount));
   const picked: StaffPatrolCheckpointOption[] = [catalog[0]];
   const usedIds = new Set<string>([catalog[0].id]);
 
@@ -396,41 +485,422 @@ export function pickQuickSampleCheckpoints(
   return picked;
 }
 
+const ADMIN_TEMPLATE_CODE_RE = /^WF_PATROL_TEMPLATE(?:_|$)/i;
+
+function resolveCheckpointRefToOption(
+  rawRef: any,
+  checkpointCatalog: StaffPatrolCheckpointOption[],
+  endpoints: EndpointResponse[]
+): StaffPatrolCheckpointOption | null {
+  if (!rawRef) return null;
+  const groupId =
+    typeof rawRef === 'object' ? normalizeText(rawRef.endpoint_group_id || rawRef.endpointGroupId) : '';
+  const epId =
+    typeof rawRef === 'string'
+      ? normalizeText(rawRef)
+      : typeof rawRef === 'object'
+      ? normalizeText(rawRef.endpoint_id || rawRef.endpointId)
+      : '';
+
+  if (groupId && epId) return null;
+  if (groupId) {
+    return checkpointCatalog.find(
+      (c) => c.targetMode === 'ENDPOINT_GROUP' && c.endpointGroupId === groupId
+    ) || null;
+  }
+  if (epId) {
+    const byEp = checkpointCatalog.find((c) => c.targetMode === 'ENDPOINT' && c.endpointId === epId);
+    if (byEp) return byEp;
+    const rawEp = endpoints.find((e) => e.endpointId === epId);
+    if (rawEp) {
+      return {
+        id: rawEp.endpointId,
+        targetMode: 'ENDPOINT',
+        endpointId: rawEp.endpointId,
+        primaryEndpointId: rawEp.endpointId,
+        roomId: null,
+        label: rawEp.endpointName || rawEp.endpointCode,
+        code: rawEp.endpointCode,
+        subtitle: 'Điểm dừng cố định',
+        category: 'WAYPOINT',
+        xM: Number(rawEp.xM) || 0,
+        yM: Number(rawEp.yM) || 0,
+        yawRad: Number(rawEp.yawRad) || 0,
+      };
+    }
+  }
+  return null;
+}
+
+export function isReusablePatrolSystemTemplate(
+  summary: Partial<PublishedWorkflowSummaryResponse> | null | undefined,
+  detail?: WorkflowDetailResponse | null
+): boolean {
+  const code = String(summary?.workflowCode || detail?.workflow?.workflowCode || '').trim();
+  if (ADMIN_TEMPLATE_CODE_RE.test(code)) return true;
+  if (detail?.workflow?.inputUiJson?.patrol_template) return true;
+  return false;
+}
+
+function extractAdminPatrolWorkflowMapId(detail?: WorkflowDetailResponse | null): string {
+  const uiDefMapId = normalizeText(detail?.workflow?.inputUiJson?.patrol_definition?.mapId);
+  if (uiDefMapId) {
+    return uiDefMapId;
+  }
+  const defaults = (detail?.workflow?.defaultInputsJson || {}) as Record<string, any>;
+  if (normalizeText(defaults.map_id)) {
+    return normalizeText(defaults.map_id);
+  }
+  const moveStep = (detail?.steps || []).find(
+    (st) => st.enabled !== false && st.stepTypeCode === 'MOVE' && st.paramsJson?.map_id
+  );
+  return normalizeText(moveStep?.paramsJson?.map_id);
+}
+
+/**
+ * Tìm các Workflow tuần tra cụ thể do Admin tạo nhưng đang gắn với bản đồ khác (VD: bản đồ cũ đã INACTIVE),
+ * giúp giao diện giải thích rõ ràng vì sao bản đồ đang ACTIVE hiện chưa hiện các workflow đó.
+ */
+export function listOtherMapAdminPatrolWorkflows(params: {
+  activeMap: MapResponse | null | undefined;
+  publishedWorkflows: PublishedWorkflowSummaryResponse[];
+  workflowDetailsById?: Record<string, WorkflowDetailResponse>;
+  maps?: MapResponse[];
+}): OtherMapAdminPatrolWorkflowInfo[] {
+  const { activeMap, publishedWorkflows = [], workflowDetailsById = {}, maps = [] } = params;
+  const activeMapId = activeMap?.mapId || '';
+  if (!activeMapId) return [];
+
+  const mapsById = new Map<string, MapResponse>();
+  for (const m of maps) {
+    if (m?.mapId) mapsById.set(m.mapId, m);
+  }
+
+  const others: OtherMapAdminPatrolWorkflowInfo[] = [];
+  for (const summary of publishedWorkflows) {
+    if (!summary?.workflowId || String(summary.serviceType || '').toUpperCase() !== 'PATROL') {
+      continue;
+    }
+    const detail = workflowDetailsById[summary.workflowId];
+    if (isReusablePatrolSystemTemplate(summary, detail)) continue;
+    const wfObj = detail?.workflow;
+    if (wfObj?.status && wfObj.status !== 'PUBLISHED') continue;
+    if (wfObj?.acceptsNewJobs === false) continue;
+
+    const wfMapId = extractAdminPatrolWorkflowMapId(detail);
+    if (!wfMapId || wfMapId === activeMapId) continue;
+
+    const mapMeta = mapsById.get(wfMapId);
+    others.push({
+      workflowId: summary.workflowId,
+      workflowCode: summary.workflowCode,
+      workflowName: summary.workflowName || 'Tuyến tuần tra',
+      mapId: wfMapId,
+      mapName: mapMeta?.mapName || null,
+      mapStatus: mapMeta?.status || null,
+    });
+  }
+  return others;
+}
+
+/**
+ * Xây dựng danh mục Flow tuần tra CÓ SẴN do Admin tạo/xuất bản trên máy chủ cho đúng bản đồ đang hoạt động:
+ * - Nhân viên (STAFF) KHÔNG được tự tạo workflow hay chỉnh thông số vòng lặp/tốc độ của workflow.
+ * - CHỈ nhận các Workflow/Lịch tuần tra có lộ trình điểm cụ thể do Admin lập ra (`FIXED_ROUTE`,
+ *   ví dụ từ `POST /api/v1/admin/patrol-workflows` -> `WF_PATROL_<HASH>` hoặc lịch `ScheduleResponse` của Admin).
+ * - TUYỆT ĐỐI KHÔNG tự lấy các khuôn mẫu rỗng của hệ thống (`WF_PATROL_TEMPLATE_V*`) để tự ghép điểm giả.
+ */
+export function buildAdminPatrolFlowCatalog(params: {
+  activeMap: MapResponse | null | undefined;
+  publishedWorkflows: PublishedWorkflowSummaryResponse[];
+  workflowDetailsById?: Record<string, WorkflowDetailResponse>;
+  schedules?: ScheduleResponse[];
+  checkpointCatalog: StaffPatrolCheckpointOption[];
+  endpoints?: EndpointResponse[];
+}): AdminPatrolFlowItem[] {
+  const {
+    activeMap,
+    publishedWorkflows = [],
+    workflowDetailsById = {},
+    schedules = [],
+    checkpointCatalog = [],
+    endpoints = [],
+  } = params;
+
+  const mapId = activeMap?.mapId || '';
+  const mapScopedEndpoints = endpoints.filter(
+    (ep) =>
+      ep &&
+      ep.active !== false &&
+      !CHARGER_TYPES.has(String(ep.endpointType || '').toUpperCase()) &&
+      (!mapId || ep.mapId === mapId)
+  );
+
+  const patrolWorkflows = publishedWorkflows.filter(
+    (wf) => wf?.workflowId && String(wf.serviceType || '').toUpperCase() === 'PATROL'
+  );
+  const workflowsById = new Map<string, PublishedWorkflowSummaryResponse>();
+  for (const wf of patrolWorkflows) {
+    workflowsById.set(wf.workflowId, wf);
+  }
+
+  const fixedRouteFlows: AdminPatrolFlowItem[] = [];
+
+  // 1. Trích xuất các Flow cố định từ lịch tuần tra (Schedule) do Admin cấu hình sẵn cho bản đồ này
+  for (const sch of schedules) {
+    if (!sch?.scheduleId || sch.status === 'RETIRED') continue;
+    const tpl = (sch.inputTemplateJson || {}) as Record<string, any>;
+    const rawCheckpoints = Array.isArray(tpl.checkpoints) ? tpl.checkpoints : null;
+    if (!rawCheckpoints || rawCheckpoints.length < 1) continue;
+    if (mapId && tpl.map_id && String(tpl.map_id) !== mapId) continue;
+
+    const resolvedCheckpoints = rawCheckpoints
+      .map((ref) => resolveCheckpointRefToOption(ref, checkpointCatalog, mapScopedEndpoints))
+      .filter((item): item is StaffPatrolCheckpointOption => Boolean(item));
+    if (resolvedCheckpoints.length !== rawCheckpoints.length) continue;
+
+    const parentWf = workflowsById.get(sch.workflowId);
+    const parentDetail = workflowDetailsById[sch.workflowId];
+    const acceptsCps = Boolean(parentDetail?.workflow?.inputSchemaJson?.properties?.checkpoints);
+    const rawRepeat = Number(tpl.patrol_repeat_count);
+    const repeatCountSetting =
+      Number.isInteger(rawRepeat) && rawRepeat >= 0 ? Math.min(1000, rawRepeat) : 1;
+    const lockedRounds =
+      Number.isInteger(rawRepeat) && rawRepeat >= 1 ? Math.min(20, rawRepeat) : 1;
+    const rawSpeed = Number(tpl.max_speed_mps);
+    const lockedSpeedMps =
+      Number.isFinite(rawSpeed) && rawSpeed >= 0.05 && rawSpeed <= 0.35
+        ? Number(rawSpeed.toFixed(2))
+        : 0.25;
+
+    fixedRouteFlows.push({
+      flowId: `schedule:${sch.scheduleId}`,
+      kind: 'FIXED_ROUTE',
+      workflowId: sch.workflowId,
+      workflowCode: parentWf?.workflowCode || sch.scheduleCode,
+      flowName: sch.scheduleName || parentWf?.workflowName || 'Flow tuần tra cố định',
+      description: `Lộ trình cố định Admin đã cấu hình: ${resolvedCheckpoints
+        .map((c) => c.label)
+        .join(' → ')}`,
+      mapId: normalizeText(tpl.map_id) || mapId || null,
+      checkpointCount: resolvedCheckpoints.length,
+      lockedRounds,
+      repeatCountSetting,
+      lockedSpeedMps,
+      acceptsCheckpointsInput: acceptsCps,
+      maxDurationSec: parentWf?.maxDurationSec ?? null,
+      fixedCheckpoints: resolvedCheckpoints,
+      scheduleId: sch.scheduleId,
+      publishedAt: sch.updatedAt || sch.createdAt || null,
+    });
+  }
+
+  // 2. Chỉ trích xuất các Published Workflow PATROL cụ thể do Admin lập ra (bỏ qua WF_PATROL_TEMPLATE_*)
+  for (const summary of patrolWorkflows) {
+    const detail = workflowDetailsById[summary.workflowId];
+    if (isReusablePatrolSystemTemplate(summary, detail)) continue;
+
+    const wfObj = detail?.workflow;
+    if (wfObj?.status && wfObj.status !== 'PUBLISHED') continue;
+    if (wfObj?.acceptsNewJobs === false) continue;
+
+    const defaults = (wfObj?.defaultInputsJson || {}) as Record<string, any>;
+    const uiDef = (wfObj?.inputUiJson?.patrol_definition || null) as Record<string, any> | null;
+    const moveSteps = Array.isArray(detail?.steps)
+      ? [...detail!.steps!]
+          .filter((st) => st.enabled !== false && st.stepTypeCode === 'MOVE')
+          .sort((a, b) => (a.sequenceNo ?? 0) - (b.sequenceNo ?? 0))
+      : [];
+    const sensingSteps = Array.isArray(detail?.steps)
+      ? detail!.steps!.filter((st) => st.enabled !== false && st.stepTypeCode === 'EXECUTE_SENSING')
+      : [];
+
+    const workflowMapId = extractAdminPatrolWorkflowMapId(detail);
+    if (mapId && workflowMapId && workflowMapId !== mapId) {
+      continue;
+    }
+
+    const stepSpeedCandidate = Number(moveSteps[0]?.paramsJson?.max_speed_mps);
+    const uiDefSpeedCandidate = Number(uiDef?.maxSpeedMps);
+    const rawSpeed = Number.isFinite(Number(defaults.max_speed_mps))
+      ? Number(defaults.max_speed_mps)
+      : Number.isFinite(uiDefSpeedCandidate)
+      ? uiDefSpeedCandidate
+      : stepSpeedCandidate;
+    const lockedSpeedMps = Number.isFinite(rawSpeed) && rawSpeed > 0 ? rawSpeed : 0.25;
+
+    const rawRepeat = Number(
+      defaults.patrol_repeat_count !== undefined
+        ? defaults.patrol_repeat_count
+        : uiDef?.repeatCount
+    );
+    const repeatCountSetting =
+      Number.isInteger(rawRepeat) && rawRepeat >= 0 ? Math.min(1000, rawRepeat) : 1;
+    const lockedRounds =
+      Number.isInteger(rawRepeat) && rawRepeat >= 1 ? Math.min(20, rawRepeat) : 1;
+
+    const sensingWindowRaw = Number(sensingSteps[0]?.paramsJson?.window_sec ?? uiDef?.sensingWindowSec);
+    const sensingWindowSec =
+      Number.isFinite(sensingWindowRaw) && sensingWindowRaw > 0 ? sensingWindowRaw : null;
+    const fallDetectionEnabled = Boolean(
+      uiDef?.fallDetection ||
+        sensingSteps.some(
+          (st) =>
+            st.paramsJson?.fall_detection === true ||
+            String(st.paramsJson?.sensing_type || '').toUpperCase() === 'PATROL_FALL'
+        )
+    );
+    const acceptsCheckpointsInput = Boolean(wfObj?.inputSchemaJson?.properties?.checkpoints);
+
+    // Kiểm tra các điểm dừng cố định do Admin thiết lập trong patrol_definition, defaultInputsJson hoặc MOVE steps
+    let fixedCps: StaffPatrolCheckpointOption[] = [];
+    if (Array.isArray(uiDef?.checkpoints) && uiDef!.checkpoints.length >= 1) {
+      const mapped = uiDef!.checkpoints
+        .map((cp: any) =>
+          resolveCheckpointRefToOption(
+            cp,
+            checkpointCatalog,
+            mapScopedEndpoints
+          )
+        )
+        .filter((c: StaffPatrolCheckpointOption | null): c is StaffPatrolCheckpointOption => Boolean(c));
+      if (mapped.length === uiDef!.checkpoints.length) {
+        fixedCps = mapped;
+      }
+    } else if (Array.isArray(defaults.checkpoints) && defaults.checkpoints.length >= 1) {
+      const mapped = defaults.checkpoints
+        .map((ref: unknown) => resolveCheckpointRefToOption(ref, checkpointCatalog, mapScopedEndpoints))
+        .filter((c): c is StaffPatrolCheckpointOption => Boolean(c));
+      if (mapped.length === defaults.checkpoints.length) {
+        fixedCps = mapped;
+      }
+    } else if (moveSteps.length >= 1) {
+      const directStepRefs = moveSteps
+        .map((st) => {
+          const p = (st.paramsJson || {}) as Record<string, any>;
+          const m = (st.inputMappingJson || {}) as Record<string, any>;
+          if (mapId && p.map_id && String(p.map_id) !== mapId) return null;
+          const epConst =
+            typeof p.endpoint_id === 'string'
+              ? p.endpoint_id
+              : typeof m.endpoint_id === 'string'
+              ? m.endpoint_id
+              : '';
+          const grpConst =
+            typeof p.endpoint_group_id === 'string'
+              ? p.endpoint_group_id
+              : typeof m.endpoint_group_id === 'string'
+              ? m.endpoint_group_id
+              : '';
+          if (!epConst && !grpConst) return null;
+          return { endpoint_id: epConst || undefined, endpoint_group_id: grpConst || undefined };
+        })
+        .filter(Boolean);
+
+      if (directStepRefs.length >= 1 && directStepRefs.length === moveSteps.length) {
+        const mapped = directStepRefs
+          .map((ref) => resolveCheckpointRefToOption(ref, checkpointCatalog, mapScopedEndpoints))
+          .filter((c): c is StaffPatrolCheckpointOption => Boolean(c));
+        if (mapped.length === directStepRefs.length) {
+          fixedCps = mapped;
+        }
+      }
+    }
+
+    if (fixedCps.length >= 1) {
+      fixedRouteFlows.push({
+        flowId: `workflow:${summary.workflowId}`,
+        kind: 'FIXED_ROUTE',
+        workflowId: summary.workflowId,
+        workflowCode: summary.workflowCode,
+        flowName: summary.workflowName || 'Tuyến tuần tra',
+        description:
+          normalizeText(summary.description) ||
+          `Flow cố định (${fixedCps.length} điểm): ${fixedCps.map((c) => c.label).join(' → ')}`,
+        mapId: workflowMapId || mapId || null,
+        checkpointCount: fixedCps.length,
+        lockedRounds,
+        repeatCountSetting,
+        lockedSpeedMps,
+        sensingWindowSec,
+        fallDetectionEnabled,
+        acceptsCheckpointsInput,
+        maxDurationSec: summary.maxDurationSec ?? null,
+        fixedCheckpoints: fixedCps,
+        publishedAt: summary.publishedAt ?? null,
+      });
+    }
+  }
+
+  return fixedRouteFlows.sort((a, b) => {
+    const tA = Date.parse(a.publishedAt || '') || 0;
+    const tB = Date.parse(b.publishedAt || '') || 0;
+    return tB - tA;
+  });
+}
+
 export function buildDefaultPatrolTitle(
   checkpoints: StaffPatrolCheckpointOption[],
-  rounds = 1
+  rounds = 1,
+  flowName?: string | null
 ): string {
-  if (checkpoints.length === 0) return 'Tuần tra khu vực';
+  const cleanFlow = normalizeText(flowName);
+  if (checkpoints.length === 0) return cleanFlow || 'Tuần tra khu vực';
   const shortNames = checkpoints.slice(0, 3).map((c) => c.label);
   const routePreview =
     checkpoints.length > 3
       ? `${shortNames.join(' → ')} (+${checkpoints.length - 3})`
       : shortNames.join(' → ');
+  if (cleanFlow) {
+    return `${cleanFlow}: ${routePreview}`;
+  }
   return rounds > 1 ? `Tuần tra ${rounds} vòng: ${routePreview}` : `Tuần tra: ${routePreview}`;
 }
 
-export function validateStaffPatrolDraft(draft: Partial<StaffPatrolDraft>): string | null {
+export function validateStaffPatrolDraft(
+  draft: Partial<StaffPatrolDraft>,
+  options?: { requireAdminFlow?: boolean }
+): string | null {
   if (!normalizeText(draft.mapId)) {
     return 'Chưa có bản đồ hoạt động để giao nhiệm vụ tuần tra.';
   }
-  const checkpoints = Array.isArray(draft.checkpoints) ? draft.checkpoints : [];
-  if (checkpoints.length < 2) {
-    return 'Hãy chọn ít nhất 2 điểm cần tuần tra trên bản đồ.';
+
+  const adminFlow = draft.adminFlow ?? null;
+  if (options?.requireAdminFlow && !adminFlow) {
+    return 'Vui lòng chọn một Flow tuần tra có sẵn do Admin xuất bản.';
   }
-  if (checkpoints.length > 6) {
-    return 'Tối đa 6 điểm tuần tra cho mỗi lộ trình để dễ theo dõi.';
+
+  const effectiveCheckpoints =
+    adminFlow && Array.isArray(adminFlow.fixedCheckpoints) && adminFlow.fixedCheckpoints.length > 0
+      ? adminFlow.fixedCheckpoints
+      : Array.isArray(draft.checkpoints)
+      ? draft.checkpoints
+      : [];
+
+  if (adminFlow) {
+    if (effectiveCheckpoints.length !== adminFlow.checkpointCount) {
+      return `Workflow "${adminFlow.flowName}" của Admin chưa đủ ${adminFlow.checkpointCount} điểm tuần tra khả dụng trên bản đồ hiện tại.`;
+    }
+  } else {
+    if (effectiveCheckpoints.length < 2) {
+      return 'Hãy chọn ít nhất 2 điểm cần tuần tra trên bản đồ.';
+    }
+    if (effectiveCheckpoints.length > 11) {
+      return 'Tối đa 11 điểm tuần tra cho mỗi lộ trình.';
+    }
   }
-  const uniqueIds = new Set(checkpoints.map((c) => c.id));
-  if (uniqueIds.size !== checkpoints.length) {
+
+  const uniqueIds = new Set(effectiveCheckpoints.map((c) => c.id));
+  if (uniqueIds.size !== effectiveCheckpoints.length) {
     return 'Các điểm trong 1 vòng tuần tra không được trùng nhau.';
   }
-  const rounds = Number(draft.rounds ?? 1);
-  if (!Number.isInteger(rounds) || rounds < 1 || rounds > 3) {
-    return 'Số vòng tuần tra phải từ 1 đến 3 vòng.';
+  const rounds = Number(adminFlow ? adminFlow.lockedRounds : draft.rounds ?? 1);
+  if (!Number.isInteger(rounds) || rounds < 1 || rounds > 20) {
+    return 'Số vòng tuần tra không hợp lệ.';
   }
-  const speed = Number(draft.speedMps ?? 0.25);
-  if (!Number.isFinite(speed) || speed < 0.1 || speed > 0.35) {
-    return 'Tốc độ di chuyển phải nằm trong khoảng 0.10 – 0.35 m/s.';
+  const speed = Number(adminFlow ? adminFlow.lockedSpeedMps : draft.speedMps ?? 0.25);
+  if (!Number.isFinite(speed) || speed < 0.05 || speed > 0.35) {
+    return 'Tốc độ di chuyển phải nằm trong khoảng 0.05 – 0.35 m/s.';
   }
   const note = normalizeText(draft.note);
   if (note.length > 300) {
@@ -440,29 +910,44 @@ export function validateStaffPatrolDraft(draft: Partial<StaffPatrolDraft>): stri
 }
 
 /**
- * Chuẩn bị gói nhiệm vụ tuần tra bất biến kèm Idempotency-Key từng chặng để chống tạo trùng khi rớt mạng.
+ * Chuẩn bị gói nhiệm vụ tuần tra bất biến theo đúng thông số Flow của Admin,
+ * kèm Idempotency-Key từng chặng để chống tạo trùng khi rớt mạng.
  */
 export function prepareStaffPatrolAttempt(
   draft: StaffPatrolDraft,
-  options?: { batchId?: string; nowIso?: string }
+  options?: { batchId?: string; nowIso?: string; requireAdminFlow?: boolean }
 ): StaffPatrolSubmissionAttempt {
-  const validationError = validateStaffPatrolDraft(draft);
+  const validationError = validateStaffPatrolDraft(draft, {
+    requireAdminFlow: options?.requireAdminFlow,
+  });
   if (validationError) {
     throw new Error(validationError);
   }
 
+  const adminFlow = draft.adminFlow ?? null;
+  const effectiveCheckpoints =
+    adminFlow && Array.isArray(adminFlow.fixedCheckpoints) && adminFlow.fixedCheckpoints.length > 0
+      ? adminFlow.fixedCheckpoints
+      : draft.checkpoints || [];
+
   const batchId = normalizeText(options?.batchId) || generateShortBatchId();
   const createdAtIso = normalizeText(options?.nowIso) || new Date().toISOString();
-  const rounds = Math.max(1, Math.min(3, Math.trunc(draft.rounds || 1)));
-  const speedMps = Number(Number(draft.speedMps || 0.25).toFixed(2));
+  const rounds = Math.max(
+    1,
+    Math.min(20, Math.trunc(adminFlow ? adminFlow.lockedRounds : draft.rounds || 1))
+  );
+  const speedMps = Number(
+    Number(adminFlow ? adminFlow.lockedSpeedMps : draft.speedMps || 0.25).toFixed(2)
+  );
   const priorityScore = draft.priority === 'high' ? 80 : 50;
   const cleanNote = normalizeText(draft.note);
   const title =
-    normalizeText(draft.title) || buildDefaultPatrolTitle(draft.checkpoints, rounds);
+    normalizeText(draft.title) ||
+    buildDefaultPatrolTitle(effectiveCheckpoints, rounds, adminFlow?.flowName);
 
-  const totalStops = draft.checkpoints.length * rounds;
-  const routeLabels = draft.checkpoints.map((c) => c.label);
-  const routePoints = draft.checkpoints.map((c) => ({
+  const totalStops = effectiveCheckpoints.length * rounds;
+  const routeLabels = effectiveCheckpoints.map((c) => c.label);
+  const routePoints = effectiveCheckpoints.map((c) => ({
     endpointId: c.primaryEndpointId,
     label: c.label,
     xM: Number(c.xM.toFixed(3)),
@@ -472,9 +957,9 @@ export function prepareStaffPatrolAttempt(
   const stops: StaffPatrolAttemptStop[] = [];
   for (let roundIdx = 0; roundIdx < rounds; roundIdx += 1) {
     const roundNumber = roundIdx + 1;
-    for (let cpIdx = 0; cpIdx < draft.checkpoints.length; cpIdx += 1) {
-      const cp = draft.checkpoints[cpIdx];
-      const stopNumber = roundIdx * draft.checkpoints.length + cpIdx + 1;
+    for (let cpIdx = 0; cpIdx < effectiveCheckpoints.length; cpIdx += 1) {
+      const cp = effectiveCheckpoints[cpIdx];
+      const stopNumber = roundIdx * effectiveCheckpoints.length + cpIdx + 1;
       const idempotencyKey = `staff-patrol-${batchId}-s${stopNumber}`;
       const notePrefix = `[TUẦN TRA ${stopNumber}/${totalStops}] ${title}`;
       const requestNote = cleanNote ? `${notePrefix} — ${cleanNote}` : notePrefix;
@@ -493,6 +978,9 @@ export function prepareStaffPatrolAttempt(
         data: {
           patrol_mission: true,
           patrol_batch_id: batchId,
+          patrol_flow_id: adminFlow?.workflowId ?? null,
+          patrol_flow_code: adminFlow?.workflowCode ?? null,
+          patrol_flow_name: adminFlow?.flowName ?? null,
           patrol_title: title,
           patrol_note: cleanNote || null,
           patrol_created_at: createdAtIso,
@@ -500,7 +988,7 @@ export function prepareStaffPatrolAttempt(
           patrol_total_stops: totalStops,
           patrol_round: roundNumber,
           patrol_total_rounds: rounds,
-          patrol_checkpoint_count: draft.checkpoints.length,
+          patrol_checkpoint_count: effectiveCheckpoints.length,
           patrol_stop_label: cp.label,
           patrol_stop_code: cp.code,
           patrol_stop_endpoint_id: cp.primaryEndpointId,
@@ -621,6 +1109,123 @@ export async function submitStaffPatrolAttempt(
   };
 }
 
+export type StaffPatrolDispatchOutcome =
+  | {
+      mode: 'WORKFLOW_JOB';
+      missionId: string;
+      jobId: string;
+      status: JobStatus | string;
+    }
+  | {
+      mode: 'STAFF_BATCH';
+      missionId: string;
+      batchId: string;
+      serviceRequests: ServiceRequestResponse[];
+      jobs: JobResponse[];
+    };
+
+/**
+ * Thực thi Workflow tuần tra có sẵn của Admin:
+ * 1. Ưu tiên gọi thẳng API chạy Published Workflow của Admin (`POST /api/v1/workflows/{workflowId}/jobs`)
+ *    khi có `robotId` sẵn sàng để giữ nguyên đầy đủ graph bước `MOVE` + `EXECUTE_SENSING` (`PATROL_FALL`).
+ * 2. Lỗi tạo Workflow được trả về nguyên trạng để giao diện không biến lỗi phân quyền
+ *    thành một luồng tuần tra khác với cấu hình đã yêu cầu.
+ */
+export async function dispatchStaffPatrolFlow(params: {
+  draft: StaffPatrolDraft;
+  api: StaffPatrolDispatchApi;
+  robotId?: string | null;
+  navigationSessionId?: string | null;
+  existingBatchAttempt?: StaffPatrolSubmissionAttempt | null;
+  onBatchAttemptPrepared?: (attempt: StaffPatrolSubmissionAttempt) => void;
+  onProgress?: (completedStops: number, totalStops: number) => void;
+  isCancelled?: () => boolean;
+}): Promise<StaffPatrolDispatchOutcome> {
+  const {
+    draft,
+    api,
+    robotId,
+    navigationSessionId,
+    existingBatchAttempt,
+    onBatchAttemptPrepared,
+    onProgress,
+    isCancelled,
+  } = params;
+
+  const adminFlow = draft.adminFlow ?? null;
+  const hasPartialBatchProgress = Boolean(
+    existingBatchAttempt?.stops?.some((s) => s.submitted || s.serviceRequestId)
+  );
+
+  // Thử chạy trực tiếp Published Workflow của Admin trước nếu chưa gửi dở lô chặng nào
+  if (
+    !hasPartialBatchProgress &&
+    adminFlow?.workflowId &&
+    normalizeText(robotId) &&
+    typeof api.createWorkflowJob === 'function'
+  ) {
+    const validationError = validateStaffPatrolDraft(draft, { requireAdminFlow: true });
+    if (validationError) {
+      throw new Error(validationError);
+    }
+
+    const inputs: Record<string, unknown> = {
+      map_id: draft.mapId,
+      patrol_repeat_count: adminFlow.lockedRounds,
+    };
+    if (adminFlow.acceptsCheckpointsInput) {
+      inputs.max_speed_mps = adminFlow.lockedSpeedMps;
+      inputs.checkpoints = adminFlow.fixedCheckpoints.map((cp) =>
+        cp.targetMode === 'ENDPOINT_GROUP' && cp.endpointGroupId
+          ? { endpoint_group_id: cp.endpointGroupId }
+          : { endpoint_id: cp.endpointId || cp.primaryEndpointId }
+      );
+    }
+
+    const wfPayload: WorkflowJobCreateRequest = {
+      robotId: normalizeText(robotId),
+      mapId: draft.mapId,
+      navigationSessionId: normalizeText(navigationSessionId) || undefined,
+      inputs,
+    };
+    const wfIdempKey = `staff-wf-patrol-${adminFlow.workflowId.slice(0, 8)}-${generateShortBatchId()}`;
+
+    try {
+      const createdJob = await api.createWorkflowJob(adminFlow.workflowId, wfPayload, wfIdempKey);
+      if (createdJob?.jobId) {
+        return {
+          mode: 'WORKFLOW_JOB',
+          missionId: `job:${createdJob.jobId}`,
+          jobId: createdJob.jobId,
+          status: createdJob.status,
+        };
+      }
+    } catch (wfErr: any) {
+      throw wfErr;
+    }
+  }
+
+  const batchAttempt =
+    existingBatchAttempt ||
+    prepareStaffPatrolAttempt(draft, {
+      requireAdminFlow: true,
+    });
+  onBatchAttemptPrepared?.(batchAttempt);
+
+  const batchRes = await submitStaffPatrolAttempt(batchAttempt, api, {
+    onProgress,
+    isCancelled,
+  });
+
+  return {
+    mode: 'STAFF_BATCH',
+    missionId: batchRes.batchId,
+    batchId: batchRes.batchId,
+    serviceRequests: batchRes.serviceRequests,
+    jobs: batchRes.jobs,
+  };
+}
+
 function mapStopVisualStatus(params: {
   job?: JobResponse | null;
   request?: ServiceRequestResponse | null;
@@ -697,7 +1302,7 @@ function resolveEndpointDisplay(
 ): { label: string; code?: string; xM?: number; yM?: number } {
   if (!endpointId) return { label: 'Điểm tuần tra' };
   const ep = endpointsById.get(endpointId);
-  if (!ep) return { label: `Điểm ${endpointId.slice(0, 6)}` };
+  if (!ep) return { label: 'Điểm chưa xác định' };
   const room = ep.roomId ? roomsById.get(ep.roomId) : undefined;
   return {
     label: room ? room.roomName : ep.endpointName || ep.endpointCode,
@@ -715,16 +1320,23 @@ export function aggregatePatrolMissions(params: {
   jobs: JobResponse[];
   serviceRequests?: ServiceRequestResponse[];
   jobDetailsById?: Record<string, JobDetailResponse>;
+  workflowDetailsById?: Record<string, WorkflowDetailResponse>;
   endpoints?: EndpointResponse[];
   rooms?: RoomDto[];
+  pausedBatchesById?: Record<string, PausedPatrolBatchState>;
+  dismissedMissionIds?: Iterable<string>;
 }): PatrolMissionSummary[] {
   const {
     jobs = [],
     serviceRequests = [],
     jobDetailsById = {},
+    workflowDetailsById = {},
     endpoints = [],
     rooms = [],
+    pausedBatchesById = {},
+    dismissedMissionIds,
   } = params;
+  const dismissedSet = new Set<string>(dismissedMissionIds || []);
 
   const endpointsById = new Map<string, EndpointResponse>();
   for (const ep of endpoints) {
@@ -758,9 +1370,10 @@ export function aggregatePatrolMissions(params: {
   const nativePatrolJobs: JobResponse[] = [];
 
   for (const rawJob of jobs) {
-    const detailed = jobDetailsById[rawJob.jobId]?.job;
+    const detailEntry = jobDetailsById[rawJob.jobId];
+    const detailed = detailEntry?.job;
     const job = detailed ? { ...rawJob, ...detailed } : rawJob;
-    if (isNativePatrolJob(job)) {
+    if (isNativePatrolJob(job, workflowDetailsById) || Boolean(detailEntry?.patrol)) {
       nativePatrolJobs.push(job);
       continue;
     }
@@ -807,8 +1420,34 @@ export function aggregatePatrolMissions(params: {
   // 1. Tổng hợp từng lô nhiệm vụ tuần tra do Staff tạo
   for (const bucket of staffBatches.values()) {
     if (bucket.entries.length === 0) continue;
+    if (dismissedSet.has(bucket.batchId)) continue;
 
-    const sortedEntries = [...bucket.entries].sort((a, b) => {
+    // Nếu 1 chặng được tiếp tục (resume) sau khi tạm dừng, giữ bản ghi mới nhất cho cùng patrol_stop_index
+    const byStopIdx = new Map<
+      number,
+      { job?: JobResponse; request?: ServiceRequestResponse; data: Record<string, any> }
+    >();
+    const unindexedEntries: typeof bucket.entries = [];
+    for (const entry of bucket.entries) {
+      const stopIdx = Number(entry.data.patrol_stop_index || 0);
+      if (!stopIdx) {
+        unindexedEntries.push(entry);
+        continue;
+      }
+      const prev = byStopIdx.get(stopIdx);
+      if (!prev) {
+        byStopIdx.set(stopIdx, entry);
+      } else {
+        const prevTime = Date.parse(prev.job?.queuedAt || prev.request?.requestedAt || '') || 0;
+        const curTime = Date.parse(entry.job?.queuedAt || entry.request?.requestedAt || '') || 0;
+        if (curTime >= prevTime) {
+          byStopIdx.set(stopIdx, entry);
+        }
+      }
+    }
+
+    const dedupedEntries = [...byStopIdx.values(), ...unindexedEntries];
+    const sortedEntries = dedupedEntries.sort((a, b) => {
       const idxA = Number(a.data.patrol_stop_index || 0);
       const idxB = Number(b.data.patrol_stop_index || 0);
       if (idxA !== idxB) return idxA - idxB;
@@ -819,12 +1458,17 @@ export function aggregatePatrolMissions(params: {
 
     const first = sortedEntries[0];
     const firstData = first.data;
+    const pausedRecord = pausedBatchesById[bucket.batchId] || null;
     const declaredTotal = Number(firstData.patrol_total_stops) || sortedEntries.length;
     const totalStops = Math.max(declaredTotal, sortedEntries.length);
     const rounds = Math.max(1, Number(firstData.patrol_total_rounds) || 1);
     const speedMps = isValidNumber(Number(firstData.max_speed_mps))
       ? Number(firstData.max_speed_mps)
       : null;
+
+    const pausedStopNums = new Set<number>(
+      pausedRecord ? pausedRecord.remainingStops.map((s) => s.stopNumber) : []
+    );
 
     const stops: PatrolMissionStopItem[] = sortedEntries.map((entry, index) => {
       const d = entry.data;
@@ -844,7 +1488,10 @@ export function aggregatePatrolMissions(params: {
         ? Number(d.patrol_stop_y_m)
         : fallbackDisplay.yM ?? null;
 
-      const visual = mapStopVisualStatus({ job: entry.job, request: entry.request });
+      let visual = mapStopVisualStatus({ job: entry.job, request: entry.request });
+      if (pausedStopNums.has(stopNumber) && visual.status !== 'DONE' && visual.status !== 'RUNNING') {
+        visual = { status: 'PAUSED', statusLabel: 'Đang tạm dừng', rawStatus: visual.rawStatus };
+      }
 
       return {
         stopNumber,
@@ -862,7 +1509,10 @@ export function aggregatePatrolMissions(params: {
         status: visual.status,
         statusLabel: visual.statusLabel,
         startedAt: entry.job?.startedAt ?? null,
-        endedAt: entry.job?.endedAt ?? entry.request?.completedAt ?? entry.request?.cancelledAt ?? null,
+        endedAt:
+          visual.status === 'PAUSED'
+            ? null
+            : entry.job?.endedAt ?? entry.request?.completedAt ?? entry.request?.cancelledAt ?? null,
         failureReason: entry.job?.failureReason ?? null,
       };
     });
@@ -872,8 +1522,9 @@ export function aggregatePatrolMissions(params: {
     const pausedStop = stops.find((s) => s.status === 'PAUSED') || null;
     const nextQueuedStop = stops.find((s) => s.status === 'QUEUED') || null;
     const failedStop = stops.find((s) => s.status === 'FAILED') || null;
+    const recoveryStop = stops.find((s) => s.rawStatus === 'RECOVERY_REQUIRED') || null;
     const cancelledCount = stops.filter((s) => s.status === 'CANCELLED').length;
-    const hasOpenStops = Boolean(runningStop || pausedStop || nextQueuedStop);
+    const hasOpenStops = Boolean(runningStop || pausedStop || nextQueuedStop || recoveryStop);
 
     let overallStatus: PatrolMissionOverallStatus = 'QUEUED';
     let statusLabel = 'Đang chờ lượt';
@@ -978,6 +1629,8 @@ export function aggregatePatrolMissions(params: {
       missionId: bucket.batchId,
       kind: 'STAFF_BATCH',
       title: normalizeText(firstData.patrol_title) || `Tuần tra ${rawRouteLabels.length} điểm`,
+      flowCode: normalizeText(firstData.patrol_flow_code) || null,
+      flowName: normalizeText(firstData.patrol_flow_name) || null,
       routeSummary,
       mapId,
       robotId: robotWithId,
@@ -1001,21 +1654,56 @@ export function aggregatePatrolMissions(params: {
       activeStop,
       stops,
       routePoints,
-      canCancel: hasOpenStops,
+      canPause: overallStatus === 'RUNNING' || overallStatus === 'QUEUED',
+      canResume: overallStatus === 'PAUSED',
+      canCancel: hasOpenStops || Boolean(pausedRecord),
+      canDismiss:
+        overallStatus === 'ATTENTION' ||
+        overallStatus === 'CANCELLED' ||
+        overallStatus === 'COMPLETED',
     });
   }
 
-  // 2. Tổng hợp các Job tuần tra mẫu (WF_PATROL_TEMPLATE) nếu có trên hệ thống
+  // 2. Tổng hợp các Job tuần tra gốc của Workflow Admin (WF_PATROL_<HASH> hoặc WF_PATROL_TEMPLATE)
   for (const job of nativePatrolJobs) {
+    const missionKey = `job:${job.jobId}`;
+    if (dismissedSet.has(missionKey)) continue;
     const detail = jobDetailsById[job.jobId];
     const patrolState = detail?.patrol;
-    const input = (job.inputJson || {}) as Record<string, any>;
-    const checkpointIds: string[] = Array.isArray(input.checkpoints)
-      ? input.checkpoints.map((c: unknown) => String(c))
+    const wfDetail = job.workflowId ? workflowDetailsById[job.workflowId] : undefined;
+    const wfDefaults = (wfDetail?.workflow?.defaultInputsJson || {}) as Record<string, any>;
+    const wfMoveSteps = Array.isArray(wfDetail?.steps)
+      ? [...wfDetail!.steps!]
+          .filter((st) => st.enabled !== false && st.stepTypeCode === 'MOVE')
+          .sort((a, b) => (a.sequenceNo ?? 0) - (b.sequenceNo ?? 0))
       : [];
-    const rounds = Math.max(1, Number(patrolState?.repeatCount ?? input.repeat_count ?? 1));
+
+    const input = (job.inputJson || {}) as Record<string, any>;
+    let checkpointIds: string[] = [];
+    if (Array.isArray(input.checkpoints) && input.checkpoints.length > 0) {
+      checkpointIds = input.checkpoints.map((c: any) =>
+        typeof c === 'object' && c
+          ? String(c.endpoint_id || c.endpointId || c.endpoint_group_id || '')
+          : String(c || '')
+      ).filter(Boolean);
+    } else if (wfMoveSteps.length > 0) {
+      checkpointIds = wfMoveSteps
+        .map((st) => normalizeText(st.paramsJson?.endpoint_id || st.inputMappingJson?.endpoint_id))
+        .filter(Boolean);
+    }
+
+    const rounds = Math.max(
+      1,
+      Number(
+        patrolState?.repeatCount ??
+          input.patrol_repeat_count ??
+          input.repeat_count ??
+          wfDefaults.patrol_repeat_count ??
+          1
+      )
+    );
     const currentRound = Math.max(1, Number(patrolState?.round ?? 1));
-    const totalStops = Math.max(1, checkpointIds.length * rounds);
+    const totalStops = Math.max(1, (checkpointIds.length || 1) * rounds);
     const visual = mapStopVisualStatus({ job });
 
     const stops: PatrolMissionStopItem[] = checkpointIds.map((epId, idx) => {
@@ -1085,10 +1773,26 @@ export function aggregatePatrolMissions(params: {
         yM: s.yM as number,
       }));
 
+    const wfName = normalizeText(wfDetail?.workflow?.workflowName);
+    const wfCode =
+      normalizeText(
+        (job as unknown as Record<string, unknown>).workflowCode || wfDetail?.workflow?.workflowCode
+      ) || null;
+    const rawJobSpeed = Number(
+      input.max_speed_mps ?? wfDefaults.max_speed_mps ?? wfMoveSteps[0]?.paramsJson?.max_speed_mps
+    );
+    const resolvedSpeedMps = isValidNumber(rawJobSpeed) ? Number(rawJobSpeed.toFixed(2)) : null;
+
     summaries.push({
       missionId: `job:${job.jobId}`,
       kind: 'WORKFLOW_JOB',
-      title: `Tuần tra tự động (${checkpointIds.length} điểm)`,
+      title: wfName
+        ? stops.length > 0
+          ? `${wfName}: ${stops.slice(0, 3).map((s) => s.label).join(' → ')}`
+          : wfName
+        : `Tuần tra tự động (${checkpointIds.length || 1} điểm)`,
+      flowCode: wfCode,
+      flowName: wfName || null,
       routeSummary: stops.map((s) => s.label).join(' → '),
       mapId: job.mapId,
       robotId: job.robotId ?? null,
@@ -1110,7 +1814,7 @@ export function aggregatePatrolMissions(params: {
           ? `Vòng ${currentRound}/${rounds} · Đang tới ${activeStop.label}`
           : overallStatus === 'COMPLETED'
           ? `Hoàn tất ${rounds} vòng tuần tra`
-          : visual.statusLabel,
+          : job.failureReason || visual.statusLabel,
       statusColor: palette.color,
       statusBg: palette.bg,
       statusBorder: palette.border,
@@ -1122,7 +1826,7 @@ export function aggregatePatrolMissions(params: {
           : Math.round((completedStops / Math.max(1, totalStops)) * 100),
       rounds,
       currentRound,
-      speedMps: isValidNumber(Number(input.max_speed_mps)) ? Number(input.max_speed_mps) : null,
+      speedMps: resolvedSpeedMps,
       priority: job.priority,
       note: null,
       createdAt: job.queuedAt || job.startedAt || new Date().toISOString(),
@@ -1131,7 +1835,13 @@ export function aggregatePatrolMissions(params: {
       activeStop,
       stops,
       routePoints,
+      canPause: overallStatus === 'RUNNING',
+      canResume: overallStatus === 'PAUSED',
       canCancel: !TERMINAL_JOB_STATUSES.has(job.status),
+      canDismiss:
+        overallStatus === 'ATTENTION' ||
+        overallStatus === 'CANCELLED' ||
+        overallStatus === 'COMPLETED',
     });
   }
 
@@ -1154,8 +1864,166 @@ export function aggregatePatrolMissions(params: {
   });
 }
 
+function isIgnorableTerminalCancelError(err: any): boolean {
+  const status = Number(err?.status || 0);
+  return status === 404 || status === 409 || status === 422;
+}
+
 /**
- * Dừng toàn bộ các điểm còn lại của nhiệm vụ tuần tra (hủy cả ServiceRequest lẫn Job chưa hoàn tất).
+ * Tạm dừng nhiệm vụ tuần tra đang chạy hoặc đang chờ:
+ * - Với Job tuần tra gốc (`WORKFLOW_JOB`): gọi trực tiếp `POST /jobs/{id}/suspend`.
+ * - Với lô tuần tra của Staff (`STAFF_BATCH`): dừng an toàn các chặng chưa xong trên máy chủ và lưu lại
+ *   trạng thái các chặng còn lại để Staff có thể bấm "Tiếp tục" chạy tiếp đúng từ điểm đang dở.
+ */
+export async function pausePatrolMission(
+  mission: PatrolMissionSummary,
+  api: Pick<StaffPatrolDispatchApi, 'cancelServiceRequest' | 'cancelJob' | 'suspendJob'>,
+  reason = 'Nhân viên tạm dừng nhiệm vụ tuần tra từ ứng dụng'
+): Promise<{ pausedBatch?: PausedPatrolBatchState }> {
+  const cleanReason = normalizeText(reason) || 'Nhân viên tạm dừng nhiệm vụ tuần tra từ ứng dụng';
+
+  if (mission.kind === 'WORKFLOW_JOB') {
+    const jobId = mission.stops[0]?.jobId;
+    if (jobId && api.suspendJob) {
+      await api.suspendJob(jobId, cleanReason);
+    }
+    return {};
+  }
+
+  const remainingStops: PausedPatrolStopDraft[] = mission.stops
+    .filter((s) => s.status !== 'DONE')
+    .map((s) => {
+      const routeLabels = mission.routePoints.map((rp) => rp.label);
+      const routePoints = mission.routePoints.map((rp) => ({
+        endpointId: rp.endpointId ?? null,
+        label: rp.label,
+        xM: Number(rp.xM.toFixed(3)),
+        yM: Number(rp.yM.toFixed(3)),
+      }));
+      const xM = Number((s.xM ?? 0).toFixed(3));
+      const yM = Number((s.yM ?? 0).toFixed(3));
+      const notePrefix = `[TUẦN TRA ${s.stopNumber}/${mission.totalStops}] ${mission.title}`;
+      const requestNote = mission.note ? `${notePrefix} — ${mission.note}` : notePrefix;
+
+      const payload: NavigationCreateRequest = {
+        mapId: mission.mapId,
+        navigationMode: 'STANDARD',
+        targetMode: 'ENDPOINT',
+        destinationEndpointId: s.endpointId ?? null,
+        destinationGroupId: null,
+        roomId: null,
+        passengerCount: 1,
+        priority: mission.priority || 50,
+        arrivalInstruction: `Điểm tuần tra ${s.stopNumber}/${mission.totalStops}: ${s.label}`,
+        note: requestNote.slice(0, 3900),
+        data: {
+          patrol_mission: true,
+          patrol_batch_id: mission.missionId,
+          patrol_flow_code: mission.flowCode ?? null,
+          patrol_flow_name: mission.flowName ?? null,
+          patrol_title: mission.title,
+          patrol_note: mission.note || null,
+          patrol_created_at: mission.createdAt,
+          patrol_stop_index: s.stopNumber,
+          patrol_total_stops: mission.totalStops,
+          patrol_round: s.roundNumber,
+          patrol_total_rounds: mission.rounds,
+          patrol_checkpoint_count: Math.max(1, Math.round(mission.totalStops / Math.max(1, mission.rounds))),
+          patrol_stop_label: s.label,
+          patrol_stop_code: s.code ?? null,
+          patrol_stop_endpoint_id: s.endpointId ?? null,
+          patrol_stop_x_m: xM,
+          patrol_stop_y_m: yM,
+          patrol_route_labels: routeLabels,
+          patrol_route_points: routePoints,
+          max_speed_mps: mission.speedMps ?? 0.25,
+          arrival_text: `Đã kiểm tra điểm ${s.stopNumber} trên ${mission.totalStops}: ${s.label}.`,
+        },
+      };
+
+      return {
+        stopNumber: s.stopNumber,
+        totalStops: mission.totalStops,
+        roundNumber: s.roundNumber,
+        totalRounds: mission.rounds,
+        endpointId: s.endpointId ?? null,
+        targetMode: 'ENDPOINT',
+        label: s.label,
+        code: s.code,
+        xM,
+        yM,
+        payload,
+      };
+    });
+
+  await cancelPatrolMission(mission, api, cleanReason);
+
+  if (remainingStops.length === 0) {
+    return {};
+  }
+
+  return {
+    pausedBatch: {
+      batchId: mission.missionId,
+      pausedAtIso: new Date().toISOString(),
+      mapId: mission.mapId,
+      title: mission.title,
+      flowCode: mission.flowCode ?? null,
+      flowName: mission.flowName ?? null,
+      speedMps: mission.speedMps ?? 0.25,
+      priority: mission.priority || 50,
+      totalStops: mission.totalStops,
+      rounds: mission.rounds,
+      remainingStops,
+    },
+  };
+}
+
+/**
+ * Tiếp tục chạy nhiệm vụ tuần tra đang tạm dừng từ đúng điểm còn dở.
+ */
+export async function resumePatrolMission(
+  mission: PatrolMissionSummary,
+  pausedBatch: PausedPatrolBatchState | null | undefined,
+  api: Pick<
+    StaffPatrolDispatchApi,
+    'createNavigationRequest' | 'submitServiceRequest' | 'resumeJob'
+  >,
+  reason = 'Nhân viên tiếp tục nhiệm vụ tuần tra từ ứng dụng'
+): Promise<{ resumedCount: number }> {
+  const cleanReason = normalizeText(reason) || 'Nhân viên tiếp tục nhiệm vụ tuần tra từ ứng dụng';
+
+  if (mission.kind === 'WORKFLOW_JOB') {
+    const jobId = mission.stops[0]?.jobId;
+    if (jobId && api.resumeJob) {
+      await api.resumeJob(jobId, cleanReason);
+      return { resumedCount: 1 };
+    }
+    return { resumedCount: 0 };
+  }
+
+  if (!pausedBatch || pausedBatch.remainingStops.length === 0) {
+    return { resumedCount: 0 };
+  }
+
+  const resumeNonce = Date.now().toString(36);
+  let resumedCount = 0;
+  for (const stop of pausedBatch.remainingStops) {
+    if (!stop.payload.destinationEndpointId && !stop.payload.destinationGroupId) continue;
+    const key = `staff-patrol-${pausedBatch.batchId}-r${resumeNonce}-s${stop.stopNumber}`;
+    const created = await api.createNavigationRequest(stop.payload, key);
+    const reqId = created?.request?.serviceRequestId;
+    if (reqId) {
+      await api.submitServiceRequest(reqId);
+      resumedCount += 1;
+    }
+  }
+
+  return { resumedCount };
+}
+
+/**
+ * Dừng toàn bộ các điểm còn lại của nhiệm vụ tuần tra (hủy cả ServiceRequest lẫn Job chưa hoàn tất, kể cả RECOVERY_REQUIRED).
  */
 export async function cancelPatrolMission(
   mission: PatrolMissionSummary,
@@ -1167,13 +2035,22 @@ export async function cancelPatrolMission(
   if (mission.kind === 'WORKFLOW_JOB') {
     const jobId = mission.stops[0]?.jobId;
     if (!jobId) return { cancelledCount: 0 };
-    await api.cancelJob(jobId, cleanReason);
-    return { cancelledCount: 1 };
+    try {
+      await api.cancelJob(jobId, cleanReason);
+      return { cancelledCount: 1 };
+    } catch (err) {
+      if (isIgnorableTerminalCancelError(err)) return { cancelledCount: 0 };
+      throw err;
+    }
   }
 
   let cancelledCount = 0;
   const targetStops = mission.stops.filter(
-    (s) => s.status === 'RUNNING' || s.status === 'PAUSED' || s.status === 'QUEUED'
+    (s) =>
+      s.status === 'RUNNING' ||
+      s.status === 'PAUSED' ||
+      s.status === 'QUEUED' ||
+      s.rawStatus === 'RECOVERY_REQUIRED'
   );
 
   for (const stop of targetStops) {
@@ -1183,13 +2060,21 @@ export async function cancelPatrolMission(
         cancelledCount += 1;
         continue;
       } catch (err: any) {
-        // Nếu request đã sang trạng thái khác, fallback sang hủy trực tiếp Job bên dưới
+        if (isIgnorableTerminalCancelError(err) && !stop.jobId) {
+          continue;
+        }
         if (!stop.jobId) throw err;
       }
     }
     if (stop.jobId && !TERMINAL_JOB_STATUSES.has(stop.rawStatus)) {
-      await api.cancelJob(stop.jobId, cleanReason);
-      cancelledCount += 1;
+      try {
+        await api.cancelJob(stop.jobId, cleanReason);
+        cancelledCount += 1;
+      } catch (err: any) {
+        if (!isIgnorableTerminalCancelError(err)) {
+          throw err;
+        }
+      }
     }
   }
 

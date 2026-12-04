@@ -10,6 +10,7 @@ import {
   UserProfileResponse,
 } from '../../api/types';
 import type { DeliveryResponse } from '../../api/modules/delivery.api';
+import { userMessage } from '../../api/userMessage';
 import {
   alertRecipientsIncludesAccount,
   extractJobIdFromAlert,
@@ -226,6 +227,22 @@ export function evaluateStaffSosDutyAccess(params: {
   }
 
   return { isSosDuty: false, reason: 'NORMAL_STAFF' };
+}
+
+export function canStaffSosRequestChargerReturn(
+  { user, staffMe, shifts, rooms }: Omit<
+    Parameters<typeof evaluateStaffSosDutyAccess>[0], 'incidents' | 'staffMe'
+  > & { staffMe?: StaffMeResponse | null }
+): boolean {
+  const role = user?.role?.trim().toUpperCase().replace(/^ROLE_/, '');
+  if (role !== 'STAFF' || !user?.accountId) return false;
+  const sameAccount = staffMe?.account?.accountId === user.accountId;
+  return evaluateStaffSosDutyAccess({
+    user,
+    staffMe: sameAccount ? staffMe : null,
+    shifts: sameAccount ? shifts : [],
+    rooms,
+  }).isSosDuty;
 }
 
 /**
@@ -479,7 +496,7 @@ export function getDeliveryAlertPresentation(
     const arrivalFallbackMsg =
       notifType === 'DELIVERY_CREATED' && matchedVerified?.title
         ? `Robot đã tới điểm nhận hàng (${matchedVerified.title}). Mời bạn ra nhận hàng.`
-        : alert.message || 'Robot đã tới. Mời bạn ra nhận hàng.';
+        : userMessage(alert.message, 'Robot đã tới. Mời bạn ra nhận hàng.');
     return {
       title: 'Robot đã tới điểm nhận hàng',
       message: isReceived ? receivedMessage : arrivalFallbackMsg,
@@ -501,7 +518,7 @@ export function getDeliveryAlertPresentation(
       title: 'Robot đang đến gần',
       message: isReceived
         ? receivedMessage
-        : alert.message || 'Robot sắp tới điểm nhận hàng của bạn.',
+        : userMessage(alert.message, 'Robot sắp tới điểm nhận hàng của bạn.'),
       typeLabel: 'Robot sắp tới',
       badgeLabel: isReceived ? 'Đã nhận hàng' : isCompleted ? 'Hoàn tất' : 'Sắp tới',
       badgeTone: isReceived ? 'emerald' : isCompleted ? 'slate' : 'sky',
@@ -523,7 +540,7 @@ export function getDeliveryAlertPresentation(
       title,
       message: isReceived
         ? receivedMessage
-        : matchedVerified?.message || alert.message || 'Có đơn giao hàng mới dành cho bạn.',
+        : matchedVerified?.message || userMessage(alert.message, 'Có đơn giao hàng mới dành cho bạn.'),
       typeLabel: 'Đơn giao mới',
       badgeLabel: isReceived ? 'Đã nhận hàng' : isCompleted ? 'Hoàn tất' : 'Đơn mới',
       badgeTone: isReceived ? 'emerald' : isCompleted ? 'slate' : 'teal',
@@ -541,7 +558,7 @@ export function getDeliveryAlertPresentation(
     title: 'Thông báo giao nhận hàng',
     message: isReceived
       ? receivedMessage
-      : alert.message || 'Bạn có cập nhật mới về đơn giao nhận hàng.',
+      : userMessage(alert.message, 'Bạn có cập nhật mới về đơn giao nhận hàng.'),
     typeLabel: 'Đơn giao mới',
     badgeLabel: isReceived ? 'Đã nhận hàng' : isCompleted ? 'Hoàn tất' : 'Mới',
     badgeTone: isReceived ? 'emerald' : isCompleted ? 'slate' : 'sky',

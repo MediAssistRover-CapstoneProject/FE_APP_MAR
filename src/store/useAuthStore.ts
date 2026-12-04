@@ -1,3 +1,4 @@
+import { userMessage } from '../api/userMessage';
 import { staffApi } from '../api/modules/staff.api';
 import { create } from 'zustand';
 import { authApi } from '../api/modules/auth.api';
@@ -71,7 +72,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           refreshToken: null,
           user: null,
           isLoading: false,
-          error: profileError?.message || 'Không thể lấy hồ sơ tài khoản từ máy chủ.',
+          error: userMessage(profileError, 'Không thể lấy hồ sơ tài khoản từ máy chủ.'),
         });
         return false;
       }
@@ -80,7 +81,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     } catch (err: any) {
       set({
         isLoading: false,
-        error: err.message || 'Đăng nhập không thành công. Vui lòng kiểm tra lại!',
+        error: userMessage(err, 'Đăng nhập không thành công. Hãy kiểm tra tài khoản và mật khẩu.'),
       });
       return false;
     }
@@ -102,7 +103,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         set({ user: staffRes.account });
       }
     } catch (err) {
-      console.warn('Could not fetch user profile:', err);
+      // Keep the last valid profile when the connection is interrupted.
     }
   },
 
@@ -122,7 +123,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     } catch (err: any) {
       set({
         isLoading: false,
-        error: err?.message || 'Không thể đổi mật khẩu. Vui lòng thử lại.',
+        error: userMessage(err, 'Không thể đổi mật khẩu. Hãy kiểm tra mật khẩu hiện tại và thử lại.'),
       });
       return false;
     }

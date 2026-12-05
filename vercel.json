@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "npm ci --no-audit --no-fund",
+  "buildCommand": "npm run build:web",
+  "outputDirectory": "dist",
+  "build": {
+    "env": {
+      "EXPO_NO_DOTENV": "1",
+      "EXPO_PUBLIC_API_BASE_URL": "https://mediassistrover.duckdns.org/api/v1"
+    }
+  }
+}

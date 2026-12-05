@@ -29,7 +29,50 @@ function loadTsModule(relativePath, mocks = {}) {
 
 const sosDecision = loadTsModule('src/screens/main/sosDecision.ts');
 const sosRoute = loadTsModule('src/components/map/sosResponseRoute.ts');
+test('bản đồ giải thích rõ khi đã xác nhận té ngã nhưng thiếu tọa độ người bệnh', () => {
+  const result = sosRoute.parseSosResponseRoute('incident-1', {
+    status: 'UNAVAILABLE',
+    reason: 'PATIENT_LOCATION_UNAVAILABLE',
+    mapId: 'map-1',
+    robotObservationLocation: { xCm: 100, yCm: 200 },
+    points: [],
+  });
+  assert.match(result.reason, /Chưa có tọa độ người té đã xác thực/);
+  assert.equal(result.route, null);
+  assert.equal(result.fallbackLocations.isPreviewOnly, true);
+  assert.deepEqual(result.fallbackLocations.points, []);
+});
 const pollingPolicy = loadTsModule('src/api/pollingPolicy.ts');
+
+test('restricted-zone review pages both active states and posts the reason to the alert', async () => {
+  const calls = [];
+  const type = 'PATROL_RESTRICTED_INTRUSION';
+  const alert = { alertId: 'zone-1', notificationType: type, status: 'OPEN' };
+  const endpoints = loadTsModule('src/api/endpoints.ts');
+  const { alertApi } = loadTsModule('src/api/modules/alert.api.ts', {
+    '../endpoints': endpoints,
+    '../client': { apiClient: {
+      get: async path => {
+        const url = new URL(path, 'https://local.test');
+        const q = url.searchParams;
+        assert.equal(url.pathname, '/alerts');
+        assert.equal(q.get('type'), type);
+        calls.push(q.get('status') + ':' + q.get('page'));
+        if (q.get('status') === 'ACKNOWLEDGED') return { content: [{ ...alert, status: 'ACKNOWLEDGED' }], totalPages: 1 };
+        return { content: q.get('page') === '0' ? [alert] : [{ ...alert, alertId: 'zone-2' }], totalPages: 2 };
+      },
+      post: async (path, body) => {
+        assert.equal(path, '/alerts/zone-1/false-alarm');
+        assert.deepEqual(body, { reason: 'Đã kiểm tra qua camera' });
+        return { ...alert, status: 'RESOLVED' };
+      },
+    } },
+  });
+  const result = await alertApi.getRestrictedIntrusions();
+  assert.deepEqual(calls.sort(), ['ACKNOWLEDGED:0', 'OPEN:0', 'OPEN:1']);
+  assert.deepEqual(result.map(a => [a.alertId, a.status]), [['zone-1', 'ACKNOWLEDGED'], ['zone-2', 'OPEN']]);
+  assert.equal((await alertApi.markFalseAlarm(alert.alertId, ' Đã kiểm tra qua camera ')).status, 'RESOLVED');
+});
 const sosWatchdog = loadTsModule('src/screens/main/sosAlertWatchdog.ts', {
   './sosDecision': sosDecision,
 });

@@ -34,6 +34,7 @@ export interface ChangePasswordRequest {
 
 export interface UserProfileResponse {
   accountId: string;
+  patrolScheduleRobotIds?: string[];
   accountCode: string;
   username: string;
   fullName: string;
@@ -977,6 +978,19 @@ export interface JobQueryParams {
 }
 
 // ----- 15. Published Workflows, Patrol Templates & Battery Policy Types -----
+export interface PublishedPatrolRoute {
+  routeId: string;
+  workflowId: string;
+  name: string;
+  inputs: {
+    map_id: string;
+    checkpoints: Array<{ endpoint_id: string } | { endpoint_group_id: string }>;
+    patrol_repeat_count?: number;
+    max_speed_mps?: number;
+  };
+  createdAt: string;
+}
+
 export interface PublishedWorkflowSummaryResponse {
   workflowId: string;
   workflowCode: string;

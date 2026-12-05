@@ -93,6 +93,27 @@ function loadMediaCallModalModule() {
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const VALID_SESSION_ID = '11111111-1111-4111-8111-111111111111';
+
+test('zone review joins only a manual MONITOR for the reporting robot, including concurrent creation', async () => {
+  const { mediaSessionApi: api } = createMediaSessionModule(() => assert.fail('unexpected POST'));
+  const wanted = { sessionId: VALID_SESSION_ID, robotId: 'robot-A', mode: 'MONITOR', state: 'ACTIVE' };
+  const other = { ...wanted, sessionId: '22222222-2222-4222-8222-222222222222' };
+  const unrelated = [{ ...other, robotId: 'robot-B' }, { ...other, mode: 'ASSIST' }, { ...other, incidentId: 'fall' }];
+  let lists = 0;
+  api.getSessions = async () => ++lists === 1 ? unrelated : [...unrelated, wanted];
+  api.createSession = async body => {
+    assert.deepEqual(body, { robotId: 'robot-A', mode: 'MONITOR' });
+    throw Object.assign(new Error('session busy'), { status: 409 });
+  };
+  api.waitForObserverToken = async id => {
+    assert.equal(id, wanted.sessionId);
+    return { url: 'wss://camera.example.test', token: 'session-only', session: wanted };
+  };
+  const signal = new AbortController().signal;
+  assert.equal((await api.openRobotObserver('robot-A', signal)).sessionId, wanted.sessionId);
+  api.waitForObserverToken = async () => ({ url: 'wss://camera.example.test', token: 'other', session: { ...wanted, robotId: 'robot-B' } });
+  await assert.rejects(api.openRobotObserver('robot-A', signal));
+});
 const VALID_ROBOT_ID = '22222222-2222-4222-8222-222222222222';
 
 test('mediaSessionApi.getObserverToken sends POST /media-sessions/{id}/observer-token with UUID viewerId', async () => {

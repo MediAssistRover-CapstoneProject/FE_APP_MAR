@@ -6,13 +6,36 @@ import {
   JobResponse,
   PageResponse,
   PatrolTemplateResult,
+  PublishedPatrolRoute,
   PublishedWorkflowSummaryResponse,
   WorkflowDetailResponse,
   WorkflowJobCreateRequest,
   WorkflowJobCreateResult,
 } from '../types';
 
+export function patrolRouteCatalogError(error: unknown): string {
+  const status = (error as { status?: number } | null)?.status;
+  if (status === 404) return 'Phiên bản máy chủ hiện tại chưa hỗ trợ tải tuyến tuần tra đã lưu tại đây.';
+  if (status === 403) return 'Tài khoản chưa được máy chủ cấp quyền xem các tuyến tuần tra đã lưu.';
+  return 'Chưa tải được danh sách tuyến tuần tra đã lưu. Vui lòng thử lại.';
+}
+
 export const patrolApi = {
+  async getPublishedPatrolRoutes(isAdmin = false): Promise<PublishedPatrolRoute[]> {
+    const endpoint = isAdmin
+      ? ENDPOINTS.WORKFLOWS.ADMIN_PATROL_ROUTES
+      : ENDPOINTS.WORKFLOWS.PUBLISHED_PATROL_ROUTES;
+    const fetchPage = (page: number) => apiClient.get<PageResponse<PublishedPatrolRoute>>(
+      `${endpoint}?page=${page}&size=100`
+    );
+    const first = await fetchPage(0);
+    const routes = [...(first.content || [])];
+    for (let page = 1; page < first.totalPages; page += 1) {
+      routes.push(...((await fetchPage(page)).content || []));
+    }
+    return routes;
+  },
+
   /**
    * 1. Lấy toàn bộ quy trình tuần tra đã xuất bản (mở cho cả ADMIN và STAFF)
    * Endpoint: GET /api/v1/workflows/published?serviceType=PATROL

@@ -185,6 +185,8 @@ export function defaultReasonForRouteStatus(status: string): string {
       return 'Sự cố chưa gắn bản đồ hợp lệ.';
     case 'FALL_VIEWPOINT_UNAVAILABLE':
       return 'Chưa có tọa độ RGB-D của người bệnh hoặc vị trí robot hợp lệ tại lúc phát hiện.';
+    case 'PATIENT_LOCATION_UNAVAILABLE':
+      return 'Chưa có tọa độ người té đã xác thực trên bản đồ để tính đường từ phòng trực SOS.';
     case 'SOS_POSITION_MISSING':
       return 'Robot chưa gửi tọa độ vị trí lúc báo SOS (xM/yM bị trống), nên chưa thể vẽ tuyến đi bộ trên bản đồ.';
     case 'NO_COORDINATES':

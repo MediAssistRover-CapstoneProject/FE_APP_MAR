@@ -8,6 +8,12 @@ import { AlertResponse, AlertQueryParams, PageResponse } from '../types';
  * Khớp 100% với Swagger Backend MediAssistRover
  */
 
+export const RESTRICTED_INTRUSION_TYPE = 'PATROL_RESTRICTED_INTRUSION';
+
+export function isRestrictedIntrusion(alert: Pick<AlertResponse, 'notificationType'>): boolean {
+  return alert.notificationType === RESTRICTED_INTRUSION_TYPE;
+}
+
 export const alertApi = {
   /**
    * 1. Lấy danh sách cảnh báo (phân trang, lọc theo status, severity, type, thời gian)
@@ -48,6 +54,26 @@ export const alertApi = {
       alerts.push(...(next.content || []));
     }
     return alerts;
+  },
+
+  async getRestrictedIntrusions(): Promise<AlertResponse[]> {
+    const [open, acknowledged] = await Promise.all(
+      (['OPEN', 'ACKNOWLEDGED'] as const).map(status =>
+        this.getAllAlerts({ type: RESTRICTED_INTRUSION_TYPE, status })
+      )
+    );
+    // A review may be acknowledged between the two queries.
+    const byId = new Map<string, AlertResponse>();
+    for (const alert of [...open, ...acknowledged]) {
+      if (isRestrictedIntrusion(alert) && (alert.status === 'OPEN' || alert.status === 'ACKNOWLEDGED')) {
+        byId.set(alert.alertId, alert);
+      }
+    }
+    return [...byId.values()].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  },
+
+  async markFalseAlarm(id: string, reason: string): Promise<AlertResponse> {
+    return apiClient.post<AlertResponse>(ENDPOINTS.ALERTS.FALSE_ALARM(id), { reason: reason.trim() });
   },
 
   /**

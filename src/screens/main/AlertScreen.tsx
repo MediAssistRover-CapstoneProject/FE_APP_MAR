@@ -46,7 +46,9 @@ import { Colors, Spacing, BorderRadius, Shadows } from '../../constants/theme';
 import { StaffHeader } from '../../components/common/StaffHeader';
 import { SwipeableOverlaySheet } from '../../components/common/SwipeableOverlaySheet';
 import { incidentApi } from '../../api/modules/incident.api';
-import { alertApi } from '../../api/modules/alert.api';
+import { alertApi, isRestrictedIntrusion } from '../../api/modules/alert.api';
+import { RestrictedIntrusionList } from '../../components/alerts/RestrictedIntrusionList';
+import { useRestrictedIntrusions } from './useRestrictedIntrusions';
 import { deliveryApi, type DeliveryResponse } from '../../api/modules/delivery.api';
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import { mediaSessionApi, MediaSessionMode } from '../../api/modules/mediaSession.api';
@@ -1206,7 +1208,7 @@ export const AlertScreen: React.FC = () => {
     setIsLoadingAlerts(true);
     try {
       const page = await alertApi.getAlerts({ page: 0, size });
-      const result = page?.content || [];
+      const result = (page?.content || []).filter(a => !isRestrictedIntrusion(a));
       if (forAccountId && userAccountIdRef.current !== forAccountId) return [];
       liveAlertsRef.current = result;
       setLiveAlerts(result);
@@ -1656,6 +1658,8 @@ export const AlertScreen: React.FC = () => {
   }, [getRobotIdFromAlert, recordCompletedCall, refreshSingleIncident]);
 
   const alertPollingPlan = getAlertPollingPlan({ isFocused, appState });
+  const { alerts: intrusions, error: intrusionError, refresh: refreshIntrusions, update: updateIntrusion } =
+    useRestrictedIntrusions(deliveryScopeKey, alertPollingPlan.intervalMs);
 
   const pollAll = useCallback(async () => {
     if (alertPollingPlan.mode === 'PAUSED' || appStateRef.current !== 'active') return;
@@ -1687,7 +1691,7 @@ export const AlertScreen: React.FC = () => {
             size: alertPollingPlan.pageSize,
           });
           if (accountAtStart && userAccountIdRef.current !== accountAtStart) return;
-          const openAlerts = openPage?.content || [];
+          const openAlerts = (openPage?.content || []).filter(a => !isRestrictedIntrusion(a));
           const prevIds = new Set(liveAlertsRef.current.map((a) => a.alertId));
           const mergedAlerts = mergeBackgroundOpenAlerts(liveAlertsRef.current, openAlerts, 60);
           liveAlertsRef.current = mergedAlerts;
@@ -1731,7 +1735,7 @@ export const AlertScreen: React.FC = () => {
           size: alertPollingPlan.pageSize,
         });
         if (accountAtStart && userAccountIdRef.current !== accountAtStart) return;
-        const openAlerts = openPage?.content || [];
+        const openAlerts = (openPage?.content || []).filter(a => !isRestrictedIntrusion(a));
         const mergedAlerts = mergeBackgroundOpenAlerts(liveAlertsRef.current, openAlerts, 60);
         liveAlertsRef.current = mergedAlerts;
         setLiveAlerts(mergedAlerts);
@@ -2687,14 +2691,18 @@ export const AlertScreen: React.FC = () => {
     [displayAlerts, liveIncidents, organizedDeliveryFeed.items, bellReadKeys, sosFeedFilter, nowMs]
   );
 
+  const intrusionKeys = React.useMemo(() => intrusions.map(a => 'zone:' + a.alertId), [intrusions]);
+  const unreadZoneIds = React.useMemo(() => new Set(
+    intrusions.filter(a => !bellReadKeys.includes('zone:' + a.alertId)).map(a => a.alertId)
+  ), [intrusions, bellReadKeys]);
   const bellCandidateIds = React.useMemo(
     () =>
       collectStaffBellCandidateIds({
         isSosDuty,
         organizedDeliveryItems: organizedDeliveryFeed.items,
         emergencyAlerts: displayAlerts,
-      }),
-    [isSosDuty, organizedDeliveryFeed.items, displayAlerts]
+      }).concat(intrusionKeys),
+    [isSosDuty, organizedDeliveryFeed.items, displayAlerts, intrusionKeys]
   );
 
   useEffect(() => {
@@ -2724,6 +2732,7 @@ export const AlertScreen: React.FC = () => {
       setNowMs(Date.now());
       const [freshAlerts] = await Promise.all([
         fetchAlerts(acct, 100),
+        refreshIntrusions(),
         syncDeliveryNotifications().catch(() => []),
         useStaffProfileStore.getState().ensureLoaded(true),
         useSosDutyStore.getState().ensureRoomsLoaded(true),
@@ -2733,7 +2742,7 @@ export const AlertScreen: React.FC = () => {
     } finally {
       setIsManualRefreshingDelivery(false);
     }
-  }, [fetchAlerts, syncDeliveryNotifications, syncDeliveryProgressDetails]);
+  }, [fetchAlerts, refreshIntrusions, syncDeliveryNotifications, syncDeliveryProgressDetails]);
 
   const handleCompleteDeliveryOrderFromNotification = useCallback(
     async (item: OrganizedDeliveryNotificationItem) => {
@@ -3229,6 +3238,13 @@ export const AlertScreen: React.FC = () => {
     );
   };
 
+  const intrusionSection = isFocused && appState === 'active' ? (
+    <RestrictedIntrusionList key={deliveryScopeKey} alerts={intrusions} error={intrusionError}
+      onRefresh={refreshIntrusions} onUpdate={updateIntrusion}
+      onRead={id => markBellKeysRead(['zone:' + id])}
+      unreadIds={isSosDuty && sosFeedFilter === 'unread' ? unreadZoneIds : undefined} />
+  ) : null;
+
   if (!isSosDuty) {
     return (
       <View style={styles.fbContainer}>
@@ -3248,6 +3264,7 @@ export const AlertScreen: React.FC = () => {
             />
           }
         >
+          {intrusionSection}
           <View style={styles.fbHeaderCard}>
             <View style={styles.fbHeaderTop}>
               <View style={styles.flexOne}>
@@ -3581,9 +3598,9 @@ export const AlertScreen: React.FC = () => {
           >
             Thông báo
           </Text>
-          {sosUnifiedFeed.unreadCount > 0 && (
+          {sosUnifiedFeed.unreadCount + unreadZoneIds.size > 0 && (
             <View style={styles.sosSubTabCountBlue}>
-              <Text style={styles.sosSubTabCountText}>{sosUnifiedFeed.unreadCount}</Text>
+              <Text style={styles.sosSubTabCountText}>{sosUnifiedFeed.unreadCount + unreadZoneIds.size}</Text>
             </View>
           )}
         </TouchableOpacity>
@@ -3633,11 +3650,11 @@ export const AlertScreen: React.FC = () => {
                 <Text style={styles.fbHeaderTitle}>Thông báo</Text>
               </View>
               <View style={styles.fbHeaderActions}>
-                {sosUnifiedFeed.unreadCount > 0 && (
+                {sosUnifiedFeed.unreadCount + unreadZoneIds.size > 0 && (
                   <TouchableOpacity
                     style={styles.fbMarkAllReadBtn}
                     onPress={() => {
-                      const keys = sosUnifiedFeed.newEntries.map((e) => e.id).filter(Boolean);
+                      const keys = sosUnifiedFeed.newEntries.map((e) => e.id).concat(intrusionKeys).filter(Boolean);
                       if (keys.length > 0) markAllBellKeysRead(keys);
                     }}
                     activeOpacity={0.8}
@@ -3670,8 +3687,8 @@ export const AlertScreen: React.FC = () => {
             >
               {(
                 [
-                  { id: 'all', label: `Tất cả (${sosUnifiedFeed.totalCount})` },
-                  { id: 'unread', label: `Mới (${sosUnifiedFeed.unreadCount})` },
+                  { id: 'all', label: `Tất cả (${sosUnifiedFeed.totalCount + intrusions.length})` },
+                  { id: 'unread', label: `Mới (${sosUnifiedFeed.unreadCount + unreadZoneIds.size})` },
                   { id: 'sos', label: `Khẩn cấp SOS (${sosUnifiedFeed.sosCount})` },
                   { id: 'delivery', label: `Giao nhận hàng (${sosUnifiedFeed.deliveryCount})` },
                 ] as const
@@ -3695,6 +3712,7 @@ export const AlertScreen: React.FC = () => {
             </ScrollView>
           </View>
 
+          {(sosFeedFilter === 'all' || sosFeedFilter === 'unread') && intrusionSection}
           {sosUnifiedFeed.newEntries.length > 0 && (
             <View style={styles.fbFeedGroup}>
               <Text style={styles.fbSectionHeading}>Mới</Text>
@@ -3820,7 +3838,8 @@ export const AlertScreen: React.FC = () => {
           )}
 
           {sosUnifiedFeed.newEntries.length === 0 &&
-            sosUnifiedFeed.earlierEntries.length === 0 && (
+            sosUnifiedFeed.earlierEntries.length === 0 &&
+            !(sosFeedFilter === 'all' && intrusions.length || sosFeedFilter === 'unread' && unreadZoneIds.size) && (
               <View style={styles.emptyContainer}>
                 <View style={styles.emptyIconCircle}>
                   <Bell size={34} color="#0866FF" />

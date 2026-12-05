@@ -1005,6 +1005,8 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
           <TouchableOpacity
             style={styles.backBtn}
             onPress={handleClose}
+            accessibilityRole="button"
+            accessibilityLabel={isAssist ? 'Đóng cuộc gọi' : 'Đóng camera'}
             hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
           >
             <ArrowLeft size={20} color="#fff" />

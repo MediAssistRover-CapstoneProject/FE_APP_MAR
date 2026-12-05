@@ -28,6 +28,102 @@ const readFile = (rel) => fs.readFileSync(path.resolve(__dirname, '..', rel), 'u
 const patrolHelper = loadTsModule('src/screens/main/staffPatrolMissionHelper.ts');
 const scheduleHelper = loadTsModule('src/screens/main/patrolScheduleHelper.ts');
 
+test('Staff sees server-published bindings even before facility names or map coordinates load', () => {
+  const workflowId = '79b00965-df7f-4e10-b5c6-ebe7ebe3f72e';
+  const refs = [{ endpoint_id: 'door' }, { endpoint_group_id: 'doors' }];
+  const inputs = { map_id: 'map-a', checkpoints: refs, max_speed_mps: 0.225, patrol_repeat_count: 0 };
+  const params = { staffView: true, activeMap: { mapId: 'map-a', status: 'ACTIVE' },
+    publishedWorkflows: [], checkpointCatalog: [], endpoints: [],
+    savedRoutes: [{ routeId: 'approved', workflowId, name: 'Tuyến của Admin', inputs }],
+    schedules: [{ scheduleId: 'old', workflowId, inputTemplateJson: inputs }] };
+  const flows = patrolHelper.buildAdminPatrolFlowCatalog(params);
+  assert.deepEqual(flows.map(f => f.flowId), ['route:approved']);
+  assert.equal(flows[0].checkpointCount, 2);
+  assert.deepEqual(flows[0].stopLabels, ['Điểm dừng chưa có tên', 'Nhóm điểm chưa có tên']);
+  assert.deepEqual(flows[0].fixedCheckpoints, []);
+  assert.deepEqual(flows[0].savedInputs, inputs);
+  for (const activeMap of [{ mapId: 'other', status: 'ACTIVE' }, { mapId: 'map-a', status: 'INACTIVE' }]) {
+    assert.deepEqual(patrolHelper.buildAdminPatrolFlowCatalog({ ...params, activeMap }), []);
+  }
+  const bad = { ...inputs, checkpoints: [{ endpoint_id: 'door', endpoint_group_id: 'doors' }] };
+  assert.deepEqual(patrolHelper.buildAdminPatrolFlowCatalog({ ...params,
+    savedRoutes: [{ ...params.savedRoutes[0], inputs: bad }] }), []);
+});
+
+test('Staff rechecks the exact approved route and robot when creating, activating and retrying', async () => {
+  const workflowId = '79b00965-df7f-4e10-b5c6-ebe7ebe3f72e';
+  const inputs = { map_id: 'map-a', checkpoints: [{ endpoint_id: 'one' }, { endpoint_id: 'two' }] };
+  const body = { workflowId, robotId: 'robot-a', scheduleCode: 'once', inputTemplateJson: inputs };
+  const attempt = { kind: 'schedule', key: 'once', code: 'once', workflowId, flowId: 'route:a', body };
+  let routes = [{ routeId: 'a', workflowId, inputs: { checkpoints: inputs.checkpoints, map_id: 'map-a' } }];
+  let grants = ['robot-a'];
+  let fixedActive = true;
+  const { verifyStaffPatrolAttempt } = loadTsModule('src/screens/main/staffPatrolAccess.ts', {
+    '../../api/modules/auth.api': { authApi: { getMe: async () => ({
+      role: 'STAFF', accountId: 'staff-a', patrolScheduleRobotIds: grants,
+    }) } },
+    '../../api/modules/patrol.api': { patrolApi: {
+      getPublishedPatrolRoutes: async () => routes,
+      getPublishedWorkflowDetail: async () => ({ workflow: { workflowId, workflowCode: 'WF_PATROL_A',
+        serviceType: 'PATROL', status: 'PUBLISHED', acceptsNewJobs: fixedActive, defaultInputsJson: { map_id: 'map-a' } } }),
+    } },
+    './staffPatrolMissionHelper': patrolHelper, './patrolScheduleHelper': scheduleHelper,
+  });
+  const check = saved => verifyStaffPatrolAttempt(attempt, 'staff-a', 'map-a', saved);
+  await check();
+  await assert.rejects(verifyStaffPatrolAttempt(attempt, 'staff-b', 'map-a'));
+  await assert.rejects(verifyStaffPatrolAttempt(attempt, 'staff-a', 'map-b'));
+  await assert.rejects(check({ ...body, robotId: 'robot-b' }));
+  const originals = routes;
+  routes = [{ ...originals[0], routeId: 'b' }];
+  await assert.rejects(check());
+  routes = [{ ...originals[0], inputs: { ...inputs, checkpoints: [...inputs.checkpoints].reverse() } }];
+  await assert.rejects(check());
+  routes = originals;
+  const writes = [];
+  const saved = { ...body, scheduleId: 'saved', status: 'PAUSED' };
+  const deps = {
+    findScheduleByCode: async () => null, getScheduleById: async () => saved,
+    checkRetry: check,
+    createSchedule: async () => { writes.push('create'); grants = []; return saved; },
+    activateSchedule: async () => { writes.push('activate'); return { ...saved, status: 'ACTIVE' }; },
+  };
+  await assert.rejects(scheduleHelper.continuePatrolSubmission(attempt, deps));
+  assert.deepEqual(writes, ['create']);
+  grants = ['robot-a'];
+  await scheduleHelper.continuePatrolSubmission({ ...attempt, scheduleId: saved.scheduleId }, deps);
+  assert.deepEqual(writes, ['create', 'activate']);
+  const fixed = { ...attempt, flowId: 'workflow:' + workflowId, body: { ...body, inputTemplateJson: {} } };
+  await verifyStaffPatrolAttempt(fixed, 'staff-a', 'map-a');
+  fixedActive = false;
+  await assert.rejects(verifyStaffPatrolAttempt(fixed, 'staff-a', 'map-a'));
+});
+
+test('Staff báo thiếu API tuyến đã lưu và chỉ Admin gọi danh mục quản trị', async () => {
+  const endpoints = loadTsModule('src/api/endpoints.ts');
+  const calls = [];
+  const { patrolApi, patrolRouteCatalogError } = loadTsModule('src/api/modules/patrol.api.ts', {
+    '../endpoints': endpoints,
+    '../client': {
+      apiClient: {
+        async get(url) {
+          calls.push(url);
+          if (url.startsWith('/patrol-routes/published')) throw { status: 404 };
+          return { content: [{ routeId: 'admin-route-example' }], totalPages: 1 };
+        },
+      },
+    },
+  });
+  await assert.rejects(patrolApi.getPublishedPatrolRoutes(), { status: 404 });
+  assert.equal((await patrolApi.getPublishedPatrolRoutes(true))[0].routeId, 'admin-route-example');
+  assert.deepEqual(calls, [
+    '/patrol-routes/published?page=0&size=100',
+    '/admin/patrol-routes?page=0&size=100',
+  ]);
+  assert.match(patrolRouteCatalogError({ status: 404 }), /chưa hỗ trợ tải tuyến/);
+  assert.match(patrolRouteCatalogError({ status: 403 }), /chưa được.*cấp quyền/);
+});
+
 const SAMPLE_MAP = {
   mapId: '0eded2e1-8f51-425c-8b22-518459d42577',
   floorId: 'floor-1',
@@ -857,7 +953,12 @@ test('6. Static guards: StaffPatrolWorkspace, PatrolScheduleModal, MissionScreen
   assert.match(patrolUiSrc, /schedules: isAdmin \? adminSchedules : \[\]/);
   assert.match(patrolUiSrc, /validateStaffAdminFlowSelection/);
   assert.match(patrolUiSrc, /prepareAdminFlowPatrolAttempt/);
+  assert.match(patrolUiSrc, /showStaffRouteDetails/);
+  assert.match(patrolUiSrc, /Tuyến có thể giao/);
+  assert.match(patrolUiSrc, /Lượt tuần tra/);
+  assert.match(patrolUiSrc, /Đã kết thúc/);
   assert.doesNotMatch(patrolUiSrc, /STAFF · Chờ cấp quyền/);
+  assert.doesNotMatch(patrolUiSrc, /\\`|\\\$\{/);
 
   const missionSrc = readFile('src/screens/main/MissionScreen.tsx');
   assert.match(missionSrc, /StaffPatrolWorkspace/);
@@ -875,7 +976,11 @@ test('6. Static guards: StaffPatrolWorkspace, PatrolScheduleModal, MissionScreen
   assert.match(patrolModalSrc, /schedules: isAdmin \? schedules : \[\]/);
   assert.match(patrolModalSrc, /validateStaffAdminFlowSelection/);
   assert.match(patrolModalSrc, /prepareAdminFlowPatrolAttempt/);
+  assert.match(patrolModalSrc, /showStaffRouteDetails/);
+  assert.match(patrolModalSrc, /Tuyến có thể giao/);
+  assert.match(patrolModalSrc, /!selectedStaffFlow \|\| !selectedDispatchRobot/);
   assert.doesNotMatch(patrolModalSrc, /STAFF · Chờ cấp quyền/);
+  assert.doesNotMatch(patrolModalSrc, /\\`|\\\$\{/);
   assert.match(patrolModalSrc, /PATROL_PRIORITY_PRESETS/);
   assert.match(patrolModalSrc, /continuePatrolSubmission/);
   assert.doesNotMatch(patrolModalSrc, /allowImmediateScheduleFallback/);
@@ -1091,7 +1196,7 @@ test('7. API Tuần tra & Đặt lịch hẹn: mẫu /templates, priority 0–10
   assert.equal(fallbackScheduleCalls, 0);
 });
 
-test('8. Staff chỉ chọn workflow tuần tra của Admin (patrol_definition & fixed WF_PATROL_*), giữ patrol_repeat_count=0 và không gửi robotId khi Staff đặt lịch', () => {
+test('8. Staff chỉ chọn workflow tuần tra của Admin (patrol_definition & fixed WF_PATROL_*), giữ cấu hình tuyến cố định và gửi robot đã được cấp quyền', () => {
   const wfFixedId = '79b00965-df7f-4e10-b5c6-ebe7ebe3f72e';
   const catalog = patrolHelper.buildStaffPatrolCheckpointCatalog({
     activeMap: SAMPLE_MAP,
@@ -1218,7 +1323,7 @@ test('8. Staff chỉ chọn workflow tuần tra của Admin (patrol_definition &
   });
   assert.deepEqual(validErrors, []);
 
-  // Chạy ngay fixed workflow Admin: chỉ gửi map_id + patrol_repeat_count=0
+  // Staff chạy ngay bằng một lượt lịch có thời hạn.
   const fixedNowAttempt = scheduleHelper.prepareAdminFlowPatrolAttempt({
     adminFlow: adminFlows[0],
     mapId: SAMPLE_MAP.mapId,
@@ -1232,14 +1337,16 @@ test('8. Staff chỉ chọn workflow tuần tra của Admin (patrol_definition &
     navigationSessionId: '00000000-0000-4000-8000-000000000099',
     actorRole: 'STAFF',
   });
-  assert.equal(fixedNowAttempt.kind, 'job');
-  assert.deepEqual(fixedNowAttempt.body.inputs, {
-    map_id: SAMPLE_MAP.mapId,
-    patrol_repeat_count: 0,
-  });
+  assert.equal(fixedNowAttempt.kind, 'schedule');
+  assert.equal(fixedNowAttempt.runImmediately, true);
+  assert.equal(fixedNowAttempt.body.scheduleType, 'ONCE');
+  assert.equal(fixedNowAttempt.body.misfirePolicy, 'FIRE_ONCE');
+  assert.equal(Date.parse(fixedNowAttempt.body.endsAt) - Date.parse(fixedNowAttempt.body.startsAt), 300_000);
+  assert.equal(fixedNowAttempt.body.robotId, '0e3f1083-2546-4f45-8004-5eda5cb75a6f');
+  assert.deepEqual(fixedNowAttempt.body.inputTemplateJson, {});
   assert.equal(fixedNowAttempt.body.priority, 7);
 
-  // Staff đặt lịch fixed workflow Admin: inputTemplateJson={}, timezone=Asia/Ho_Chi_Minh, không gửi robotId
+  // Staff đặt lịch workflow cố định kèm robot được cấp quyền.
   const fixedStaffSchedule = scheduleHelper.prepareAdminFlowPatrolAttempt({
     adminFlow: adminFlows[0],
     mapId: SAMPLE_MAP.mapId,
@@ -1253,7 +1360,7 @@ test('8. Staff chỉ chọn workflow tuần tra của Admin (patrol_definition &
     actorRole: 'STAFF',
   });
   assert.equal(fixedStaffSchedule.kind, 'schedule');
-  assert.equal('robotId' in fixedStaffSchedule.body, false);
+  assert.equal(fixedStaffSchedule.body.robotId, '0e3f1083-2546-4f45-8004-5eda5cb75a6f');
   assert.equal(fixedStaffSchedule.body.timezone, 'Asia/Ho_Chi_Minh');
   assert.deepEqual(fixedStaffSchedule.body.inputTemplateJson, {});
 
@@ -1282,7 +1389,7 @@ test('8. Staff chỉ chọn workflow tuần tra của Admin (patrol_definition &
   ]);
 });
 
-test('Staff hẹn các kiểu lịch trên tuyến đã xuất bản khi chưa có robot', () => {
+test('Staff hẹn các kiểu lịch trên tuyến đã xuất bản bằng robot được cấp quyền', () => {
   const flow = {
     workflowId: '79b00965-df7f-4e10-b5c6-ebe7ebe3f72e',
     flowName: 'Tuần tra khoa',
@@ -1294,12 +1401,15 @@ test('Staff hẹn các kiểu lịch trên tuyến đã xuất bản khi chưa c
     fixedCheckpoints: [{ targetMode: 'ENDPOINT', endpointId: 'door', primaryEndpointId: 'door' }],
   };
   const base = {
-    adminFlow: flow, mapId: flow.mapId, maps: [SAMPLE_MAP], robots: [], robotId: '',
+    adminFlow: flow, mapId: flow.mapId, maps: [SAMPLE_MAP], robots: [{ robotId: 'robot-a' }], robotId: 'robot-a',
     actorRole: 'STAFF', priority: 0, startsAtIso: '2030-01-31T22:30:00.000Z',
     intervalSec: 300, cronExpression: scheduleHelper.dailyPatrolCron('06:45'),
     timezone: 'Asia/Ho_Chi_Minh', nowMs: Date.UTC(2026, 0, 1),
   };
-  assert.ok(scheduleHelper.validateStaffAdminFlowSelection({ ...base, timing: 'NOW' }).some(e => e.includes('robot')));
+  for (const timing of ['NOW', 'ONCE', 'INTERVAL', 'CRON']) {
+    assert.ok(scheduleHelper.validateStaffAdminFlowSelection({ ...base, robots: [], timing })
+      .some(error => error.includes('cấp quyền')));
+  }
   for (const timing of ['ONCE', 'INTERVAL', 'CRON']) {
     const draft = { ...base, timing };
     assert.deepEqual(scheduleHelper.validateStaffAdminFlowSelection(draft), []);
@@ -1311,7 +1421,7 @@ test('Staff hẹn các kiểu lịch trên tuyến đã xuất bản khi chưa c
     assert.equal(attempt.body.startsAt, base.startsAtIso);
     assert.equal(attempt.body.intervalSec, timing === 'INTERVAL' ? 300 : undefined);
     assert.equal(attempt.body.cronExpression, timing === 'CRON' ? '0 45 6 * * *' : undefined);
-    assert.equal('robotId' in attempt.body, false);
+    assert.equal(attempt.body.robotId, 'robot-a');
     assert.equal('navigationSessionId' in attempt.body, false);
     assert.deepEqual(attempt.body.inputTemplateJson, {});
     scheduleHelper.checkStaffPatrolRetry(attempt, [flow], flow.mapId);
@@ -1352,4 +1462,49 @@ test('Tuyến Admin ghé đúng cửa ngay cả khi cửa đó cũng là điểm
   });
   assert.deepEqual(flow.fixedCheckpoints.map(cp => cp.targetMode), ['ENDPOINT', 'ENDPOINT_GROUP']);
   assert.equal(flow.fixedCheckpoints[0].endpointId, endpoint.endpointId);
+});
+
+test('Hai tuyến Admin cùng workflow giữ đúng inputs và chạy bằng API lịch Staff', async () => {
+  const workflowId = '79b00965-df7f-4e10-b5c6-ebe7ebe3f72e';
+  const inputs = {
+    map_id: SAMPLE_MAP.mapId,
+    checkpoints: [{ endpoint_id: 'ep-lobby' }, { endpoint_id: 'ep-er' }],
+    patrol_repeat_count: 0,
+    max_speed_mps: 0.225,
+  };
+  const routes = [
+    { routeId: 'route-a', workflowId, name: 'Tuyến A', inputs: { ...inputs, patrol_repeat_count: 2 } },
+    { routeId: 'route-b', workflowId, name: 'Tuyến B', inputs },
+  ];
+  const flows = patrolHelper.buildAdminPatrolFlowCatalog({
+    activeMap: SAMPLE_MAP, publishedWorkflows: [], savedRoutes: routes, checkpointCatalog: [], endpoints: SAMPLE_ENDPOINTS,
+  });
+  assert.deepEqual(flows.map(flow => flow.flowName), ['Tuyến A', 'Tuyến B']);
+  assert.equal(flows[0].repeatCountSetting, 2);
+  assert.equal(flows[0].lockedRounds, 2);
+  assert.equal(flows[1].repeatCountSetting, 0);
+  assert.equal(flows[1].lockedRounds, 1);
+  const attempt = scheduleHelper.prepareAdminFlowPatrolAttempt({
+    adminFlow: flows[1], mapId: SAMPLE_MAP.mapId, robotId: 'robot-b', timing: 'NOW', actorRole: 'STAFF',
+    timezone: 'Asia/Ho_Chi_Minh', idempotencyUuid: 'once-test', nowMs: Date.UTC(2026, 0, 1),
+  });
+  scheduleHelper.checkStaffPatrolRetry(attempt, flows, SAMPLE_MAP.mapId);
+  const calls = [];
+  const schedule = await scheduleHelper.continuePatrolSubmission(attempt, {
+    findJobByKey: async () => assert.fail('Staff không gọi API job Admin'),
+    createJob: async () => assert.fail('Staff không gọi API job Admin'),
+    findScheduleByCode: async () => null,
+    createSchedule: async (body) => {
+      calls.push('create');
+      assert.equal(body.robotId, 'robot-b');
+      assert.deepEqual(body.inputTemplateJson, inputs);
+      return { scheduleId: 'once-a', status: 'PAUSED' };
+    },
+    activateSchedule: async (id) => {
+      calls.push('activate');
+      return { scheduleId: id, status: 'ACTIVE' };
+    },
+  });
+  assert.equal(schedule.kind, 'schedule');
+  assert.deepEqual(calls, ['create', 'activate']);
 });

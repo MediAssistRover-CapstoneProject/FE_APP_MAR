@@ -395,6 +395,8 @@ test('6. Static guards: endpoints.ts, schedule.api.ts, patrol.api.ts, PatrolSche
   assert.match(patrolModalSrc, /new JobRealtimeStream/);
   assert.match(patrolModalSrc, /continuePatrolSubmission/);
   assert.match(patrolModalSrc, /returnRobotToCharger/);
+  assert.match(patrolModalSrc, /const monitoredRobotId =/);
+  assert.doesNotMatch(patrolModalSrc, /if \(primaryRobot\?\.robotId && !robotId\)/);
 
   const mapSrc = readFile('src/screens/main/MapScreen.tsx');
   assert.match(mapSrc, /<PatrolScheduleModal/);

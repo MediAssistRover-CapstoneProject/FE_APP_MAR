@@ -99,6 +99,11 @@ test('nút Về sạc trong Nhiệm vụ chỉ hiện với Staff SOS', () => {
   const workspace = readWorkspaceFile('src/components/patrol/StaffPatrolWorkspace.tsx');
   assert.match(workspace, /canReturnToCharger && trackedRobot\?\.robotId/);
   assert.match(workspace, /if \(!canSend \|\| chargerRequestInFlight\.current\) return;[\s\S]*robotApi\.returnRobotToCharger/);
+
+  const scheduleModal = readWorkspaceFile('src/components/patrol/PatrolScheduleModal.tsx');
+  assert.match(scheduleModal, /canReturnToCharger/);
+  assert.match(scheduleModal, /monitoredRobotId[\s\S]*canReturnToCharger/);
+  assert.match(scheduleModal, /if \(!canSend \|\| chargerRequestInFlight\.current\) return;[\s\S]*robotApi\.returnRobotToCharger/);
 });
 
 test('evaluateStaffSosDutyAccess allows ADMIN, active/assigned SOS-room staff, and active SOS incident responders; treats normal staff & checked-out shifts as NORMAL_STAFF', () => {

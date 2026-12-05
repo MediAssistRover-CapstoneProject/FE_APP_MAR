@@ -129,10 +129,7 @@ import {
   isPatrolJob,
   type PausedPatrolBatchState,
 } from './staffPatrolMissionHelper';
-import {
-  loadDismissedPatrolMissionIds,
-  loadPausedPatrolBatches,
-} from './staffPatrolStateStorage';
+import { loadPausedPatrolBatches } from './staffPatrolStateStorage';
 
 interface JobSnapshot {
   job: JobResponse;
@@ -1237,7 +1234,6 @@ export const MissionScreen: React.FC = () => {
     setSection('patrol');
   }, []);
 
-  const [dismissedPatrolIds, setDismissedPatrolIds] = useState<string[]>([]);
   const [pausedPatrolBatches, setPausedPatrolBatches] = useState<
     Record<string, PausedPatrolBatchState>
   >({});
@@ -1247,12 +1243,7 @@ export const MissionScreen: React.FC = () => {
   );
 
   const syncQuickPatrolState = useCallback(async () => {
-    const [dIds, pBatches] = await Promise.all([
-      loadDismissedPatrolMissionIds(patrolStorageScope),
-      loadPausedPatrolBatches(patrolStorageScope),
-    ]);
-    setDismissedPatrolIds(dIds);
-    setPausedPatrolBatches(pBatches);
+    setPausedPatrolBatches(await loadPausedPatrolBatches(patrolStorageScope));
   }, [patrolStorageScope]);
 
   useEffect(() => {
@@ -1266,9 +1257,8 @@ export const MissionScreen: React.FC = () => {
         endpoints: allEndpoints,
         rooms,
         pausedBatchesById: pausedPatrolBatches,
-        dismissedMissionIds: dismissedPatrolIds,
       }),
-    [allServerJobs, allEndpoints, rooms, pausedPatrolBatches, dismissedPatrolIds]
+    [allServerJobs, allEndpoints, rooms, pausedPatrolBatches]
   );
 
   const activePatrolMissionsCount = useMemo(

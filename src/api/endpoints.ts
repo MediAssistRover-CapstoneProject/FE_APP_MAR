@@ -104,6 +104,7 @@ export const ENDPOINTS = {
     DETAIL: (id: string) => `/alerts/${id}`,
     ACKNOWLEDGE: (id: string) => `/alerts/${id}/acknowledge`,
     RESOLVE: (id: string) => `/alerts/${id}/resolve`,
+    FALSE_ALARM: (id: string) => `/alerts/${id}/false-alarm`,
     CLOSE: (id: string) => `/alerts/${id}/close`,
   },
 
@@ -129,6 +130,8 @@ export const ENDPOINTS = {
     CREATE_JOB: (workflowId: string) => `/workflows/${workflowId}/jobs`,
     JOB_BY_IDEMPOTENCY_KEY: (workflowId: string) => `/workflows/${workflowId}/jobs/by-idempotency-key`,
     ADMIN_PATROL_TEMPLATES: '/admin/patrol-workflows/templates',
+    PUBLISHED_PATROL_ROUTES: '/patrol-routes/published',
+    ADMIN_PATROL_ROUTES: '/admin/patrol-routes',
   },
 
   // 9. Lịch trình định kỳ Robot (Schedules)

@@ -1,3 +1,4 @@
+import { StaffPatrolSelectionError, verifyStaffPatrolAccess, verifyStaffPatrolAttempt } from '../../screens/main/staffPatrolAccess';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -39,7 +40,6 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   StopCircle,
-  Trash2,
   Workflow,
   X,
 } from 'lucide-react-native';
@@ -49,7 +49,7 @@ import { apiClient } from '../../api/client';
 import { userMessage } from '../../api/userMessage';
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import { facilityApi } from '../../api/modules/facility.api';
-import { patrolApi } from '../../api/modules/patrol.api';
+import { patrolApi, patrolRouteCatalogError } from '../../api/modules/patrol.api';
 import { scheduleApi } from '../../api/modules/schedule.api';
 import {
   robotApi,
@@ -65,6 +65,7 @@ import {
   MapPresentationPublishedResponse,
   MapResponse,
   PatrolTemplateResult,
+  PublishedPatrolRoute,
   PublishedWorkflowSummaryResponse,
   RobotBatteryPolicyStatus,
   RobotBatteryResponse,
@@ -135,9 +136,7 @@ import {
   resumePatrolMission,
 } from '../../screens/main/staffPatrolMissionHelper';
 import {
-  loadDismissedPatrolMissionIds,
   loadPausedPatrolBatches,
-  saveDismissedPatrolMissionIds,
   savePausedPatrolBatches,
 } from '../../screens/main/staffPatrolStateStorage';
 
@@ -243,7 +242,6 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
   const [filterTab, setFilterTab] = useState<PatrolFilterTab>('all');
   const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
   const [focusedEndpointId, setFocusedEndpointId] = useState<string | null>(null);
-  const [dismissedMissionIds, setDismissedMissionIds] = useState<string[]>([]);
   const [pausedBatchesById, setPausedBatchesById] = useState<
     Record<string, PausedPatrolBatchState>
   >({});
@@ -254,6 +252,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
   const [groupMembers, setGroupMembers] = useState<EndpointGroupMemberResponse[]>([]);
   const [zones, setZones] = useState<ZoneDto[]>([]);
   const [allServerMaps, setAllServerMaps] = useState<MapResponse[]>([]);
+  const [savedRoutes, setSavedRoutes] = useState<PublishedPatrolRoute[]>([]);
   const [adminTemplates, setAdminTemplates] = useState<PatrolTemplateResult[]>([]);
   const [publishedWorkflows, setPublishedWorkflows] = useState<PublishedWorkflowSummaryResponse[]>([]);
   const [workflowDetailsById, setWorkflowDetailsById] = useState<
@@ -261,6 +260,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
   >({});
   const [adminSchedules, setAdminSchedules] = useState<ScheduleResponse[]>([]);
   const [catalogError, setCatalogError] = useState('');
+  const [savedRoutesError, setSavedRoutesError] = useState('');
   const [scheduleListError, setScheduleListError] = useState('');
   const [isLoadingFlows, setIsLoadingFlows] = useState(false);
 
@@ -307,6 +307,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
   const [scheduleName, setScheduleName] = useState<string>('');
   const [pickerCheckpointKey, setPickerCheckpointKey] = useState<string | null>(null);
   const [selectedPresetFlowId, setSelectedPresetFlowId] = useState<string | null>(null);
+  const [showStaffRouteDetails, setShowStaffRouteDetails] = useState(false);
   const [showMapPreviewInCreate, setShowMapPreviewInCreate] = useState(false);
 
   const [formErrors, setFormErrors] = useState<string[]>([]);
@@ -369,12 +370,15 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
   );
 
   // Nạp workflow đã xuất bản (ADMIN/STAFF), lịch hẹn & danh mục cơ sở (chỉ gọi /admin/... khi là ADMIN)
+  const catalogRequest = useRef(0);
   const loadAdminFlowsAndFacility = useCallback(async () => {
+    const request = ++catalogRequest.current;
     setIsLoadingFlows(true);
     setCatalogError('');
+    setSavedRoutesError('');
     setScheduleListError('');
     try {
-      const [tplRes, groupsRes, membersRes, zonesRes, mapsRes, robotsRes, wfRes, schRes] =
+      const [tplRes, groupsRes, membersRes, zonesRes, mapsRes, robotsRes, wfRes, schRes, routeRes] =
         await Promise.allSettled([
           isAdmin ? patrolApi.listAdminPatrolTemplates() : Promise.resolve([] as PatrolTemplateResult[]),
           facilityApi.getAllEndpointGroups(),
@@ -384,8 +388,11 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
           robotApi.getAllRobots(),
           patrolApi.getPublishedPatrolWorkflows(),
           scheduleApi.getAllSchedules(undefined, false),
+          patrolApi.getPublishedPatrolRoutes(isAdmin),
+          !isAdmin && useAuthStore.getState().fetchMe(),
         ]);
 
+      if (request !== catalogRequest.current) return;
       if (tplRes.status === 'fulfilled') setAdminTemplates(tplRes.value || []);
       if (groupsRes.status === 'fulfilled') setEndpointGroups(groupsRes.value);
       if (membersRes.status === 'fulfilled') setGroupMembers(membersRes.value);
@@ -395,6 +402,14 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
       if (schRes.status === 'fulfilled') setAdminSchedules(schRes.value);
       else setScheduleListError('Chưa tải được danh sách lịch. Vui lòng thử lại.');
 
+      if (routeRes.status === 'fulfilled') {
+        const workflows = wfRes.status === 'fulfilled' ? new Set(wfRes.value.map((wf) => wf.workflowId)) : null;
+        setSavedRoutes(isAdmin ? routeRes.value.filter((route) => workflows?.has(route.workflowId)) : routeRes.value);
+      } else {
+        setSavedRoutes([]);
+        setSavedRoutesError(patrolRouteCatalogError(routeRes.reason));
+      }
+
       if (wfRes.status === 'fulfilled') {
         const wfList = wfRes.value || [];
         setPublishedWorkflows(wfList);
@@ -403,6 +418,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
           const detailResults = await Promise.allSettled(
             wfList.map((w) => patrolApi.getPublishedWorkflowDetail(w.workflowId))
           );
+          if (request !== catalogRequest.current) return;
           const nextDetails: Record<string, WorkflowDetailResponse> = {};
           detailResults.forEach((res, idx) => {
             if (res.status === 'fulfilled' && res.value) {
@@ -411,7 +427,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
           });
           setWorkflowDetailsById(nextDetails);
           if (detailResults.some((result) => result.status === 'rejected')) {
-            setCatalogError('Một số tuyến chưa tải được. Vui lòng tải lại danh sách.');
+            setCatalogError((current) => current || 'Một số tuyến chưa tải được. Vui lòng tải lại danh sách.');
           }
         } else {
           setWorkflowDetailsById({});
@@ -422,13 +438,15 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
         setCatalogError('Chưa tải được tuyến tuần tra. Vui lòng thử lại.');
       }
     } finally {
-      setIsLoadingFlows(false);
+      if (request === catalogRequest.current) setIsLoadingFlows(false);
     }
   }, [isAdmin]);
 
   useEffect(() => {
+    if (!isActiveScreen) return;
     void loadAdminFlowsAndFacility();
-  }, [loadAdminFlowsAndFacility]);
+    return () => { catalogRequest.current++; };
+  }, [loadAdminFlowsAndFacility, subView, isActiveScreen, isAdmin]);
 
   // Load map metadata & published vector presentation whenever activeMap changes
   const displayMapId = activeMap?.mapId || null;
@@ -473,6 +491,8 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
         publishedWorkflows,
         workflowDetailsById,
         schedules: isAdmin ? adminSchedules : [],
+        savedRoutes,
+        staffView: !isAdmin,
         checkpointCatalog,
         endpoints: allEndpoints,
       }),
@@ -481,6 +501,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
       publishedWorkflows,
       workflowDetailsById,
       adminSchedules,
+      savedRoutes,
       isAdmin,
       checkpointCatalog,
       allEndpoints,
@@ -488,7 +509,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
   );
 
   const selectedStaffFlow: AdminPatrolFlowItem | null = useMemo(
-    () => adminFlows.find((f) => f.flowId === selectedPresetFlowId) || (adminFlows.length === 1 ? adminFlows[0] : null),
+    () => adminFlows.find((flow) => flow.flowId === selectedPresetFlowId) ?? null,
     [adminFlows, selectedPresetFlowId]
   );
 
@@ -521,6 +542,12 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
       setSelectedRobotId(fallback.robotId);
     }
   }, [physicalRobots, selectedRobotId, activeMap?.mapId]);
+
+  const patrolRobotIds = currentUser?.patrolScheduleRobotIds;
+  const dispatchRobots = useMemo(
+    () => isAdmin ? physicalRobots : physicalRobots.filter((robot) => patrolRobotIds?.includes(robot.robotId)),
+    [isAdmin, physicalRobots, patrolRobotIds]
+  );
 
   const publishedCounts = useMemo(
     () => listPublishedTemplateCounts(publishedWorkflows, adminTemplates),
@@ -566,6 +593,8 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
         }))
       );
       setSelectedPresetFlowId(null);
+      setShowStaffRouteDetails(false);
+      setShowMapPreviewInCreate(false);
       setFormErrors([]);
       setSubmitError(null);
       setSubmitNotice(null);
@@ -609,12 +638,8 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
 
   useEffect(() => {
     let active = true;
-    void Promise.all([
-      loadDismissedPatrolMissionIds(patrolScopeKey),
-      loadPausedPatrolBatches(patrolScopeKey),
-    ]).then(([savedDismissed, savedPaused]) => {
+    void loadPausedPatrolBatches(patrolScopeKey).then((savedPaused) => {
       if (!active) return;
-      setDismissedMissionIds(savedDismissed);
       setPausedBatchesById(savedPaused);
     });
     return () => {
@@ -633,7 +658,6 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
         endpoints: allEndpoints,
         rooms,
         pausedBatchesById,
-        dismissedMissionIds,
       }),
     [
       allJobs,
@@ -643,11 +667,10 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
       allEndpoints,
       rooms,
       pausedBatchesById,
-      dismissedMissionIds,
     ]
   );
 
-  const activeCount = useMemo(
+  const activeMissions = useMemo(
     () =>
       patrolMissions.filter(
         (m) =>
@@ -655,32 +678,19 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
           m.overallStatus === 'PAUSED' ||
           m.overallStatus === 'QUEUED' ||
           m.overallStatus === 'ATTENTION'
-      ).length,
+      ),
     [patrolMissions]
   );
 
-  const doneCount = useMemo(
-    () => patrolMissions.filter((m) => m.overallStatus === 'COMPLETED').length,
+  const endedMissions = useMemo(
+    () => patrolMissions.filter((m) => m.overallStatus === 'COMPLETED' || m.overallStatus === 'CANCELLED'),
     [patrolMissions]
   );
 
-  const filteredMissions = useMemo(() => {
-    if (filterTab === 'active') {
-      return patrolMissions.filter(
-        (m) =>
-          m.overallStatus === 'RUNNING' ||
-          m.overallStatus === 'PAUSED' ||
-          m.overallStatus === 'QUEUED' ||
-          m.overallStatus === 'ATTENTION'
-      );
-    }
-    if (filterTab === 'done') {
-      return patrolMissions.filter(
-        (m) => m.overallStatus === 'COMPLETED' || m.overallStatus === 'CANCELLED'
-      );
-    }
-    return patrolMissions;
-  }, [patrolMissions, filterTab]);
+  const activeCount = activeMissions.length;
+  const filteredMissions = filterTab === 'active'
+    ? activeMissions
+    : filterTab === 'done' ? endedMissions : patrolMissions;
 
   const selectedMission: PatrolMissionSummary | null = useMemo(() => {
     if (selectedMissionId) {
@@ -1141,14 +1151,8 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
     [checkpoints, pickerCheckpointKey]
   );
 
-  const selectedDispatchRobot = useMemo(
-    () =>
-      physicalRobots.find((r) => r.robotId === selectedRobotId) ||
-      trackedRobot ||
-      physicalRobots[0] ||
-      null,
-    [physicalRobots, selectedRobotId, trackedRobot]
-  );
+  const selectedDispatchRobot =
+    dispatchRobots.find((robot) => robot.robotId === selectedRobotId) ?? dispatchRobots[0] ?? null;
 
   const immediateReadiness = useMemo(
     () =>
@@ -1260,7 +1264,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
               cronExpression: draft.cronExpression,
               timezone: draft.timezone,
               maps: mapsForCheck,
-              robots: robotsForCheck,
+              robots: dispatchRobots,
             })
           : validatePatrolDraft(draft, {
               maps: mapsForCheck,
@@ -1272,7 +1276,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
               workflows: publishedWorkflows,
             });
 
-        if (draft.timing === 'NOW' && !immediateReadiness.ready) {
+        if (isAdmin && draft.timing === 'NOW' && !immediateReadiness.ready) {
           errors.push(...immediateReadiness.reasons);
         }
 
@@ -1324,16 +1328,20 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
           await persistPatrolAttemptState(attemptToRun);
         }
 
+        if (!isAdmin && attemptToRun.kind !== 'schedule') {
+          throw new StaffPatrolSelectionError('Hãy chọn lại tuyến để tạo lượt tuần tra.');
+        }
         const outcome = await continuePatrolSubmission(attemptToRun, {
           findJobByKey: patrolApi.findWorkflowJobByIdempotencyKey,
           createJob: patrolApi.createWorkflowJob,
           getScheduleById: (id) => scheduleApi.getScheduleDetail(id, true),
-          findScheduleByCode: (code) => scheduleApi.findScheduleByCode(code, true),
+          findScheduleByCode: (code) => scheduleApi.findScheduleByCode(code, isAdmin),
           createSchedule: scheduleApi.createSchedule,
           activateSchedule: scheduleApi.activateSchedule,
-          checkRetry: existingAttempt && !isAdmin
-            ? () => checkStaffPatrolRetry(existingAttempt, adminFlows, activeMap?.mapId || '')
-            : undefined,
+          checkRetry: isAdmin ? undefined : async (saved) => {
+            if (existingAttempt) checkStaffPatrolRetry(existingAttempt, adminFlows, activeMap?.mapId || '');
+            await verifyStaffPatrolAttempt(attemptToRun!, currentUser?.accountId, activeMap?.mapId || '', saved);
+          },
           onPersistAttempt: async (next) => {
             if (next) attemptToRun = next;
             await persistPatrolAttemptState(next);
@@ -1358,17 +1366,37 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
           onMissionCreated?.(mId);
         } else {
           setScheduleName('');
-          setSubView('schedules');
-          setSubmitNotice(outcome.schedule.status === 'ACTIVE' ? 'Đã bật lịch tuần tra.' : 'Lịch đã kết thúc và không còn lượt chạy.');
+          const immediate = attemptToRun.kind === 'schedule' && attemptToRun.runImmediately;
+          if (immediate) {
+            setFilterTab('all');
+            setSelectedMissionId(null);
+            setFocusedEndpointId(null);
+          }
+          setSubView(immediate ? 'monitor' : 'schedules');
+          if (immediate) {
+            setSubmitNotice(outcome.schedule.lastRunAt
+              ? 'Máy chủ đã tạo lượt tuần tra.'
+              : outcome.schedule.status === 'ACTIVE'
+              ? 'Đã gửi yêu cầu. Robot sẽ chạy khi đủ điều kiện trong 5 phút tới.'
+              : 'Yêu cầu chạy ngay đã hết hạn. Hãy gửi lại khi robot sẵn sàng.');
+          } else {
+            setSubmitNotice(outcome.schedule.status === 'ACTIVE'
+              ? 'Đã bật lịch tuần tra.'
+              : 'Lịch đã kết thúc và không còn lượt chạy.');
+          }
         }
       } catch (err: any) {
-        if (err?.status === 403) {
+        if (err instanceof StaffPatrolSelectionError) {
+          if (attemptToRun?.kind !== 'schedule' || !attemptToRun.scheduleId) await persistPatrolAttemptState(null);
+          setSubmitError(err.message);
+          await loadAdminFlowsAndFacility();
+        } else if (err?.status === 403) {
           const savedSchedule = attemptToRun?.kind === 'schedule' && attemptToRun.scheduleId;
           if (!savedSchedule) await persistPatrolAttemptState(null);
           setSubmitError(
             savedSchedule ? 'Lịch đã lưu. Tài khoản chưa được cấp quyền kích hoạt lịch.'
               : attemptToRun?.kind === 'schedule'
-              ? 'Tài khoản chưa được cấp quyền đặt lịch tuần tra.'
+              ? 'Tài khoản chưa được quyền tuần tra trên robot đã chọn.'
               : 'Tài khoản chưa được cấp quyền chạy tuần tra ngay.'
           );
         } else {
@@ -1392,6 +1420,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
       availableMaps,
       activeMap,
       physicalRobots,
+      dispatchRobots,
       selectedDispatchRobot,
       allEndpoints,
       endpointGroups,
@@ -1401,6 +1430,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
       isAdmin,
       selectedStaffFlow,
       currentUser?.role,
+      currentUser?.accountId,
       immediateReadiness,
       timing,
       resolveTemplateWorkflowId,
@@ -1420,6 +1450,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
         if (schedule.status === 'ACTIVE') {
           await scheduleApi.pauseSchedule(schedule.scheduleId);
         } else {
+          if (!isAdmin) await verifyStaffPatrolAccess(schedule, currentUser?.accountId);
           await scheduleApi.activateSchedule(schedule.scheduleId);
         }
         await loadAdminFlowsAndFacility();
@@ -1433,20 +1464,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
         setBusyScheduleId(null);
       }
     },
-    [busyScheduleId, loadAdminFlowsAndFacility, onPatrolListMutated]
-  );
-
-  const persistDismissedMission = useCallback(
-    async (missionId: string) => {
-      const next = Array.from(new Set([...dismissedMissionIds, missionId]));
-      setDismissedMissionIds(next);
-      if (selectedMissionId === missionId) {
-        setSelectedMissionId(null);
-      }
-      await saveDismissedPatrolMissionIds(patrolScopeKey, next);
-      onPatrolListMutated?.();
-    },
-    [dismissedMissionIds, selectedMissionId, patrolScopeKey, onPatrolListMutated]
+    [busyScheduleId, loadAdminFlowsAndFacility, onPatrolListMutated, isAdmin, currentUser?.accountId]
   );
 
   const openPauseOrResumeDialog = useCallback(
@@ -1535,40 +1553,6 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
     return summarizePatrolHolds(patrolState);
   }, [selectedMission, jobDetailsById]);
 
-  const handleDismissOrPurgeErroredMission = useCallback(
-    async (mission: PatrolMissionSummary) => {
-      if (busyControlMissionId || cancellingMissionId) return;
-      setCancellingMissionId(mission.missionId);
-      try {
-        if (mission.canCancel) {
-          await cancelPatrolMission(
-            mission,
-            dispatchApi,
-            'Nhân viên hủy lượt tuần tra gặp lỗi'
-          ).catch(() => {});
-        }
-        if (pausedBatchesById[mission.missionId]) {
-          const nextPaused = { ...pausedBatchesById };
-          delete nextPaused[mission.missionId];
-          setPausedBatchesById(nextPaused);
-          await savePausedPatrolBatches(patrolScopeKey, nextPaused);
-        }
-        await persistDismissedMission(mission.missionId);
-        await loadPatrolData(true);
-      } finally {
-        setCancellingMissionId(null);
-      }
-    },
-    [
-      busyControlMissionId,
-      cancellingMissionId,
-      pausedBatchesById,
-      patrolScopeKey,
-      persistDismissedMission,
-      loadPatrolData,
-    ]
-  );
-
   const handleCancelMission = useCallback(
     (mission: PatrolMissionSummary) => {
       if (!mission.canCancel || cancellingMissionId || busyControlMissionId) return;
@@ -1590,9 +1574,6 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
                   setPausedBatchesById(nextPaused);
                   await savePausedPatrolBatches(patrolScopeKey, nextPaused);
                 }
-                if (mission.overallStatus === 'ATTENTION') {
-                  await persistDismissedMission(mission.missionId);
-                }
                 await loadPatrolData(true);
                 onPatrolListMutated?.();
               } catch (err: any) {
@@ -1610,7 +1591,6 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
       busyControlMissionId,
       pausedBatchesById,
       patrolScopeKey,
-      persistDismissedMission,
       loadPatrolData,
       onPatrolListMutated,
     ]
@@ -1685,6 +1665,243 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
     loadPatrolData,
     onPatrolListMutated,
   ]);
+
+  const missionDetails = selectedMission?.missionId === selectedMissionId && selectedMission ? (
+    <View style={styles.card}>
+      <View style={styles.missionDetailHeader}>
+        <View style={styles.flex}>
+          <View style={styles.rowCenterWrap}>
+            <View
+              style={[
+                styles.statusBadge,
+                {
+                  backgroundColor: selectedMission.statusBg,
+                  borderColor: selectedMission.statusBorder,
+                },
+              ]}
+            >
+              <Text
+                style={[styles.statusBadgeText, { color: selectedMission.statusColor }]}
+              >
+                {selectedMission.statusLabel}
+              </Text>
+            </View>
+            {selectedMission.speedMps ? (
+              <Text style={styles.metaSmallPill}>{selectedMission.speedMps} m/s</Text>
+            ) : null}
+            {selectedMission.rounds > 1 ? (
+              <Text style={styles.metaSmallPill}>
+                Vòng {selectedMission.currentRound}/{selectedMission.rounds}
+              </Text>
+            ) : null}
+          </View>
+          <Text style={styles.detailMissionTitle}>
+            {userMessage(selectedMission.title, 'Nhiệm vụ tuần tra')}
+          </Text>
+          <Text style={styles.detailMissionSub}>
+            {userMessage(selectedMission.statusDetail, 'Cần kiểm tra trạng thái nhiệm vụ.')}
+          </Text>
+        </View>
+
+        <View style={styles.progressCircleChip}>
+          <Text style={styles.progressCircleValue}>
+            {selectedMission.completedStops}/{selectedMission.totalStops}
+          </Text>
+          <Text style={styles.progressCircleLabel}>điểm</Text>
+        </View>
+      </View>
+
+      {/* Hiển thị lý do giữ Job (holds) & trạng thái chờ phiên điều hướng từ Backend */}
+      {(selectedMissionHolds.labels.length > 0 || selectedMissionHolds.blockedMessage) && (
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'flex-start',
+            gap: 8,
+            padding: 10,
+            borderRadius: 10,
+            backgroundColor: '#FFFBEB',
+            borderWidth: 1,
+            borderColor: '#FDE68A',
+          }}
+        >
+          <AlertCircle size={15} color="#B45309" style={{ marginTop: 2 }} />
+          <View style={{ flex: 1, gap: 2 }}>
+            {selectedMissionHolds.labels.length > 0 && (
+              <Text style={{ fontSize: 12.5, fontWeight: '700', color: '#92400E' }}>
+                Đang giữ job: {selectedMissionHolds.labels.join(' · ')}
+              </Text>
+            )}
+            <Text style={{ fontSize: 11.5, color: '#78350F', lineHeight: 16 }}>
+              {selectedMissionHolds.blockedMessage ||
+                'BE tự động tiếp tục khi các lý do giữ job được giải quyết và phiên điều hướng sẵn sàng.'}
+            </Text>
+          </View>
+        </View>
+      )}
+
+      <View style={styles.progressTrack}>
+        <View
+          style={[
+            styles.progressFill,
+            {
+              width: `${Math.max(
+                selectedMission.overallStatus === 'RUNNING' ? 8 : 0,
+                selectedMission.progressPercent
+              )}%`,
+              backgroundColor:
+                selectedMission.overallStatus === 'COMPLETED'
+                  ? '#10B981'
+                  : selectedMission.overallStatus === 'CANCELLED'
+                  ? '#94A3B8'
+                  : '#0284C7',
+            },
+          ]}
+        />
+      </View>
+
+      <View style={styles.timelineList}>
+        {selectedMission.stops.map((stop, idx) => {
+          const isFocused =
+            Boolean(stop.endpointId) && effectiveSelectedEndpointId === stop.endpointId;
+          const isLast = idx === selectedMission.stops.length - 1;
+          return (
+            <TouchableOpacity
+              key={`${selectedMission.missionId}-${stop.stopNumber}`}
+              style={[styles.timelineRow, isFocused && styles.timelineRowFocused]}
+              onPress={() => {
+                if (stop.endpointId) setFocusedEndpointId(stop.endpointId);
+              }}
+              activeOpacity={0.8}
+            >
+              <View style={styles.timelineLeftRail}>
+                <View
+                  style={[
+                    styles.timelineDot,
+                    stop.status === 'DONE' && styles.timelineDotDone,
+                    stop.status === 'RUNNING' && styles.timelineDotRunning,
+                    stop.status === 'PAUSED' && styles.timelineDotPaused,
+                    (stop.status === 'CANCELLED' || stop.status === 'FAILED') &&
+                      styles.timelineDotMuted,
+                  ]}
+                >
+                  {stop.status === 'DONE' ? (
+                    <Check size={11} color="#FFFFFF" strokeWidth={3} />
+                  ) : (
+                    <Text
+                      style={[
+                        styles.timelineDotNum,
+                        (stop.status === 'RUNNING' || stop.status === 'PAUSED') && {
+                          color: '#FFFFFF',
+                        },
+                      ]}
+                    >
+                      {stop.stopNumber}
+                    </Text>
+                  )}
+                </View>
+                {!isLast && (
+                  <View
+                    style={[
+                      styles.timelineConnector,
+                      stop.status === 'DONE' && styles.timelineConnectorDone,
+                    ]}
+                  />
+                )}
+              </View>
+
+              <View style={styles.timelineBody}>
+                <View style={styles.rowBetween}>
+                  <Text style={styles.timelineStopTitle} numberOfLines={1}>
+                    {stop.label}
+                  </Text>
+                  <Text
+                    style={[
+                      styles.timelineStopStatus,
+                      stop.status === 'DONE' && { color: '#047857' },
+                      stop.status === 'RUNNING' && { color: '#0284C7' },
+                      stop.status === 'FAILED' && { color: '#B91C1C' },
+                    ]}
+                  >
+                    {stop.statusLabel}
+                  </Text>
+                </View>
+                <Text style={styles.timelineStopMeta}>
+                  {stop.endedAt
+                    ? `Hoàn tất lúc ${formatShortTime(stop.endedAt)}`
+                    : stop.startedAt
+                    ? `Bắt đầu lúc ${formatShortTime(stop.startedAt)}`
+                    : selectedMission.rounds > 1
+                    ? `Vòng ${stop.roundNumber} · Chạm để xem điểm trên bản đồ`
+                    : 'Chạm để định vị điểm trên bản đồ'}
+                </Text>
+              </View>
+            </TouchableOpacity>
+          );
+        })}
+      </View>
+
+      {/* Điều khiển lượt tuần tra đang được chọn */}
+      <View style={styles.missionActionsRow}>
+        {selectedMission.canPause && (
+          <TouchableOpacity
+            style={styles.pauseMissionBtn}
+            onPress={() => openPauseOrResumeDialog('pause', selectedMission)}
+            disabled={
+              busyControlMissionId === selectedMission.missionId ||
+              cancellingMissionId === selectedMission.missionId
+            }
+            activeOpacity={0.82}
+          >
+            {busyControlMissionId === selectedMission.missionId ? (
+              <ActivityIndicator size="small" color="#B45309" />
+            ) : (
+              <Pause size={15} color="#B45309" />
+            )}
+            <Text style={styles.pauseMissionBtnText}>Tạm dừng</Text>
+          </TouchableOpacity>
+        )}
+
+        {selectedMission.canResume && (
+          <TouchableOpacity
+            style={styles.resumeMissionBtn}
+            onPress={() => openPauseOrResumeDialog('resume', selectedMission)}
+            disabled={
+              busyControlMissionId === selectedMission.missionId ||
+              cancellingMissionId === selectedMission.missionId
+            }
+            activeOpacity={0.85}
+          >
+            {busyControlMissionId === selectedMission.missionId ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <Play size={15} color="#FFFFFF" />
+            )}
+            <Text style={styles.resumeMissionBtnText}>Tiếp tục chạy</Text>
+          </TouchableOpacity>
+        )}
+
+        {selectedMission.canCancel ? (
+          <TouchableOpacity
+            style={styles.cancelMissionBtn}
+            onPress={() => handleCancelMission(selectedMission)}
+            disabled={
+              cancellingMissionId === selectedMission.missionId ||
+              busyControlMissionId === selectedMission.missionId
+            }
+            activeOpacity={0.82}
+          >
+            {cancellingMissionId === selectedMission.missionId ? (
+              <ActivityIndicator size="small" color={Colors.danger} />
+            ) : (
+              <StopCircle size={15} color={Colors.danger} />
+            )}
+            <Text style={styles.cancelMissionBtnText}>Hủy tuần tra</Text>
+          </TouchableOpacity>
+        ) : null}
+      </View>
+    </View>
+  ) : null;
 
   return (
     <View style={styles.container}>
@@ -2037,7 +2254,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
                   disabled={isSubmitting}
                 >
                   <Text style={{ fontSize: 12.5, fontWeight: '600', color: '#92400E' }}>
-                    Xóa nháp
+                    Bỏ bản nháp
                   </Text>
                 </TouchableOpacity>
               </View>
@@ -2051,9 +2268,9 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
               <View style={styles.card}>
                 <View style={styles.rowBetween}>
                   <View style={styles.flex}>
-                    <Text style={styles.cardTitle}>Tuyến tuần tra</Text>
+                    <Text style={styles.cardTitle}>Tuyến có thể giao ({adminFlows.length})</Text>
                     <Text style={styles.cardHint}>
-                      Chọn tuyến đã được quản trị viên xuất bản.
+                      Chọn tuyến Admin đã xuất bản để chạy hoặc đặt lịch.
                     </Text>
                   </View>
                   <TouchableOpacity
@@ -2098,14 +2315,18 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
                 )}
 
                 {!!catalogError && <Text style={styles.errorBannerText}>{catalogError}</Text>}
+                {!!savedRoutesError && <Text style={styles.errorBannerText}>{savedRoutesError}</Text>}
                 {adminFlows.length === 0 ? (
                   <View style={styles.emptyBox}>
                     <Workflow size={28} color={Colors.textMuted} />
                     <Text style={styles.emptyTitle}>
-                      {isLoadingFlows ? 'Đang tải tuyến tuần tra…' : catalogError ? 'Danh sách tuyến chưa sẵn sàng' : 'Bản đồ này chưa có tuyến đã xuất bản'}
+                      {isLoadingFlows ? 'Đang tải tuyến tuần tra…' : (catalogError || savedRoutesError) ? 'Danh sách tuyến chưa tải đầy đủ' : 'Bản đồ này chưa có tuyến đã xuất bản'}
                     </Text>
                     {onSelectMap && availableMaps.filter((map) =>
-                      map.status === 'ACTIVE' && otherMapAdminWorkflows.some((wf) => wf.mapId === map.mapId)
+                      map.status === 'ACTIVE' && map.mapId !== activeMap?.mapId && (
+                        otherMapAdminWorkflows.some((wf) => wf.mapId === map.mapId) ||
+                        savedRoutes.some((route) => route.inputs?.map_id === map.mapId)
+                      )
                     ).map((map) => (
                       <TouchableOpacity key={map.mapId} style={styles.choicePill}
                         accessibilityRole="button" onPress={() => onSelectMap(map)}>
@@ -2117,152 +2338,119 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
                   <View style={styles.flowListStack}>
                     {adminFlows.map((flow) => {
                       const selected = selectedStaffFlow?.flowId === flow.flowId;
-                      const repeatVal = flow.repeatCountSetting ?? flow.lockedRounds;
+                      const expanded = selected && showStaffRouteDetails;
+                      const repeat = flow.repeatCountSetting ?? flow.lockedRounds;
+                      const Chevron = expanded ? ChevronUp : ChevronDown;
+
                       return (
-                        <TouchableOpacity
-                          key={flow.flowId}
-                          style={[styles.flowCard, selected && styles.flowCardSelected]}
-                          onPress={() => {
-                            setSelectedPresetFlowId(flow.flowId);
-                            setFormErrors([]);
-                            setSubmitError(null);
-                          }}
-                          activeOpacity={0.85}
-                        >
-                          <View style={styles.rowBetween}>
-                            <View style={[styles.rowCenter, { flex: 1, minWidth: 0 }]}>
-                              <View
-                                style={[
-                                  styles.flowRadioOuter,
-                                  selected && styles.flowRadioOuterSelected,
-                                ]}
-                              >
+                        <View key={flow.flowId} style={[styles.flowCard, selected && styles.flowCardSelected]}>
+                          <TouchableOpacity
+                            style={styles.rowBetween}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Chọn tuyến ${flow.flowName}`}
+                            accessibilityState={{ selected, expanded }}
+                            onPress={() => {
+                              setSelectedPresetFlowId(flow.flowId);
+                              setShowStaffRouteDetails(!expanded);
+                              setShowMapPreviewInCreate(false);
+                              setFormErrors([]);
+                              setSubmitError(null);
+                            }}
+                            activeOpacity={0.85}
+                          >
+                            <View style={[styles.rowCenter, styles.flex]}>
+                              <View style={[styles.flowRadioOuter, selected && styles.flowRadioOuterSelected]}>
                                 {selected && <View style={styles.flowRadioInner} />}
                               </View>
-                              <Text
-                                style={[
-                                  styles.flowCardTitle,
-                                  selected && styles.flowCardTitleSelected,
-                                ]}
-                                numberOfLines={2}
-                              >
-                                {flow.flowName}
-                              </Text>
-                            </View>
-                            <View style={[styles.flowKindBadge, styles.flowKindFixed]}>
-                              <Text style={[styles.flowKindText, { color: '#047857' }]}>
-                                Đã xuất bản
-                              </Text>
-                            </View>
-                          </View>
-
-                          <View style={styles.flowLockedSpecsRow}>
-                            <View style={styles.lockedSpecPill}>
-                              <Text style={styles.lockedSpecText}>
-                                {flow.checkpointCount} điểm ghé
-                              </Text>
-                            </View>
-                            <View style={styles.lockedSpecPill}>
-                              <Text style={styles.lockedSpecText}>
-                                {repeatVal === 0 ? '♾️ Lặp liên tục' : `${repeatVal} vòng`}
-                              </Text>
-                            </View>
-                            <View style={styles.lockedSpecPill}>
-                              <Text style={styles.lockedSpecText}>{flow.lockedSpeedMps} m/s</Text>
-                            </View>
-                            {flow.fallDetectionEnabled && (
-                              <View style={styles.lockedSpecPill}>
-                                <Text style={styles.lockedSpecText}>Phát hiện té ngã</Text>
-                              </View>
-                            )}
-                          </View>
-
-                          {selected && (
-                            <View style={[styles.selectedRouteBox, { marginTop: 4 }]}>
-                              <View style={styles.rowBetween}>
-                                <Text style={styles.selectedRouteHeader}>
-                                  Lộ trình cố định
+                              <View style={styles.flex}>
+                                <Text style={[styles.flowCardTitle, selected && styles.flowCardTitleSelected]} numberOfLines={2}>
+                                  {flow.flowName}
                                 </Text>
-                                {activeMap && (
+                                <Text style={styles.cardHint}>
+                                  {flow.checkpointCount} điểm dừng ·{' '}
+                                  {repeat === 0 ? 'Liên tục' : `${repeat} vòng`}
+                                  {selected && !expanded
+                                    ? ' · Đã chọn (chạm để xem chi tiết)'
+                                    : ''}
+                                </Text>
+                              </View>
+                            </View>
+                            <Chevron size={17} color={selected ? Colors.primaryDark : Colors.textSecondary} />
+                          </TouchableOpacity>
+
+                          {expanded && (
+                            <View style={styles.selectedRouteBox}>
+                              <View style={styles.rowBetween}>
+                                <Text style={styles.selectedRouteHeader}>Điểm dừng</Text>
+                                {activeMap && flow.fixedCheckpoints.length > 0 && (
                                   <TouchableOpacity
-                                    style={[
-                                      styles.quickChipBtn,
-                                      showMapPreviewInCreate && styles.quickChipBtnActive,
-                                    ]}
-                                    onPress={() => setShowMapPreviewInCreate((v) => !v)}
+                                    style={[styles.quickChipBtn, showMapPreviewInCreate && styles.quickChipBtnActive]}
+                                    onPress={() => setShowMapPreviewInCreate((visible) => !visible)}
+                                    accessibilityRole="button"
+                                    accessibilityState={{ expanded: showMapPreviewInCreate }}
                                     activeOpacity={0.8}
                                   >
                                     <MapIcon
                                       size={12}
                                       color={showMapPreviewInCreate ? '#FFFFFF' : Colors.primaryDark}
                                     />
-                                    <Text
-                                      style={[
-                                        styles.quickChipBtnText,
-                                        showMapPreviewInCreate && styles.quickChipBtnTextActive,
-                                      ]}
-                                    >
+                                    <Text style={[styles.quickChipBtnText, showMapPreviewInCreate && styles.quickChipBtnTextActive]}>
                                       {showMapPreviewInCreate ? 'Ẩn bản đồ' : 'Xem bản đồ'}
                                     </Text>
                                   </TouchableOpacity>
                                 )}
                               </View>
-                              {flow.fixedCheckpoints.map((cp, idx) => (
-                                <View key={`${flow.flowId}-cp-${idx}`} style={styles.selectedStopRow}>
+                              <Text style={styles.cardHint}>
+                                {flow.lockedSpeedMps} m/s{flow.fallDetectionEnabled ? ' · Phát hiện té ngã' : ''}
+                              </Text>
+                              {(flow.stopLabels || flow.fixedCheckpoints.map(cp => cp.label)).map((label, index) => (
+                                <View key={`${flow.flowId}-cp-${index}`} style={styles.selectedStopRow}>
                                   <View style={styles.stopOrderCircle}>
-                                    <Text style={styles.stopOrderText}>{idx + 1}</Text>
+                                    <Text style={styles.stopOrderText}>{index + 1}</Text>
                                   </View>
-                                  <View style={styles.flex}>
-                                    <Text style={styles.selectedStopLabel} numberOfLines={1}>
-                                      {cp.label}
-                                    </Text>
-                                    <Text style={styles.selectedStopMeta} numberOfLines={1}>
-                                      {cp.subtitle}
-                                    </Text>
-                                  </View>
+                                  <Text style={[styles.selectedStopLabel, styles.flex]} numberOfLines={2}>
+                                    {label}
+                                  </Text>
                                 </View>
                               ))}
+                              {showMapPreviewInCreate && activeMap && (
+                                <View style={styles.inlineMapBox}>
+                                  <BackendHospitalMap
+                                    map={activeMap}
+                                    metadata={mapMetadata}
+                                    presentation={mapPresentation}
+                                    endpoints={mapEndpoints}
+                                    zones={mapZones}
+                                    token={token}
+                                    selectedEndpointId={effectiveSelectedEndpointId}
+                                    onSelectEndpoint={() => {}}
+                                    robotPose={renderedRobotPose}
+                                    isPoseLive={isPoseLive}
+                                    poseEpoch={poseEpoch}
+                                    plannedPath={null}
+                                    patrolWaypoints={mapPatrolWaypoints}
+                                  />
+                                </View>
+                              )}
                             </View>
                           )}
-                        </TouchableOpacity>
+                        </View>
                       );
                     })}
-                  </View>
-                )}
-
-                {showMapPreviewInCreate && activeMap && selectedStaffFlow && (
-                  <View style={styles.inlineMapBox}>
-                    <BackendHospitalMap
-                      map={activeMap}
-                      metadata={mapMetadata}
-                      presentation={mapPresentation}
-                      endpoints={mapEndpoints}
-                      zones={mapZones}
-                      token={token}
-                      selectedEndpointId={effectiveSelectedEndpointId}
-                      onSelectEndpoint={() => {}}
-                      robotPose={renderedRobotPose}
-                      isPoseLive={isPoseLive}
-                      poseEpoch={poseEpoch}
-                      plannedPath={null}
-                      patrolWaypoints={mapPatrolWaypoints}
-                    />
-                    <Text style={styles.mapInlineTip}>
-                      {selectedStaffFlow.checkpointCount} điểm trên tuyến
-                    </Text>
                   </View>
                 )}
               </View>
 
               {/* Bước 2 (Staff): Robot & Độ ưu tiên */}
               <View style={styles.card}>
-                <Text style={styles.cardTitle}>{timing === 'NOW' ? 'Robot và mức ưu tiên' : 'Mức ưu tiên'}</Text>
+                <Text style={styles.cardTitle}>Robot và mức ưu tiên</Text>
 
-                {timing === 'NOW' && (
-                  <>
-                    <Text style={styles.sectionLabel}>ROBOT THỰC HIỆN</Text>
+                <Text style={styles.sectionLabel}>ROBOT THỰC HIỆN</Text>
+                    {dispatchRobots.length === 0 && (
+                      <Text style={styles.cardHint}>Bạn chưa được cấp robot tuần tra.</Text>
+                    )}
                     <View style={styles.wrapRow}>
-                      {physicalRobots.map((r) => {
+                      {dispatchRobots.map((r) => {
                         const selected = r.robotId === selectedDispatchRobot?.robotId;
                         return (
                           <TouchableOpacity
@@ -2284,8 +2472,6 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
                         );
                       })}
                     </View>
-                  </>
-                )}
 
                 <View style={styles.rowBetween}>
                   <Text style={styles.cardHint}>Ưu tiên từ 0 đến 10</Text>
@@ -2697,7 +2883,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
             <View style={styles.card}>
               <Text style={styles.cardTitle}>Lịch chạy</Text>
               <Text style={styles.cardHint}>
-                {isAdmin ? 'Giờ Việt Nam (UTC+7)' : 'Giờ Việt Nam (UTC+7). Robot được phân công khi đến giờ chạy.'}
+                Giờ Việt Nam (UTC+7)
               </Text>
 
               <View style={styles.wrapRow}>
@@ -2878,7 +3064,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
               <View style={styles.permissionNoticeStrip}>
                 <ShieldCheck size={15} color="#0369A1" />
                 <Text style={styles.permissionNoticeText}>
-                  {immediateReadiness.ready
+                  {!isAdmin ? 'Robot sẽ chạy khi đủ điều kiện trong vòng 5 phút.' : immediateReadiness.ready
                     ? 'Robot đã sẵn sàng chạy tuyến.'
                     : 'Robot cần sẵn sàng trên bản đồ đã chọn để chạy ngay.'}
                 </Text>
@@ -2905,10 +3091,10 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
           <TouchableOpacity
             style={[
               styles.primaryDispatchBtn,
-              (isSubmitting || !!pendingAttempt || (!isAdmin && !selectedStaffFlow)) &&
+              (isSubmitting || !!pendingAttempt || (!isAdmin && (!selectedStaffFlow || !selectedDispatchRobot))) &&
                 styles.primaryDispatchBtnDisabled,
             ]}
-            disabled={isSubmitting || !!pendingAttempt || (!isAdmin && !selectedStaffFlow)}
+            disabled={isSubmitting || !!pendingAttempt || (!isAdmin && (!selectedStaffFlow || !selectedDispatchRobot))}
             onPress={() => void handleSubmitPatrolOrSchedule(null)}
             accessibilityRole="button"
             activeOpacity={0.88}
@@ -2930,6 +3116,8 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
                 <Text style={styles.primaryDispatchBtnText}>
                   {!isAdmin && !selectedStaffFlow
                     ? (adminFlows.length ? 'Chọn tuyến tuần tra' : 'Chưa có tuyến đã xuất bản')
+                    : !isAdmin && !selectedDispatchRobot
+                    ? 'Chưa có robot được cấp quyền'
                     : timing === 'NOW'
                     ? 'Chạy tuần tra'
                     : 'Đặt lịch tuần tra'}
@@ -3189,271 +3377,10 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
             )}
           </View>
 
-          {/* CARD 2: CHI TIẾT LỘ TRÌNH ĐANG CHỌN (ĐANG LÀM / ĐANG CHỜ / ĐÃ LÀM XONG) */}
-          {selectedMission && (
-            <View style={styles.card}>
-              <View style={styles.missionDetailHeader}>
-                <View style={styles.flex}>
-                  <View style={styles.rowCenterWrap}>
-                    <View
-                      style={[
-                        styles.statusBadge,
-                        {
-                          backgroundColor: selectedMission.statusBg,
-                          borderColor: selectedMission.statusBorder,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[styles.statusBadgeText, { color: selectedMission.statusColor }]}
-                      >
-                        {selectedMission.statusLabel}
-                      </Text>
-                    </View>
-                    {selectedMission.speedMps ? (
-                      <Text style={styles.metaSmallPill}>{selectedMission.speedMps} m/s</Text>
-                    ) : null}
-                    {selectedMission.rounds > 1 ? (
-                      <Text style={styles.metaSmallPill}>
-                        Vòng {selectedMission.currentRound}/{selectedMission.rounds}
-                      </Text>
-                    ) : null}
-                  </View>
-                  <Text style={styles.detailMissionTitle}>
-                    {userMessage(selectedMission.title, 'Nhiệm vụ tuần tra')}
-                  </Text>
-                  <Text style={styles.detailMissionSub}>
-                    {userMessage(selectedMission.statusDetail, 'Cần kiểm tra trạng thái nhiệm vụ.')}
-                  </Text>
-                </View>
-
-                <View style={styles.progressCircleChip}>
-                  <Text style={styles.progressCircleValue}>
-                    {selectedMission.completedStops}/{selectedMission.totalStops}
-                  </Text>
-                  <Text style={styles.progressCircleLabel}>điểm</Text>
-                </View>
-              </View>
-
-              {/* Hiển thị lý do giữ Job (holds) & trạng thái chờ phiên điều hướng từ Backend */}
-              {(selectedMissionHolds.labels.length > 0 || selectedMissionHolds.blockedMessage) && (
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'flex-start',
-                    gap: 8,
-                    padding: 10,
-                    borderRadius: 10,
-                    backgroundColor: '#FFFBEB',
-                    borderWidth: 1,
-                    borderColor: '#FDE68A',
-                  }}
-                >
-                  <AlertCircle size={15} color="#B45309" style={{ marginTop: 2 }} />
-                  <View style={{ flex: 1, gap: 2 }}>
-                    {selectedMissionHolds.labels.length > 0 && (
-                      <Text style={{ fontSize: 12.5, fontWeight: '700', color: '#92400E' }}>
-                        Đang giữ job: {selectedMissionHolds.labels.join(' · ')}
-                      </Text>
-                    )}
-                    <Text style={{ fontSize: 11.5, color: '#78350F', lineHeight: 16 }}>
-                      {selectedMissionHolds.blockedMessage ||
-                        'BE tự động tiếp tục khi các lý do giữ job được giải quyết và phiên điều hướng sẵn sàng.'}
-                    </Text>
-                  </View>
-                </View>
-              )}
-
-              <View style={styles.progressTrack}>
-                <View
-                  style={[
-                    styles.progressFill,
-                    {
-                      width: `${Math.max(
-                        selectedMission.overallStatus === 'RUNNING' ? 8 : 0,
-                        selectedMission.progressPercent
-                      )}%`,
-                      backgroundColor:
-                        selectedMission.overallStatus === 'COMPLETED'
-                          ? '#10B981'
-                          : selectedMission.overallStatus === 'CANCELLED'
-                          ? '#94A3B8'
-                          : '#0284C7',
-                    },
-                  ]}
-                />
-              </View>
-
-              <View style={styles.timelineList}>
-                {selectedMission.stops.map((stop, idx) => {
-                  const isFocused =
-                    Boolean(stop.endpointId) && effectiveSelectedEndpointId === stop.endpointId;
-                  const isLast = idx === selectedMission.stops.length - 1;
-                  return (
-                    <TouchableOpacity
-                      key={`${selectedMission.missionId}-${stop.stopNumber}`}
-                      style={[styles.timelineRow, isFocused && styles.timelineRowFocused]}
-                      onPress={() => {
-                        if (stop.endpointId) setFocusedEndpointId(stop.endpointId);
-                      }}
-                      activeOpacity={0.8}
-                    >
-                      <View style={styles.timelineLeftRail}>
-                        <View
-                          style={[
-                            styles.timelineDot,
-                            stop.status === 'DONE' && styles.timelineDotDone,
-                            stop.status === 'RUNNING' && styles.timelineDotRunning,
-                            stop.status === 'PAUSED' && styles.timelineDotPaused,
-                            (stop.status === 'CANCELLED' || stop.status === 'FAILED') &&
-                              styles.timelineDotMuted,
-                          ]}
-                        >
-                          {stop.status === 'DONE' ? (
-                            <Check size={11} color="#FFFFFF" strokeWidth={3} />
-                          ) : (
-                            <Text
-                              style={[
-                                styles.timelineDotNum,
-                                (stop.status === 'RUNNING' || stop.status === 'PAUSED') && {
-                                  color: '#FFFFFF',
-                                },
-                              ]}
-                            >
-                              {stop.stopNumber}
-                            </Text>
-                          )}
-                        </View>
-                        {!isLast && (
-                          <View
-                            style={[
-                              styles.timelineConnector,
-                              stop.status === 'DONE' && styles.timelineConnectorDone,
-                            ]}
-                          />
-                        )}
-                      </View>
-
-                      <View style={styles.timelineBody}>
-                        <View style={styles.rowBetween}>
-                          <Text style={styles.timelineStopTitle} numberOfLines={1}>
-                            {stop.label}
-                          </Text>
-                          <Text
-                            style={[
-                              styles.timelineStopStatus,
-                              stop.status === 'DONE' && { color: '#047857' },
-                              stop.status === 'RUNNING' && { color: '#0284C7' },
-                              stop.status === 'FAILED' && { color: '#B91C1C' },
-                            ]}
-                          >
-                            {stop.statusLabel}
-                          </Text>
-                        </View>
-                        <Text style={styles.timelineStopMeta}>
-                          {stop.endedAt
-                            ? `Hoàn tất lúc ${formatShortTime(stop.endedAt)}`
-                            : stop.startedAt
-                            ? `Bắt đầu lúc ${formatShortTime(stop.startedAt)}`
-                            : selectedMission.rounds > 1
-                            ? `Vòng ${stop.roundNumber} · Chạm để xem điểm trên bản đồ`
-                            : 'Chạm để định vị điểm trên bản đồ'}
-                        </Text>
-                      </View>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
-
-              {/* Thanh điều khiển: Tạm dừng (/suspend) / Tiếp tục (/resume) với {"reason":"..."} / Hủy / Xóa bỏ lỗi */}
-              <View style={styles.missionActionsRow}>
-                {selectedMission.canPause && (
-                  <TouchableOpacity
-                    style={styles.pauseMissionBtn}
-                    onPress={() => openPauseOrResumeDialog('pause', selectedMission)}
-                    disabled={
-                      busyControlMissionId === selectedMission.missionId ||
-                      cancellingMissionId === selectedMission.missionId
-                    }
-                    activeOpacity={0.82}
-                  >
-                    {busyControlMissionId === selectedMission.missionId ? (
-                      <ActivityIndicator size="small" color="#B45309" />
-                    ) : (
-                      <Pause size={15} color="#B45309" />
-                    )}
-                    <Text style={styles.pauseMissionBtnText}>Tạm dừng</Text>
-                  </TouchableOpacity>
-                )}
-
-                {selectedMission.canResume && (
-                  <TouchableOpacity
-                    style={styles.resumeMissionBtn}
-                    onPress={() => openPauseOrResumeDialog('resume', selectedMission)}
-                    disabled={
-                      busyControlMissionId === selectedMission.missionId ||
-                      cancellingMissionId === selectedMission.missionId
-                    }
-                    activeOpacity={0.85}
-                  >
-                    {busyControlMissionId === selectedMission.missionId ? (
-                      <ActivityIndicator size="small" color="#FFFFFF" />
-                    ) : (
-                      <Play size={15} color="#FFFFFF" />
-                    )}
-                    <Text style={styles.resumeMissionBtnText}>Tiếp tục chạy</Text>
-                  </TouchableOpacity>
-                )}
-
-                {selectedMission.overallStatus === 'ATTENTION' ? (
-                  <TouchableOpacity
-                    style={styles.cancelMissionBtn}
-                    onPress={() => void handleDismissOrPurgeErroredMission(selectedMission)}
-                    disabled={cancellingMissionId === selectedMission.missionId}
-                    activeOpacity={0.82}
-                  >
-                    {cancellingMissionId === selectedMission.missionId ? (
-                      <ActivityIndicator size="small" color={Colors.danger} />
-                    ) : (
-                      <Trash2 size={15} color={Colors.danger} />
-                    )}
-                    <Text style={styles.cancelMissionBtnText}>{selectedMission.canCancel ? 'Hủy và ẩn lượt lỗi' : 'Ẩn lượt tuần tra lỗi'}</Text>
-                  </TouchableOpacity>
-                ) : selectedMission.canCancel ? (
-                  <TouchableOpacity
-                    style={styles.cancelMissionBtn}
-                    onPress={() => handleCancelMission(selectedMission)}
-                    disabled={
-                      cancellingMissionId === selectedMission.missionId ||
-                      busyControlMissionId === selectedMission.missionId
-                    }
-                    activeOpacity={0.82}
-                  >
-                    {cancellingMissionId === selectedMission.missionId ? (
-                      <ActivityIndicator size="small" color={Colors.danger} />
-                    ) : (
-                      <StopCircle size={15} color={Colors.danger} />
-                    )}
-                    <Text style={styles.cancelMissionBtnText}>Hủy tuần tra</Text>
-                  </TouchableOpacity>
-                ) : selectedMission.canDismiss ? (
-                  <TouchableOpacity
-                    style={styles.dismissMissionBtn}
-                    onPress={() => void persistDismissedMission(selectedMission.missionId)}
-                    activeOpacity={0.82}
-                  >
-                    <Trash2 size={14} color={Colors.textSecondary} />
-                    <Text style={styles.dismissMissionBtnText}>Xóa khỏi danh sách</Text>
-                  </TouchableOpacity>
-                ) : null}
-              </View>
-            </View>
-          )}
-
           {/* CARD 3: DANH SÁCH LỊCH SỬ & CÁC LƯỢT TUẦN TRA */}
           <View style={styles.card}>
             <View style={styles.rowBetween}>
-              <Text style={styles.cardTitle}>Danh sách tuần tra</Text>
+              <Text style={styles.cardTitle}>Lượt tuần tra</Text>
               <TouchableOpacity
                 style={styles.inlineAddBtn}
                 onPress={() => setSubView('create')}
@@ -3468,7 +3395,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
               {[
                 { id: 'all' as const, label: `Tất cả (${patrolMissions.length})` },
                 { id: 'active' as const, label: `Đang làm & Chờ (${activeCount})` },
-                { id: 'done' as const, label: `Đã xong (${doneCount})` },
+                { id: 'done' as const, label: `Đã kết thúc (${endedMissions.length})` },
               ].map((tab) => {
                 const active = filterTab === tab.id;
                 return (
@@ -3488,10 +3415,8 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
             {filteredMissions.length === 0 ? (
               <View style={styles.emptyBox}>
                 <Compass size={28} color={Colors.textMuted} />
-                <Text style={styles.emptyTitle}>Chưa có nhiệm vụ tuần tra nào</Text>
-                <Text style={styles.emptyDesc}>
-                  Nhân viên có thể bấm "Tuần tra luôn" hoặc "Đặt lịch hẹn tuần tra" để robot đi kiểm
-                  tra khu vực tự động.
+                <Text style={styles.emptyTitle}>
+                  {patrolMissions.length ? 'Không có lượt nào trong bộ lọc này' : 'Chưa có lượt tuần tra'}
                 </Text>
                 <TouchableOpacity
                   style={styles.emptyActionBtn}
@@ -3505,71 +3430,67 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
             ) : (
               <View style={styles.missionListStack}>
                 {filteredMissions.map((item) => {
-                  const isCurrent = selectedMission?.missionId === item.missionId;
+                  const isCurrent = selectedMissionId === item.missionId;
+                  const Chevron = isCurrent ? ChevronUp : ChevronDown;
                   return (
-                    <TouchableOpacity
-                      key={item.missionId}
-                      style={[
-                        styles.missionSummaryRow,
-                        isCurrent && styles.missionSummaryRowSelected,
-                      ]}
-                      onPress={() => {
-                        setSelectedMissionId(item.missionId);
-                        setFocusedEndpointId(null);
-                      }}
-                      activeOpacity={0.82}
-                    >
-                      <View style={styles.flex}>
-                        <View style={styles.rowBetween}>
-                          <View
-                            style={[
-                              styles.statusBadge,
-                              {
-                                backgroundColor: item.statusBg,
-                                borderColor: item.statusBorder,
-                              },
-                            ]}
-                          >
-                            {item.overallStatus === 'COMPLETED' ? (
-                              <CheckCircle2 size={12} color={item.statusColor} />
-                            ) : item.overallStatus === 'RUNNING' ? (
-                              <Radio size={12} color={item.statusColor} />
-                            ) : item.overallStatus === 'PAUSED' ? (
-                              <PauseCircle size={12} color={item.statusColor} />
-                            ) : item.overallStatus === 'ATTENTION' ? (
-                              <AlertTriangle size={12} color={item.statusColor} />
-                            ) : (
-                              <Clock size={12} color={item.statusColor} />
-                            )}
-                            <Text style={[styles.statusBadgeText, { color: item.statusColor }]}>
-                              {item.statusLabel}
-                            </Text>
+                    <View key={item.missionId} style={styles.flowListStack}>
+                      <TouchableOpacity
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: isCurrent, expanded: isCurrent }}
+                        style={[
+                          styles.missionSummaryRow,
+                          isCurrent && styles.missionSummaryRowSelected,
+                        ]}
+                        onPress={() => {
+                          setSelectedMissionId(isCurrent ? null : item.missionId);
+                          setFocusedEndpointId(null);
+                        }}
+                        activeOpacity={0.82}
+                      >
+                        <View style={styles.flex}>
+                          <View style={styles.rowBetween}>
+                            <View
+                              style={[
+                                styles.statusBadge,
+                                {
+                                  backgroundColor: item.statusBg,
+                                  borderColor: item.statusBorder,
+                                },
+                              ]}
+                            >
+                              {item.overallStatus === 'COMPLETED' ? (
+                                <CheckCircle2 size={12} color={item.statusColor} />
+                              ) : item.overallStatus === 'RUNNING' ? (
+                                <Radio size={12} color={item.statusColor} />
+                              ) : item.overallStatus === 'PAUSED' ? (
+                                <PauseCircle size={12} color={item.statusColor} />
+                              ) : item.overallStatus === 'ATTENTION' ? (
+                                <AlertTriangle size={12} color={item.statusColor} />
+                              ) : (
+                                <Clock size={12} color={item.statusColor} />
+                              )}
+                              <Text style={[styles.statusBadgeText, { color: item.statusColor }]}>
+                                {item.statusLabel}
+                              </Text>
+                            </View>
+                            <View style={styles.rowCenter}>
+                              <Text style={styles.missionTimeText}>
+                                {formatShortTime(item.createdAt)}
+                              </Text>
+                              <Chevron size={16} color={Colors.textSecondary} />
+                            </View>
                           </View>
-                          <View style={styles.rowCenter}>
-                            <Text style={styles.missionTimeText}>
-                              {formatShortTime(item.createdAt)}
-                            </Text>
-                            {item.overallStatus === 'ATTENTION' && (
-                              <TouchableOpacity
-                                style={styles.quickDeleteRowBtn}
-                                onPress={() => void handleDismissOrPurgeErroredMission(item)}
-                                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                                accessibilityLabel={item.canCancel ? 'Hủy và ẩn lượt lỗi' : 'Ẩn lượt tuần tra lỗi'}
-                              >
-                                <Trash2 size={14} color={Colors.danger} />
-                              </TouchableOpacity>
-                            )}
-                          </View>
-                        </View>
 
-                        <Text style={styles.missionRowTitle} numberOfLines={1}>
-                          {userMessage(item.title, 'Nhiệm vụ tuần tra')}
-                        </Text>
-                        <Text style={styles.missionRowSub} numberOfLines={1}>
-                          {userMessage(item.statusDetail, 'Cần kiểm tra trạng thái nhiệm vụ.')} · {item.completedStops}/{item.totalStops} điểm
-                        </Text>
-                      </View>
-                    </TouchableOpacity>
+                          <Text style={styles.missionRowTitle} numberOfLines={1}>
+                            {userMessage(item.title, 'Nhiệm vụ tuần tra')}
+                          </Text>
+                          <Text style={styles.missionRowSub} numberOfLines={1}>
+                            {userMessage(item.statusDetail, 'Cần kiểm tra trạng thái nhiệm vụ.')}
+                          </Text>
+                        </View>
+                      </TouchableOpacity>
+                      {isCurrent && missionDetails}
+                    </View>
                   );
                 })}
               </View>
@@ -4054,21 +3975,6 @@ const styles = StyleSheet.create({
   },
   flowCardTitleSelected: {
     color: Colors.primaryDark,
-  },
-  flowKindBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 999,
-  },
-  flowKindFixed: {
-    backgroundColor: '#D1FAE5',
-  },
-  flowKindTemplate: {
-    backgroundColor: '#DBEAFE',
-  },
-  flowKindText: {
-    fontSize: 10.5,
-    fontWeight: '700',
   },
   flowCodeLine: {
     fontSize: 11.5,
@@ -4643,11 +4549,6 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '600',
     color: Colors.textSecondary,
-  },
-  quickDeleteRowBtn: {
-    padding: 4,
-    borderRadius: 8,
-    backgroundColor: '#FEE2E2',
   },
   inlineAddBtn: {
     flexDirection: 'row',

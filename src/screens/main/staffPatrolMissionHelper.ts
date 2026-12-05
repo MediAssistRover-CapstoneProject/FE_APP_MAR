@@ -12,6 +12,7 @@ import {
   PublishedWorkflowSummaryResponse,
   RoomDto,
   ScheduleResponse,
+  PublishedPatrolRoute,
   ServiceRequestResponse,
   WorkflowDetailResponse,
   WorkflowJobCreateRequest,
@@ -54,6 +55,8 @@ export interface AdminPatrolFlowItem {
   acceptsCheckpointsInput?: boolean;
   maxDurationSec?: number | null;
   fixedCheckpoints: StaffPatrolCheckpointOption[];
+  stopLabels?: string[];
+  savedInputs?: PublishedPatrolRoute['inputs'];
   scheduleId?: string | null;
   publishedAt?: string | null;
 }
@@ -542,7 +545,7 @@ export function isReusablePatrolSystemTemplate(
   return false;
 }
 
-function extractAdminPatrolWorkflowMapId(detail?: WorkflowDetailResponse | null): string {
+export function extractAdminPatrolWorkflowMapId(detail?: WorkflowDetailResponse | null): string {
   const uiDefMapId = normalizeText(detail?.workflow?.inputUiJson?.patrol_definition?.mapId);
   if (uiDefMapId) {
     return uiDefMapId;
@@ -615,6 +618,8 @@ export function buildAdminPatrolFlowCatalog(params: {
   publishedWorkflows: PublishedWorkflowSummaryResponse[];
   workflowDetailsById?: Record<string, WorkflowDetailResponse>;
   schedules?: ScheduleResponse[];
+  savedRoutes?: PublishedPatrolRoute[];
+  staffView?: boolean;
   checkpointCatalog: StaffPatrolCheckpointOption[];
   endpoints?: EndpointResponse[];
 }): AdminPatrolFlowItem[] {
@@ -623,11 +628,13 @@ export function buildAdminPatrolFlowCatalog(params: {
     publishedWorkflows = [],
     workflowDetailsById = {},
     schedules = [],
+    savedRoutes = [],
     checkpointCatalog = [],
     endpoints = [],
   } = params;
 
   const mapId = activeMap?.mapId || '';
+  if (params.staffView && (!mapId || activeMap?.status !== 'ACTIVE')) return [];
   const mapScopedEndpoints = endpoints.filter(
     (ep) =>
       ep &&
@@ -646,8 +653,60 @@ export function buildAdminPatrolFlowCatalog(params: {
 
   const fixedRouteFlows: AdminPatrolFlowItem[] = [];
 
+  // The published route owns its bindings. The facility catalog only supplies names and coordinates.
+  function describeStops(refs: unknown[], allowMissing: boolean) {
+    const points: StaffPatrolCheckpointOption[] = [];
+    const labels: string[] = [];
+    for (const ref of refs) {
+      const point = resolveCheckpointRefToOption(ref, checkpointCatalog, mapScopedEndpoints);
+      if (point) {
+        points.push(point);
+        labels.push(point.label);
+        continue;
+      }
+      const binding = ref && typeof ref === 'object' ? ref as Record<string, unknown> : {};
+      const ep = normalizeText(typeof ref === 'string' ? ref : binding.endpoint_id || binding.endpointId);
+      const group = normalizeText(binding.endpoint_group_id || binding.endpointGroupId);
+      if (!allowMissing || Boolean(ep) === Boolean(group)) return null;
+      labels.push(group ? 'Nhóm điểm chưa có tên' : 'Điểm dừng chưa có tên');
+    }
+    return { labels, points: points.length === refs.length ? points : [] };
+  }
+
+  for (const route of savedRoutes) {
+    const inputs = route.inputs;
+    if (!route.routeId || !route.workflowId || !mapId || inputs?.map_id !== mapId ||
+      !Array.isArray(inputs.checkpoints) || !inputs.checkpoints.length) continue;
+    const stops = describeStops(inputs.checkpoints, !!params.staffView);
+    if (!stops) continue;
+    const workflow = workflowsById.get(route.workflowId);
+    const rawRepeat = Number(inputs.patrol_repeat_count);
+    const repeatCountSetting =
+      Number.isInteger(rawRepeat) && rawRepeat >= 0 ? Math.min(1000, rawRepeat) : 1;
+    const lockedRounds =
+      Number.isInteger(rawRepeat) && rawRepeat >= 1 ? Math.min(20, rawRepeat) : 1;
+    fixedRouteFlows.push({
+      flowId: `route:${route.routeId}`,
+      kind: 'FIXED_ROUTE',
+      workflowId: route.workflowId,
+      workflowCode: workflow?.workflowCode ?? '',
+      flowName: normalizeText(route.name) || 'Tuyến tuần tra',
+      description: stops.labels.join(' → '),
+      mapId,
+      checkpointCount: stops.labels.length,
+      lockedRounds,
+      repeatCountSetting,
+      lockedSpeedMps: inputs.max_speed_mps ?? 0.25,
+      acceptsCheckpointsInput: true,
+      fixedCheckpoints: stops.points,
+      stopLabels: stops.labels,
+      savedInputs: inputs,
+      publishedAt: route.createdAt,
+    });
+  }
+
   // 1. Trích xuất các Flow cố định từ lịch tuần tra (Schedule) do Admin cấu hình sẵn cho bản đồ này
-  for (const sch of schedules) {
+  for (const sch of params.staffView ? [] : schedules) {
     if (!sch?.scheduleId || sch.status === 'RETIRED') continue;
     const tpl = (sch.inputTemplateJson || {}) as Record<string, any>;
     const rawCheckpoints = Array.isArray(tpl.checkpoints) ? tpl.checkpoints : null;
@@ -716,6 +775,8 @@ export function buildAdminPatrolFlowCatalog(params: {
       : [];
 
     const workflowMapId = extractAdminPatrolWorkflowMapId(detail);
+    if (params.staffView && (workflowMapId !== mapId || wfObj?.status !== 'PUBLISHED' ||
+      !summary.workflowCode?.startsWith('WF_PATROL_'))) continue;
     if (mapId && workflowMapId && workflowMapId !== mapId) {
       continue;
     }
@@ -753,28 +814,12 @@ export function buildAdminPatrolFlowCatalog(params: {
     const acceptsCheckpointsInput = Boolean(wfObj?.inputSchemaJson?.properties?.checkpoints);
 
     // Kiểm tra các điểm dừng cố định do Admin thiết lập trong patrol_definition, defaultInputsJson hoặc MOVE steps
-    let fixedCps: StaffPatrolCheckpointOption[] = [];
-    if (Array.isArray(uiDef?.checkpoints) && uiDef!.checkpoints.length >= 1) {
-      const mapped = uiDef!.checkpoints
-        .map((cp: any) =>
-          resolveCheckpointRefToOption(
-            cp,
-            checkpointCatalog,
-            mapScopedEndpoints
-          )
-        )
-        .filter((c: StaffPatrolCheckpointOption | null): c is StaffPatrolCheckpointOption => Boolean(c));
-      if (mapped.length === uiDef!.checkpoints.length) {
-        fixedCps = mapped;
-      }
-    } else if (Array.isArray(defaults.checkpoints) && defaults.checkpoints.length >= 1) {
-      const mapped = defaults.checkpoints
-        .map((ref: unknown) => resolveCheckpointRefToOption(ref, checkpointCatalog, mapScopedEndpoints))
-        .filter((c): c is StaffPatrolCheckpointOption => Boolean(c));
-      if (mapped.length === defaults.checkpoints.length) {
-        fixedCps = mapped;
-      }
-    } else if (moveSteps.length >= 1) {
+    let refs: unknown[] = [];
+    if (Array.isArray(uiDef?.checkpoints) && uiDef.checkpoints.length) {
+      refs = uiDef.checkpoints;
+    } else if (Array.isArray(defaults.checkpoints) && defaults.checkpoints.length) {
+      refs = defaults.checkpoints;
+    } else if (moveSteps.length) {
       const directStepRefs = moveSteps
         .map((st) => {
           const p = (st.paramsJson || {}) as Record<string, any>;
@@ -797,17 +842,11 @@ export function buildAdminPatrolFlowCatalog(params: {
         })
         .filter(Boolean);
 
-      if (directStepRefs.length >= 1 && directStepRefs.length === moveSteps.length) {
-        const mapped = directStepRefs
-          .map((ref) => resolveCheckpointRefToOption(ref, checkpointCatalog, mapScopedEndpoints))
-          .filter((c): c is StaffPatrolCheckpointOption => Boolean(c));
-        if (mapped.length === directStepRefs.length) {
-          fixedCps = mapped;
-        }
-      }
+      if (directStepRefs.length === moveSteps.length) refs = directStepRefs;
     }
 
-    if (fixedCps.length >= 1) {
+    const stops = describeStops(refs, !!params.staffView && workflowMapId === mapId && !!mapId);
+    if (stops && stops.labels.length > 0) {
       fixedRouteFlows.push({
         flowId: `workflow:${summary.workflowId}`,
         kind: 'FIXED_ROUTE',
@@ -816,17 +855,18 @@ export function buildAdminPatrolFlowCatalog(params: {
         flowName: summary.workflowName || 'Tuyến tuần tra',
         description:
           normalizeText(summary.description) ||
-          `Flow cố định (${fixedCps.length} điểm): ${fixedCps.map((c) => c.label).join(' → ')}`,
+          `Flow cố định (${stops.labels.length} điểm): ${stops.labels.join(' → ')}`,
         mapId: workflowMapId || mapId || null,
-        checkpointCount: fixedCps.length,
+        checkpointCount: stops.labels.length,
         lockedRounds,
         repeatCountSetting,
         lockedSpeedMps,
         sensingWindowSec,
         fallDetectionEnabled,
-        acceptsCheckpointsInput,
+        acceptsCheckpointsInput: !params.staffView && acceptsCheckpointsInput,
         maxDurationSec: summary.maxDurationSec ?? null,
-        fixedCheckpoints: fixedCps,
+        fixedCheckpoints: stops.points,
+        stopLabels: stops.labels,
         publishedAt: summary.publishedAt ?? null,
       });
     }

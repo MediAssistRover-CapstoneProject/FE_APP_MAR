@@ -297,6 +297,34 @@ export const mediaSessionApi = {
     );
   },
 
+  /** Open a view-only camera for the robot named by a restricted-zone alert. */
+  async openRobotObserver(robotId: string, signal: AbortSignal) {
+    const findShared = async () =>
+      (await this.getSessions()).find(session => isSharedManualMonitorSession(session, robotId));
+    let session = await findShared();
+    if (signal.aborted) throw createAbortError();
+    if (!session) {
+      try {
+        session = await this.createSession({ robotId, mode: 'MONITOR' });
+      } catch (error) {
+        if (signal.aborted || (error as { status?: number }).status !== 409) throw error;
+        session = await findShared();
+        if (!session) throw error;
+      }
+    }
+    if (signal.aborted) throw createAbortError();
+    if (!isSharedManualMonitorSession(session, robotId)) {
+      throw new Error('Chưa có phiên camera phù hợp cho robot này.');
+    }
+    const credentials = await this.waitForObserverToken(session.sessionId, { signal });
+    if (!credentials.url || !credentials.token ||
+      (credentials.session && (credentials.session.sessionId !== session.sessionId ||
+        credentials.session.robotId !== robotId || credentials.session.mode !== 'MONITOR'))) {
+      throw new Error('Máy chủ chưa cấp quyền xem camera của robot này.');
+    }
+    return { sessionId: session.sessionId, url: credentials.url, token: credentials.token };
+  },
+
   /**
    * 5. Nhận phiên (POST /api/v1/media-sessions/{sessionId}/accept)
    */

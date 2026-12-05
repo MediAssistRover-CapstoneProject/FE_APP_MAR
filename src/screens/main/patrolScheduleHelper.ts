@@ -8,6 +8,7 @@ import type {
   PatrolJobState,
   PatrolTemplateResult,
   PublishedWorkflowSummaryResponse,
+  PublishedPatrolRoute,
   RobotBatteryPolicyStatus,
   RobotDto,
   RoomDto,
@@ -102,6 +103,8 @@ export type PatrolSubmissionAttempt =
       workflowName: string;
       createdAt: string;
       body: ScheduleCreateRequest;
+      flowId?: string;
+      runImmediately?: boolean;
       scheduleId?: string;
       scheduleStatus?: ScheduleResponse['status'];
     };
@@ -708,6 +711,7 @@ export function preparePatrolAttempt(params: {
 }
 
 export interface LockedAdminPatrolFlowSpec {
+  flowId?: string;
   workflowId: string;
   flowName: string;
   mapId?: string | null;
@@ -716,6 +720,7 @@ export interface LockedAdminPatrolFlowSpec {
   repeatCountSetting?: number;
   lockedSpeedMps: number;
   acceptsCheckpointsInput?: boolean;
+  savedInputs?: PublishedPatrolRoute['inputs'];
   fixedCheckpoints: Array<{
     targetMode: 'ENDPOINT' | 'ENDPOINT_GROUP';
     endpointId?: string | null;
@@ -771,8 +776,8 @@ export function validateStaffAdminFlowSelection(params: {
   }
 
   const selectedRobot = (robots || []).find((r) => r.robotId === robotId);
-  if (timing === 'NOW' && !selectedRobot) {
-    errors.push('Chọn một robot thực hiện tuần tra.');
+  if (!selectedRobot) {
+    errors.push('Chọn một robot được cấp quyền tuần tra.');
   }
 
   if (priority !== undefined) {
@@ -816,6 +821,7 @@ export function validateStaffAdminFlowSelection(params: {
 }
 
 function lockedPatrolInputs(flow: LockedAdminPatrolFlowSpec, mapId: string, schedule: boolean) {
+  if (flow.savedInputs) return flow.savedInputs;
   const repeats = flow.repeatCountSetting ?? flow.lockedRounds;
   if (!flow.acceptsCheckpointsInput) {
     return schedule ? {} : { map_id: mapId, patrol_repeat_count: repeats };
@@ -832,18 +838,36 @@ function lockedPatrolInputs(flow: LockedAdminPatrolFlowSpec, mapId: string, sche
   };
 }
 
-// A saved attempt may predate the published-route-only Staff form.
+// Compare object keys independently of wire order. Array order defines the patrol route.
+export function samePatrolInputs(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right) && left.length === right.length &&
+      left.every((value, index) => samePatrolInputs(value, right[index]));
+  }
+  const a = left as Record<string, unknown>;
+  const b = right as Record<string, unknown>;
+  return Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(key =>
+    Object.prototype.hasOwnProperty.call(b, key) && samePatrolInputs(a[key], b[key])
+  );
+}
+
 export function checkStaffPatrolRetry(
   attempt: PatrolSubmissionAttempt,
   flows: LockedAdminPatrolFlowSpec[],
   mapId: string
 ): void {
-  const flow = flows.find((item) => item.workflowId === attempt.workflowId);
   const schedule = attempt.kind === 'schedule';
   const inputs = schedule ? attempt.body.inputTemplateJson : attempt.body.inputs;
-  if (!flow || (flow.mapId && flow.mapId !== mapId) ||
-    (schedule ? attempt.body.robotId != null || attempt.body.workflowId !== flow.workflowId : attempt.body.mapId !== mapId) ||
-    JSON.stringify(inputs) !== JSON.stringify(lockedPatrolInputs(flow, mapId, schedule))) {
+  const matchingRoute = flows.some((flow) =>
+    flow.workflowId === attempt.workflowId &&
+    (!schedule || !attempt.flowId || attempt.flowId === flow.flowId) &&
+    (!flow.mapId || flow.mapId === mapId) &&
+    samePatrolInputs(inputs, lockedPatrolInputs(flow, mapId, schedule))
+  );
+  if (!matchingRoute ||
+    (schedule ? !attempt.body.robotId || attempt.body.workflowId !== attempt.workflowId : attempt.body.mapId !== mapId)) {
     throw new Error('Hãy chọn bản đồ của tuyến đã gửi. Nếu tuyến đã thay đổi, hãy bỏ bản nháp và chọn lại tuyến đã xuất bản.');
   }
 }
@@ -905,9 +929,12 @@ export function prepareAdminFlowPatrolAttempt(params: {
       ? Math.max(0, Math.min(10, Math.round(Number(priority))))
       : 5;
 
-  const inputs = lockedPatrolInputs(adminFlow, resolvedMapId, timing !== 'NOW');
+  const isStaff = String(actorRole || '').toUpperCase().replace(/^ROLE_/, '') !== 'ADMIN';
+  const runImmediately = isStaff && timing === 'NOW';
+  const scheduleType = runImmediately ? 'ONCE' : timing;
+  const inputs = lockedPatrolInputs(adminFlow, resolvedMapId, scheduleType !== 'NOW');
 
-  if (timing === 'NOW') {
+  if (scheduleType === 'NOW') {
     return {
       kind: 'job',
       key,
@@ -924,17 +951,16 @@ export function prepareAdminFlowPatrolAttempt(params: {
     };
   }
 
-  const isAdminActor =
-    String(actorRole || '').toUpperCase().replace(/^ROLE_/, '') === 'ADMIN';
-  const startsIso = new Date(Date.parse(startsAtIso)).toISOString();
+  const startsIso = runImmediately ? createdAt : new Date(Date.parse(startsAtIso)).toISOString();
   const scheduleBody: ScheduleCreateRequest = {
     workflowId: adminFlow.workflowId,
-    ...(isAdminActor && robotId ? { robotId } : {}),
+    robotId,
     scheduleCode: key.slice(0, 64),
     scheduleName: title,
-    scheduleType: timing,
+    scheduleType,
     timezone: timezone.trim() || 'Asia/Ho_Chi_Minh',
     startsAt: startsIso,
+    ...(runImmediately ? { endsAt: new Date(nowMs + 5 * 60_000).toISOString() } : {}),
     ...(timing === 'INTERVAL' ? { intervalSec: Number(intervalSec) } : {}),
     ...(timing === 'CRON' ? { cronExpression: cronExpression.trim() } : {}),
     inputTemplateJson: inputs,
@@ -947,9 +973,11 @@ export function prepareAdminFlowPatrolAttempt(params: {
     key,
     code: scheduleBody.scheduleCode,
     workflowId: adminFlow.workflowId,
+    flowId: adminFlow.flowId,
     workflowName: title,
     createdAt,
     body: scheduleBody,
+    ...(runImmediately ? { runImmediately } : {}),
   };
 }
 
@@ -964,7 +992,7 @@ export interface PatrolSubmissionDeps {
   findScheduleByCode: (code: string) => Promise<ScheduleResponse | null>;
   createSchedule: (body: ScheduleCreateRequest) => Promise<ScheduleResponse>;
   activateSchedule: (scheduleId: string) => Promise<ScheduleResponse>;
-  checkRetry?: () => void;
+  checkRetry?: (saved?: ScheduleResponse) => void | Promise<void>;
   onPersistAttempt?: (attempt: PatrolSubmissionAttempt | null) => Promise<void> | void;
 }
 
@@ -996,7 +1024,7 @@ export async function continuePatrolSubmission(
       };
     }
 
-    deps.checkRetry?.();
+    await deps.checkRetry?.();
     const created = await deps.createJob(attempt.workflowId, attempt.body, attempt.key);
     if (!created?.jobId) {
       throw new Error(
@@ -1022,7 +1050,7 @@ export async function continuePatrolSubmission(
   }
 
   if (!schedule) {
-    deps.checkRetry?.();
+    await deps.checkRetry?.();
     schedule = await deps.createSchedule(current.body);
   }
   if (!schedule?.scheduleId) {
@@ -1037,7 +1065,7 @@ export async function continuePatrolSubmission(
   await deps.onPersistAttempt?.(current);
 
   if (schedule.status !== 'ACTIVE' && schedule.status !== 'RETIRED') {
-    deps.checkRetry?.();
+    await deps.checkRetry?.(schedule);
     schedule = await deps.activateSchedule(schedule.scheduleId);
     current = {
       ...current,

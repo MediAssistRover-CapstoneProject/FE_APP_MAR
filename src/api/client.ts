@@ -195,6 +195,8 @@ export class ApiClient {
 
     const generation = this.sessionGeneration;
     this.refreshPromise = (async () => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), API_CONFIG.TIMEOUT_MS);
       try {
         const response = await fetch(`${this.getBaseUrl()}/auth/refresh`, {
           method: 'POST',
@@ -206,19 +208,22 @@ export class ApiClient {
             refreshToken: this.refreshToken,
             deviceInfo: 'StaffApp-Mobile',
           }),
+          signal: controller.signal,
         });
         const data = await response.json().catch(() => null);
         if (generation !== this.sessionGeneration) return false;
         if (!response.ok || !data?.accessToken) {
-          this.setSession(null, null);
+          if (response.status === 400 || response.status === 401 || response.status === 403) {
+            this.setSession(null, null);
+          }
           return false;
         }
         this.updateSessionTokens(data.accessToken, data.refreshToken || this.refreshToken);
         return true;
       } catch {
-        if (generation === this.sessionGeneration) this.setSession(null, null);
         return false;
       } finally {
+        clearTimeout(timeoutId);
         if (generation === this.sessionGeneration) this.refreshPromise = null;
       }
     })();

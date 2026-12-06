@@ -46,14 +46,17 @@ export const authApi = {
 
   // 5. Đăng xuất
   async logout(refreshToken?: string): Promise<void> {
+    const revoke = refreshToken
+      ? apiClient.request<void>(ENDPOINTS.AUTH.LOGOUT, {
+          method: 'POST',
+          body: JSON.stringify({ refreshToken }),
+        }, false)
+      : null;
+    apiClient.setSession(null, null);
     try {
-      if (refreshToken) {
-        await apiClient.post(ENDPOINTS.AUTH.LOGOUT, { refreshToken });
-      }
+      await revoke;
     } catch {
       // Ignored on logout
-    } finally {
-      apiClient.setSession(null, null);
     }
   },
 };

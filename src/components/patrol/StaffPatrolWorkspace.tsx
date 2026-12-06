@@ -2,7 +2,6 @@ import { StaffPatrolSelectionError, verifyStaffPatrolAccess, verifyStaffPatrolAt
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   AppState,
   AppStateStatus,
   ScrollView,
@@ -12,6 +11,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Alert } from '../common/AppAlert';
 import {
   AlertCircle,
   AlertTriangle,

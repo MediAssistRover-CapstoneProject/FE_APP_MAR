@@ -197,6 +197,7 @@ function loadMediaCallModalModule() {
   return loadTsModule('src/components/media/MediaCallModal.tsx', {
     react: reactStub,
     'react-native': rnStub,
+    '../common/AppAlert': { Alert: rnStub.Alert },
     'lucide-react-native': iconsProxy,
     'react-native-webview': { default: noop },
     '../../constants/theme': { Colors: { primary: '#0284C7' } },

@@ -8,7 +8,6 @@ import {
   TextInput,
   KeyboardAvoidingView,
   Platform,
-  Alert,
   ActivityIndicator,
   AppState,
   AppStateStatus,
@@ -17,6 +16,7 @@ import {
   Keyboard,
   RefreshControl,
 } from 'react-native';
+import { Alert } from '../../components/common/AppAlert';
 import { RouteProp, useIsFocused, useNavigation, useRoute } from '@react-navigation/native';
 import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';

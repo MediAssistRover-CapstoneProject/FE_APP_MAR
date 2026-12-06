@@ -6,7 +6,6 @@ import {
   TouchableOpacity,
   ScrollView,
   ActivityIndicator,
-  Alert,
   Animated,
   AppState,
   AppStateStatus,
@@ -16,6 +15,7 @@ import {
   Platform,
   RefreshControl,
 } from 'react-native';
+import { Alert } from '../../components/common/AppAlert';
 import {
   Phone,
   PhoneCall,

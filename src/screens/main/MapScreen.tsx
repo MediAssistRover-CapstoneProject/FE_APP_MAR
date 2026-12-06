@@ -9,11 +9,11 @@ import {
   Animated,
   Dimensions,
   ActivityIndicator,
-  Alert,
   AppState,
   AppStateStatus,
   Platform,
 } from 'react-native';
+import { Alert } from '../../components/common/AppAlert';
 import { RouteProp, useIsFocused, useNavigation, useRoute } from '@react-navigation/native';
 import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 import { Colors, Spacing, BorderRadius, Shadows, Typography } from '../../constants/theme';

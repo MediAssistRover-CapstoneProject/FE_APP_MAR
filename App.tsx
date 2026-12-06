@@ -5,6 +5,7 @@ import { NavigationContainer } from '@react-navigation/native';
 import { Platform, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { RootNavigator } from './src/navigation/RootNavigator';
 import { Colors } from './src/constants/theme';
+import { AppAlertHost } from './src/components/common/AppAlert';
 
 function formatClockNow(): string {
   const now = new Date();
@@ -86,6 +87,7 @@ export default function App() {
           <NavigationContainer>
             <RootNavigator />
           </NavigationContainer>
+          <AppAlertHost />
         </SafeAreaView>
       </SafeAreaProvider>
     </WebPhoneFrame>

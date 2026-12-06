@@ -7,8 +7,8 @@ import {
   Modal,
   Dimensions,
   ActivityIndicator,
-  Alert,
 } from 'react-native';
+import { Alert } from '../common/AppAlert';
 import {
   X,
   Video,

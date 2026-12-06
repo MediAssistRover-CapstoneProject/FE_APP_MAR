@@ -6,7 +6,6 @@ import { userMessage } from '../../api/userMessage';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -14,6 +13,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Alert } from '../../components/common/AppAlert';
 import { Calendar, CheckCircle, Clock, LogIn, LogOut, RefreshCw, XCircle } from 'lucide-react-native';
 import { StaffHeader } from '../../components/common/StaffHeader';
 import { staffApi } from '../../api/modules/staff.api';

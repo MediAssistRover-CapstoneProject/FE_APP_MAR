@@ -303,21 +303,28 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
   const [controlReason, setControlReason] = useState<string>('');
   const [isSendingControl, setIsSendingControl] = useState(false);
 
+  const wasVisibleRef = useRef(false);
   useEffect(() => {
+    const justOpened = visible && !wasVisibleRef.current;
+    wasVisibleRef.current = visible;
     if (visible) {
       setTab(initialTab);
       setShowStaffRouteDetails(false);
+      if (justOpened && activeMap?.mapId) {
+        setMapId(activeMap.mapId);
+        setSelectedStaffFlowId('');
+      }
       if (!isAdmin) setMonitoredJobId(null);
       setSubmitError(null);
       setFormErrors([]);
     }
-  }, [visible, initialTab, isAdmin]);
+  }, [visible, initialTab, isAdmin, activeMap?.mapId]);
 
   useEffect(() => {
-    if (activeMap?.mapId && !mapId) {
+    if (activeMap?.mapId && (!mapId || !availableMaps.some((m) => m.mapId === mapId))) {
       setMapId(activeMap.mapId);
     }
-  }, [activeMap?.mapId, mapId]);
+  }, [activeMap?.mapId, mapId, availableMaps]);
 
   useEffect(() => {
     if (!visible || !accountScopeKey) return;
@@ -444,12 +451,14 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
       const patrolWfSummaries = wfList.filter(isPatrolWorkflow);
       const patrolWfIds = new Set(patrolWfSummaries.map((w) => w.workflowId));
 
+      let partialDetailFailure = false;
       const detailEntries = await Promise.all(
         patrolWfSummaries.map(async (w) => {
           try {
             const detail = await patrolApi.getPublishedWorkflowDetail(w.workflowId);
             return [w.workflowId, detail] as const;
           } catch {
+            partialDetailFailure = true;
             return null;
           }
         })
@@ -462,6 +471,9 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
         }
       }
       setWorkflowDetailsById(nextDetailsById);
+      if (partialDetailFailure) {
+        setCatalogError((current) => current || 'Một số tuyến chưa tải được. Vui lòng tải lại danh sách.');
+      }
       const filteredSchedules = scheduleList
         .filter(
           (s) =>
@@ -732,15 +744,25 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
     ]
   );
 
-  const otherMapStaffWorkflows = useMemo(
+  const allOtherMapStaffWorkflows = useMemo(
     () =>
       listOtherMapAdminPatrolWorkflows({
         activeMap: selectedMapObj || activeMap,
         publishedWorkflows: workflows,
         workflowDetailsById,
         maps: allServerMaps.length > 0 ? allServerMaps : availableMaps,
-      }).filter((item) => availableMaps.some((map) => map.mapId === item.mapId)),
+      }),
     [selectedMapObj, activeMap, workflows, workflowDetailsById, allServerMaps, availableMaps]
+  );
+
+  const otherMapStaffWorkflows = useMemo(
+    () => allOtherMapStaffWorkflows.filter((item) => availableMaps.some((map) => map.mapId === item.mapId)),
+    [allOtherMapStaffWorkflows, availableMaps]
+  );
+
+  const inactiveOtherMapStaffWorkflows = useMemo(
+    () => allOtherMapStaffWorkflows.filter((item) => !availableMaps.some((map) => map.mapId === item.mapId)),
+    [allOtherMapStaffWorkflows, availableMaps]
   );
 
   const selectedStaffFlow: AdminPatrolFlowItem | null = useMemo(
@@ -802,7 +824,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
       checkpoints,
       repeatCount,
       maxSpeedMps,
-      priority: patrolPriority,
+      priority: isAdmin ? patrolPriority : undefined,
       timing,
       startsAtIso: parsePatrolStart(startsAtText),
       intervalSec: parsedMinutes * 60,
@@ -860,7 +882,6 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
             adminFlow: selectedStaffFlow,
             mapId: draft.mapId,
             robotId: draft.robotId,
-            priority: draft.priority,
             timing: draft.timing,
             startsAtIso: draft.startsAtIso,
             intervalSec: draft.intervalSec,
@@ -908,7 +929,6 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
             adminFlow: selectedStaffFlow,
             mapId: draft.mapId,
             robotId: draft.robotId,
-            priority: draft.priority,
             timing: draft.timing,
             startsAtIso: draft.startsAtIso,
             intervalSec: draft.intervalSec,
@@ -1790,6 +1810,13 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                                 </View>
                               </View>
                             ))}
+                          {inactiveOtherMapStaffWorkflows.length > 0 && (
+                            <Text style={[styles.staffFlowMetaText, { marginTop: 8 }]}>
+                              Có {inactiveOtherMapStaffWorkflows.length} tuyến đã xuất bản gắn với bản đồ khác chưa kích hoạt (
+                              {Array.from(new Set(inactiveOtherMapStaffWorkflows.map((wf) => wf.mapName || wf.workflowName))).join(', ')}
+                              ).
+                            </Text>
+                          )}
                         </>
                       )}
                     </View>
@@ -1800,7 +1827,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                     <Text style={styles.sectionLabel}>
                       {isAdmin
                         ? '3 · CHẾ ĐỘ VÒNG LẶP & LỊCH CHẠY'
-                        : '3 · ĐỘ ƯU TIÊN & LỊCH CHẠY'}
+                        : '3 · LỊCH CHẠY'}
                     </Text>
 
                     {isAdmin && (
@@ -1856,30 +1883,30 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                             );
                           })}
                         </View>
+
+                        <Text style={[styles.fieldCaption, { marginTop: 12 }]}>
+                          Độ ưu tiên tuyến (Priority 0–10)
+                        </Text>
+                        <View style={styles.wrapPills}>
+                          {PATROL_PRIORITY_PRESETS.map((opt) => {
+                            const active = patrolPriority === opt.value;
+                            return (
+                              <TouchableOpacity
+                                key={opt.value}
+                                style={[styles.smallPill, active && styles.smallPillActive]}
+                                onPress={() => setPatrolPriority(opt.value)}
+                              >
+                                <Text
+                                  style={[styles.smallPillText, active && styles.smallPillTextActive]}
+                                >
+                                  {opt.label}
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </View>
                       </>
                     )}
-
-                    <Text style={[styles.fieldCaption, isAdmin ? { marginTop: 12 } : undefined]}>
-                      Độ ưu tiên tuyến (Priority 0–10)
-                    </Text>
-                    <View style={styles.wrapPills}>
-                      {PATROL_PRIORITY_PRESETS.map((opt) => {
-                        const active = patrolPriority === opt.value;
-                        return (
-                          <TouchableOpacity
-                            key={opt.value}
-                            style={[styles.smallPill, active && styles.smallPillActive]}
-                            onPress={() => setPatrolPriority(opt.value)}
-                          >
-                            <Text
-                              style={[styles.smallPillText, active && styles.smallPillTextActive]}
-                            >
-                              {opt.label}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-                    </View>
 
                     <Text style={[styles.fieldCaption, { marginTop: 14 }]}>
                       Hình thức kích hoạt (Tuần tra luôn hoặc Đặt lịch hẹn)

@@ -47,7 +47,7 @@ import { StaffHeader } from '../../components/common/StaffHeader';
 import { SwipeableOverlaySheet } from '../../components/common/SwipeableOverlaySheet';
 import { incidentApi } from '../../api/modules/incident.api';
 import { alertApi, isRestrictedIntrusion } from '../../api/modules/alert.api';
-import { RestrictedIntrusionList } from '../../components/alerts/RestrictedIntrusionList';
+import { SosNotificationTimeline } from '../../components/alerts/SosNotificationTimeline';
 import { useRestrictedIntrusions } from './useRestrictedIntrusions';
 import { deliveryApi, type DeliveryResponse } from '../../api/modules/delivery.api';
 import { dispatchApi } from '../../api/modules/dispatch.api';
@@ -100,6 +100,7 @@ import {
   selectedRunningStep,
 } from './deliveryHandoff';
 import {
+  activeRestrictedAlertShift,
   buildNormalStaffDeliveryFeed,
   DeliveryAlertTone,
   evaluateStaffSosDutyAccess,
@@ -301,6 +302,7 @@ export const AlertScreen: React.FC = () => {
   );
   const appStateRef = useRef<AppStateStatus>(appState);
 
+  const signedIn = useAuthStore((s) => Boolean(s.token));
   const currentUser = useAuthStore((s) => s.user);
   const currentServerUrl = apiClient.getBaseUrl();
   const currentAccountKey = currentUser?.accountId || currentUser?.username;
@@ -425,8 +427,8 @@ export const AlertScreen: React.FC = () => {
     () =>
       evaluateStaffSosDutyAccess({
         user: currentUser,
-        staffMe,
-        shifts,
+        staffMe: staffMe?.account.accountId === currentUser?.accountId ? staffMe : null,
+        shifts: staffMe && staffMe.account.accountId === currentUser?.accountId ? shifts : [],
         rooms,
         incidents: liveIncidents,
       }),
@@ -1658,8 +1660,16 @@ export const AlertScreen: React.FC = () => {
   }, [getRobotIdFromAlert, recordCompletedCall, refreshSingleIncident]);
 
   const alertPollingPlan = getAlertPollingPlan({ isFocused, appState });
+  const zoneShift = signedIn ? activeRestrictedAlertShift(currentUser, staffMe, rooms) : undefined;
+  const intrusionScope = zoneShift ? deliveryScopeKey + ':' + zoneShift.shiftId : '';
+  const shiftEndsAt = zoneShift?.endsAt;
+  useEffect(() => {
+    if (!shiftEndsAt) return;
+    const timer = setTimeout(() => setNowMs(Date.now()), Math.max(0, Date.parse(shiftEndsAt) - Date.now()));
+    return () => clearTimeout(timer);
+  }, [shiftEndsAt]);
   const { alerts: intrusions, error: intrusionError, refresh: refreshIntrusions, update: updateIntrusion } =
-    useRestrictedIntrusions(deliveryScopeKey, alertPollingPlan.intervalMs);
+    useRestrictedIntrusions(intrusionScope, alertPollingPlan.intervalMs);
 
   const pollAll = useCallback(async () => {
     if (alertPollingPlan.mode === 'PAUSED' || appStateRef.current !== 'active') return;
@@ -1787,13 +1797,16 @@ export const AlertScreen: React.FC = () => {
   }, [isSosDuty, isFocused, alertPollingPlan.mode, alertPollingPlan.intervalMs, pollAll]);
 
   useEffect(() => {
-    if (isSosDuty || !isFocused || appState !== 'active') return;
-    setNowMs(Date.now());
-    const timer = setInterval(() => {
-      setNowMs(Date.now());
-    }, 60_000);
-    return () => clearInterval(timer);
-  }, [isSosDuty, isFocused, appState]);
+    if (!isFocused || appState !== 'active') return;
+    let timer: ReturnType<typeof setTimeout>;
+    const updateClock = () => {
+      const now = Date.now();
+      setNowMs(now);
+      timer = setTimeout(updateClock, 60_000 - now % 60_000);
+    };
+    updateClock();
+    return () => clearTimeout(timer);
+  }, [isFocused, appState]);
 
   // Nếu tài khoản đang là nhân viên bình thường (không trực SOS), dọn sạch mọi modal SOS nếu có
   useEffect(() => {
@@ -2732,7 +2745,6 @@ export const AlertScreen: React.FC = () => {
       setNowMs(Date.now());
       const [freshAlerts] = await Promise.all([
         fetchAlerts(acct, 100),
-        refreshIntrusions(),
         syncDeliveryNotifications().catch(() => []),
         useStaffProfileStore.getState().ensureLoaded(true),
         useSosDutyStore.getState().ensureRoomsLoaded(true),
@@ -2742,7 +2754,7 @@ export const AlertScreen: React.FC = () => {
     } finally {
       setIsManualRefreshingDelivery(false);
     }
-  }, [fetchAlerts, refreshIntrusions, syncDeliveryNotifications, syncDeliveryProgressDetails]);
+  }, [fetchAlerts, syncDeliveryNotifications, syncDeliveryProgressDetails]);
 
   const handleCompleteDeliveryOrderFromNotification = useCallback(
     async (item: OrganizedDeliveryNotificationItem) => {
@@ -3059,7 +3071,7 @@ export const AlertScreen: React.FC = () => {
   const renderFacebookDeliveryRow = (
     item: OrganizedDeliveryNotificationItem,
     isFbUnread: boolean,
-    options?: { compactOnLocked?: boolean }
+    options?: { compactOnLocked?: boolean; timeLabel?: string }
   ) => {
     const palette = getDeliveryTonePalette(item.badgeTone);
     const isBusyThis = busyDeliveryAlertId === item.alertId;
@@ -3075,7 +3087,7 @@ export const AlertScreen: React.FC = () => {
     );
     const isOrderFullyDone = item.isReceived && item.isCompleted && !hasPendingClosingStep;
     const displayTitle = item.itemName || item.title;
-    const relativeTime = formatFacebookRelativeTime(item.createdAt, nowMs);
+    const relativeTime = options?.timeLabel ?? formatFacebookRelativeTime(item.createdAt, nowMs);
     const cornerBg = item.isLocked
       ? '#64748B'
       : item.iconKind === 'arrived' || isOrderFullyDone
@@ -3238,12 +3250,35 @@ export const AlertScreen: React.FC = () => {
     );
   };
 
-  const intrusionSection = isFocused && appState === 'active' ? (
-    <RestrictedIntrusionList key={deliveryScopeKey} alerts={intrusions} error={intrusionError}
-      onRefresh={refreshIntrusions} onUpdate={updateIntrusion}
-      onRead={id => markBellKeysRead(['zone:' + id])}
-      unreadIds={isSosDuty && sosFeedFilter === 'unread' ? unreadZoneIds : undefined} />
-  ) : null;
+  const renderSosNotification = (entry: SosFacebookFeedEntry, time: string) => {
+    if (entry.kind === 'DELIVERY' && entry.deliveryItem) {
+      return renderFacebookDeliveryRow(entry.deliveryItem, entry.isUnread, { timeLabel: time });
+    }
+    const isBattery = entry.kind === 'SYSTEM';
+    const Icon = isBattery ? BatteryLow : ShieldAlert;
+    const color = entry.isUnread || entry.isActiveEmergency ? (isBattery ? '#92400E' : '#B91C1C') : '#475569';
+    const backgroundColor = entry.isUnread ? (isBattery ? '#FEF3C7' : '#FEE2E2') : '#F1F5F9';
+    return (
+      <TouchableOpacity style={[styles.fbNotifRow, entry.isUnread && styles.fbNotifRowUnread]}
+        accessibilityRole="button" onPress={() => handlePressSosFeedEntry(entry)} activeOpacity={0.82}>
+        <View style={[styles.fbAvatarCircle, { backgroundColor }]}>
+          <Icon size={23} color={color} />
+        </View>
+        <View style={styles.fbRowContent}>
+          <Text style={styles.fbMessageText} numberOfLines={3}>
+            <Text style={styles.fbBoldSpan}>{entry.title}</Text>{' — '}{entry.subtitle}
+          </Text>
+          <View style={styles.fbMetaLine}>
+            {!!time && <Text style={[styles.fbTimeText, entry.isUnread && styles.fbTimeTextUnread]}>{time}</Text>}
+            <View style={[styles.fbInlineStatusPill, { backgroundColor }]}>
+              <Text style={[styles.fbInlineStatusText, { color }]}>{entry.statusLabel}</Text>
+            </View>
+          </View>
+        </View>
+        {entry.isUnread && <View style={styles.fbUnreadDot} />}
+      </TouchableOpacity>
+    );
+  };
 
   if (!isSosDuty) {
     return (
@@ -3264,7 +3299,6 @@ export const AlertScreen: React.FC = () => {
             />
           }
         >
-          {intrusionSection}
           <View style={styles.fbHeaderCard}>
             <View style={styles.fbHeaderTop}>
               <View style={styles.flexOne}>
@@ -3636,6 +3670,7 @@ export const AlertScreen: React.FC = () => {
               refreshing={isManualRefreshingDelivery}
               onRefresh={() => {
                 void refreshNormalDeliveryFeed();
+                if (intrusionScope) void refreshIntrusions();
                 void fetchIncidents();
               }}
               tintColor="#0866FF"
@@ -3712,144 +3747,26 @@ export const AlertScreen: React.FC = () => {
             </ScrollView>
           </View>
 
-          {(sosFeedFilter === 'all' || sosFeedFilter === 'unread') && intrusionSection}
-          {sosUnifiedFeed.newEntries.length > 0 && (
-            <View style={styles.fbFeedGroup}>
-              <Text style={styles.fbSectionHeading}>Mới</Text>
-              <View style={styles.fbGroupSurface}>
-                {sosUnifiedFeed.newEntries.map((entry) =>
-                  entry.kind === 'DELIVERY' && entry.deliveryItem ? (
-                    renderFacebookDeliveryRow(entry.deliveryItem, true)
-                  ) : (
-                    <TouchableOpacity
-                      key={entry.id}
-                      style={[styles.fbNotifRow, styles.fbNotifRowUnread]}
-                      onPress={() => handlePressSosFeedEntry(entry)}
-                      activeOpacity={0.82}
-                    >
-                      <View style={styles.fbAvatarWrap}>
-                        <View
-                          style={[
-                            styles.fbAvatarCircle,
-                            {
-                              backgroundColor:
-                                entry.sosSubKind === 'FALL' || entry.sosSubKind === 'BUTTON_SOS'
-                                  ? '#FEE2E2'
-                                  : '#FEF3C7',
-                            },
-                          ]}
-                        >
-                          {entry.kind === 'SYSTEM' ? <BatteryLow size={23} color="#B45309" /> : <ShieldAlert
-                            size={23}
-                            color={
-                              entry.sosSubKind === 'FALL' || entry.sosSubKind === 'BUTTON_SOS'
-                                ? '#DC2626'
-                                : '#D97706'
-                            }
-                          />}
-                        </View>
-                        {entry.kind !== 'SYSTEM' && (
-                          <View style={[styles.fbCornerBadge, { backgroundColor: '#DC2626' }]}>
-                            <ShieldAlert size={11} color="#FFFFFF" />
-                          </View>
-                        )}
-                      </View>
-                      <View style={styles.fbRowContent}>
-                        <Text style={styles.fbMessageText} numberOfLines={3}>
-                          <Text style={styles.fbBoldSpan}>{entry.title}</Text>
-                          {' — '}
-                          {entry.subtitle}
-                        </Text>
-                        <View style={styles.fbMetaLine}>
-                          <Text style={[styles.fbTimeText, styles.fbTimeTextUnread]}>
-                            {entry.relativeTime}
-                          </Text>
-                          <View style={[styles.fbInlineStatusPill, { backgroundColor: entry.kind === 'SYSTEM' ? '#FEF3C7' : '#FEE2E2' }]}>
-                            <Text style={[styles.fbInlineStatusText, { color: entry.kind === 'SYSTEM' ? '#92400E' : '#B91C1C' }]}>
-                              {entry.statusLabel}
-                            </Text>
-                          </View>
-                          <Text style={styles.fbJumpSosHint}>
-                            {entry.kind === 'SYSTEM' ? '· Xem cảnh báo pin' : '· Chạm để xử lý SOS →'}
-                          </Text>
-                        </View>
-                      </View>
-                      <View style={styles.fbUnreadDot} />
-                    </TouchableOpacity>
-                  )
-                )}
-              </View>
-            </View>
-          )}
-
-          {sosUnifiedFeed.earlierEntries.length > 0 && (
-            <View style={styles.fbFeedGroup}>
-              {sosUnifiedFeed.newEntries.length > 0 && (
-                <Text style={styles.fbSectionHeading}>Trước đó</Text>
-              )}
-              <View style={styles.fbGroupSurface}>
-                {sosUnifiedFeed.earlierEntries.map((entry) =>
-                  entry.kind === 'DELIVERY' && entry.deliveryItem ? (
-                    renderFacebookDeliveryRow(entry.deliveryItem, false)
-                  ) : (
-                    <TouchableOpacity
-                      key={entry.id}
-                      style={styles.fbNotifRow}
-                      onPress={() => handlePressSosFeedEntry(entry)}
-                      activeOpacity={0.82}
-                    >
-                      <View style={styles.fbAvatarWrap}>
-                        <View style={[styles.fbAvatarCircle, { backgroundColor: '#F1F5F9' }]}>
-                          {entry.kind === 'SYSTEM'
-                            ? <BatteryLow size={22} color="#B45309" />
-                            : <ShieldAlert size={22} color="#64748B" />}
-                        </View>
-                        {entry.kind !== 'SYSTEM' && <View
-                          style={[
-                            styles.fbCornerBadge,
-                            {
-                              backgroundColor: entry.isActiveEmergency ? '#DC2626' : '#64748B',
-                            },
-                          ]}
-                        >
-                          <ShieldAlert size={11} color="#FFFFFF" />
-                        </View>}
-                      </View>
-                      <View style={styles.fbRowContent}>
-                        <Text style={styles.fbMessageText} numberOfLines={3}>
-                          <Text style={styles.fbBoldSpan}>{entry.title}</Text>
-                          {' — '}
-                          {entry.subtitle}
-                        </Text>
-                        <View style={styles.fbMetaLine}>
-                          <Text style={styles.fbTimeText}>{entry.relativeTime}</Text>
-                          <View style={[styles.fbInlineStatusPill, { backgroundColor: '#F1F5F9' }]}>
-                            <Text style={[styles.fbInlineStatusText, { color: '#475569' }]}>
-                              {entry.statusLabel}
-                            </Text>
-                          </View>
-                        </View>
-                      </View>
-                    </TouchableOpacity>
-                  )
-                )}
-              </View>
-            </View>
-          )}
-
-          {sosUnifiedFeed.newEntries.length === 0 &&
-            sosUnifiedFeed.earlierEntries.length === 0 &&
-            !(sosFeedFilter === 'all' && intrusions.length || sosFeedFilter === 'unread' && unreadZoneIds.size) && (
-              <View style={styles.emptyContainer}>
-                <View style={styles.emptyIconCircle}>
-                  <Bell size={34} color="#0866FF" />
+          {isFocused && appState === 'active' && (
+            <SosNotificationTimeline
+              key={intrusionScope + ':' + sosFeedFilter}
+              feed={sosUnifiedFeed}
+              nowMs={nowMs}
+              renderEntry={renderSosNotification}
+              alerts={sosFeedFilter === 'all' || sosFeedFilter === 'unread' ? intrusions : []}
+              error={sosFeedFilter === 'all' || sosFeedFilter === 'unread' ? intrusionError : undefined}
+              onRefresh={refreshIntrusions}
+              onUpdate={updateIntrusion}
+              onRead={id => markBellKeysRead(['zone:' + id])}
+              unreadIds={sosFeedFilter === 'unread' ? unreadZoneIds : undefined}
+              emptyState={
+                <View style={styles.emptyContainer}>
+                  <View style={styles.emptyIconCircle}><Bell size={34} color="#0866FF" /></View>
+                  <Text style={styles.emptyTitle}>{sosFeedFilter === 'unread' ? 'Đã đọc hết thông báo' : 'Chưa có thông báo'}</Text>
                 </View>
-                <Text style={styles.emptyTitle}>Chưa có thông báo mới</Text>
-                <Text style={styles.emptySubtitle}>
-                  Mọi thông báo giao nhận hàng và cảnh báo SOS khẩn cấp sẽ hiển thị tại đây.
-                </Text>
-              </View>
-            )}
+              }
+            />
+          )}
         </ScrollView>
       ) : (
         <ScrollView
@@ -6295,11 +6212,6 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: '600',
     color: '#65676B',
-  },
-  fbJumpSosHint: {
-    fontSize: 11.5,
-    fontWeight: '700',
-    color: '#0866FF',
   },
   fbStaleStrip: {
     flexDirection: 'row',

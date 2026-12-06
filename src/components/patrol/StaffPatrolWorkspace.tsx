@@ -1184,7 +1184,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
       checkpoints,
       repeatCount,
       maxSpeedMps,
-      priority: patrolPriority,
+      priority: isAdmin ? patrolPriority : undefined,
       timing,
       startsAtIso: parsePatrolStart(startDate.trim() + ' ' + startTime.trim()),
       intervalSec: parsedMinutes * 60,
@@ -1257,7 +1257,6 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
               adminFlow: selectedStaffFlow,
               mapId: draft.mapId,
               robotId: draft.robotId,
-              priority: draft.priority,
               timing: draft.timing,
               startsAtIso: draft.startsAtIso,
               intervalSec: draft.intervalSec,
@@ -1303,7 +1302,6 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
               adminFlow: selectedStaffFlow!,
               mapId: draft.mapId,
               robotId: draft.robotId,
-              priority: draft.priority,
               timing: draft.timing,
               startsAtIso: draft.startsAtIso,
               intervalSec: draft.intervalSec,
@@ -2333,6 +2331,19 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
                         <Text style={styles.choicePillText}>Xem tuyến ở {map.mapName}</Text>
                       </TouchableOpacity>
                     ))}
+                    {otherMapAdminWorkflows.some((wf) => wf.mapStatus !== 'ACTIVE') && (
+                      <Text style={styles.cardHint}>
+                        Có tuyến đã xuất bản gắn với bản đồ khác chưa kích hoạt:{' '}
+                        {Array.from(
+                          new Set(
+                            otherMapAdminWorkflows
+                              .filter((wf) => wf.mapStatus !== 'ACTIVE')
+                              .map((wf) => wf.mapName || wf.workflowName)
+                          )
+                        ).join(', ')}
+                        .
+                      </Text>
+                    )}
                   </View>
                 ) : (
                   <View style={styles.flowListStack}>
@@ -2441,53 +2452,33 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
                 )}
               </View>
 
-              {/* Bước 2 (Staff): Robot & Độ ưu tiên */}
               <View style={styles.card}>
-                <Text style={styles.cardTitle}>Robot và mức ưu tiên</Text>
-
-                <Text style={styles.sectionLabel}>ROBOT THỰC HIỆN</Text>
-                    {dispatchRobots.length === 0 && (
-                      <Text style={styles.cardHint}>Bạn chưa được cấp robot tuần tra.</Text>
-                    )}
-                    <View style={styles.wrapRow}>
-                      {dispatchRobots.map((r) => {
-                        const selected = r.robotId === selectedDispatchRobot?.robotId;
-                        return (
-                          <TouchableOpacity
-                            key={r.robotId}
-                            style={[styles.choicePill, selected && styles.choicePillSelected]}
-                            onPress={() => setSelectedRobotId(r.robotId)}
-                          >
-                            <Text
-                              style={[styles.choicePillText, selected && styles.choicePillTextSelected]}
-                            >
-                              🤖{' '}
-                              {userMessage(
-                                r.robotName && r.robotName !== 'string' ? r.robotName : r.robotCode,
-                                'Robot'
-                              )}{' '}
-                              · {formatRobotStatusLabel(r).label}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-                    </View>
-
-                <View style={styles.rowBetween}>
-                  <Text style={styles.cardHint}>Ưu tiên từ 0 đến 10</Text>
-                  <View style={styles.rowCenter}>
-                    <TouchableOpacity style={styles.priorityButton} disabled={patrolPriority === 0}
-                      accessibilityRole="button" accessibilityLabel="Giảm mức ưu tiên"
-                      onPress={() => setPatrolPriority((value) => Math.max(0, value - 1))}>
-                      <Text style={styles.choicePillText}>−</Text>
-                    </TouchableOpacity>
-                    <Text accessibilityLiveRegion="polite" style={styles.priorityValue}>{patrolPriority}</Text>
-                    <TouchableOpacity style={styles.priorityButton} disabled={patrolPriority === 10}
-                      accessibilityRole="button" accessibilityLabel="Tăng mức ưu tiên"
-                      onPress={() => setPatrolPriority((value) => Math.min(10, value + 1))}>
-                      <Text style={styles.choicePillText}>+</Text>
-                    </TouchableOpacity>
-                  </View>
+                <Text style={styles.cardTitle}>Robot thực hiện</Text>
+                {dispatchRobots.length === 0 && (
+                  <Text style={styles.cardHint}>Bạn chưa được cấp robot tuần tra.</Text>
+                )}
+                <View style={styles.wrapRow}>
+                  {dispatchRobots.map((r) => {
+                    const selected = r.robotId === selectedDispatchRobot?.robotId;
+                    return (
+                      <TouchableOpacity
+                        key={r.robotId}
+                        style={[styles.choicePill, selected && styles.choicePillSelected]}
+                        onPress={() => setSelectedRobotId(r.robotId)}
+                      >
+                        <Text
+                          style={[styles.choicePillText, selected && styles.choicePillTextSelected]}
+                        >
+                          🤖{' '}
+                          {userMessage(
+                            r.robotName && r.robotName !== 'string' ? r.robotName : r.robotCode,
+                            'Robot'
+                          )}{' '}
+                          · {formatRobotStatusLabel(r).label}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
                 </View>
               </View>
             </>
@@ -4003,15 +3994,6 @@ const styles = StyleSheet.create({
   dateFields: { flexDirection: 'row', gap: 12 },
   dateField: { flex: 1.2, gap: 6 },
   timeField: { flex: 1, gap: 6 },
-  priorityButton: {
-    width: 44,
-    height: 44,
-    borderRadius: BorderRadius.md,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: '#F1F5F9',
-  },
-  priorityValue: { minWidth: 26, textAlign: 'center', fontWeight: '700', color: Colors.textPrimary },
   stepCounterBadge: {
     backgroundColor: Colors.primaryLight,
     paddingHorizontal: 10,

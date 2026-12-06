@@ -717,6 +717,7 @@ export interface LockedAdminPatrolFlowSpec {
   mapId?: string | null;
   checkpointCount: number;
   lockedRounds: number;
+  lockedPriority?: number | null;
   repeatCountSetting?: number;
   lockedSpeedMps: number;
   acceptsCheckpointsInput?: boolean;
@@ -729,6 +730,15 @@ export interface LockedAdminPatrolFlowSpec {
   }>;
 }
 
+// Older published routes have no priority. Keep the existing app default for those routes.
+export function staffPatrolPriority(publishedPriority?: number | null): number {
+  const value = publishedPriority ?? 5;
+  if (!Number.isInteger(value) || value < 0 || value > 10) {
+    throw new Error('Mức ưu tiên của tuyến chưa hợp lệ. Vui lòng liên hệ quản trị viên.');
+  }
+  return value;
+}
+
 /**
  * Kiểm tra điều kiện khi Nhân viên (STAFF) chọn một Workflow tuần tra có sẵn của Admin
  * để chạy ngay (`NOW`) hoặc đặt lịch hẹn (`ONCE` / `INTERVAL` / `CRON`).
@@ -738,7 +748,6 @@ export function validateStaffAdminFlowSelection(params: {
   adminFlow: LockedAdminPatrolFlowSpec | null | undefined;
   mapId: string;
   robotId: string;
-  priority?: number;
   timing: PatrolTimingMode;
   startsAtIso: string;
   intervalSec: number;
@@ -752,7 +761,6 @@ export function validateStaffAdminFlowSelection(params: {
     adminFlow,
     mapId,
     robotId,
-    priority,
     timing,
     startsAtIso,
     intervalSec,
@@ -778,13 +786,6 @@ export function validateStaffAdminFlowSelection(params: {
   const selectedRobot = (robots || []).find((r) => r.robotId === robotId);
   if (!selectedRobot) {
     errors.push('Chọn một robot được cấp quyền tuần tra.');
-  }
-
-  if (priority !== undefined) {
-    const prio = Number(priority);
-    if (!Number.isInteger(prio) || prio < 0 || prio > 10) {
-      errors.push('Mức độ ưu tiên tuần tra (priority) phải là số nguyên từ 0 đến 10.');
-    }
   }
 
   if (timing !== 'NOW') {
@@ -924,12 +925,13 @@ export function prepareAdminFlowPatrolAttempt(params: {
     160
   );
   const createdAt = new Date(nowMs).toISOString();
-  const normalizedPriority =
-    priority !== undefined && Number.isFinite(Number(priority))
-      ? Math.max(0, Math.min(10, Math.round(Number(priority))))
-      : 5;
-
   const isStaff = String(actorRole || '').toUpperCase().replace(/^ROLE_/, '') !== 'ADMIN';
+  const normalizedPriority = isStaff
+    ? staffPatrolPriority(adminFlow.lockedPriority)
+    : priority !== undefined && Number.isFinite(Number(priority))
+    ? Math.max(0, Math.min(10, Math.round(Number(priority))))
+    : 5;
+
   const runImmediately = isStaff && timing === 'NOW';
   const scheduleType = runImmediately ? 'ONCE' : timing;
   const inputs = lockedPatrolInputs(adminFlow, resolvedMapId, scheduleType !== 'NOW');

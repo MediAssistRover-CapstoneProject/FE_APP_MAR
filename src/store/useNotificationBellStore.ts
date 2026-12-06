@@ -82,7 +82,10 @@ export const useNotificationBellStore = create<NotificationBellStoreState>((set,
       return;
     }
 
-    set({ scopeKey: normalizedScope });
+    if (get().scopeKey !== normalizedScope) {
+      set({ scopeKey: normalizedScope, hydratedScopeKey: '', candidateIds: [],
+        bellSeenKeys: [], readKeys: [], unseenBellCount: 0 });
+    }
     const [persistedSeen, persistedRead] = await Promise.all([
       loadBellSeenNotificationKeys(normalizedScope),
       loadReadNotificationKeys(normalizedScope),
@@ -246,7 +249,7 @@ export const useNotificationBellStore = create<NotificationBellStoreState>((set,
 }));
 
 useAuthStore.subscribe((state, prevState) => {
-  if (!state.token && prevState.token) {
+  if ((!state.token && prevState.token) || state.user?.accountId !== prevState.user?.accountId) {
     useNotificationBellStore.getState().reset();
   }
 });

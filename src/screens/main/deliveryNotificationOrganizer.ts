@@ -265,7 +265,7 @@ function dayDiffFromParts(
   return Math.round((todayUtcDay - targetUtcDay) / 86_400_000);
 }
 
-function buildDayLabels(
+export function buildDayLabels(
   parts: CalendarDateParts | null,
   todayParts: CalendarDateParts
 ): {

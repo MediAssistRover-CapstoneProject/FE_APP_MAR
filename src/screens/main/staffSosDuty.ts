@@ -229,6 +229,22 @@ export function evaluateStaffSosDutyAccess(params: {
   return { isSosDuty: false, reason: 'NORMAL_STAFF' };
 }
 
+/** The restricted-alert API checks the current checked-in SOS responder and their maps. */
+export function activeRestrictedAlertShift(
+  user: UserProfileResponse | null,
+  staffMe: StaffMeResponse | null,
+  rooms: RoomDto[],
+  now = Date.now()
+): ShiftResponse | undefined {
+  if (!user?.accountId || user.role?.replace(/^ROLE_/, '') !== 'STAFF' ||
+    staffMe?.account?.accountId !== user.accountId || !staffMe.staffProfile?.active) return;
+  return staffMe.activeShifts?.find(shift =>
+    shift.status === 'ACTIVE' && !!shift.checkedInAt && !shift.checkedOutAt &&
+    Date.parse(shift.startsAt) <= now && now < Date.parse(shift.endsAt) &&
+    rooms.some(room => room.roomId === shift.roomId && isSosMonitoringRoom(room))
+  );
+}
+
 export function canStaffSosRequestChargerReturn(
   { user, staffMe, shifts, rooms }: Omit<
     Parameters<typeof evaluateStaffSosDutyAccess>[0], 'incidents' | 'staffMe'

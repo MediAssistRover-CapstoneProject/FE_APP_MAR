@@ -82,10 +82,9 @@ export const useStaffProfileStore = create<StaffProfileCacheState>((set, get) =>
 
   applyStaffMeUpdate: (staffMe, faceStatus) => {
     const scope = currentScopeKey();
-    if (!useAuthStore.getState().token) return;
-    if (staffMe?.account) {
-      useAuthStore.setState({ user: staffMe.account });
-    }
+    const { user, token } = useAuthStore.getState();
+    if (!token || !user?.accountId || staffMe.account?.accountId !== user.accountId) return;
+    useAuthStore.setState({ user: staffMe.account });
     const nextFaceStatus =
       faceStatus !== undefined ? faceStatus : get().scopeKey === scope ? get().faceStatus : null;
     const syncedStaffMe = mergeFaceStatusIntoStaffMe(staffMe, nextFaceStatus) || staffMe;

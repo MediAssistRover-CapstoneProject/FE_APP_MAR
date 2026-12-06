@@ -39,6 +39,10 @@ test('Staff sees server-published bindings even before facility names or map coo
   const flows = patrolHelper.buildAdminPatrolFlowCatalog(params);
   assert.deepEqual(flows.map(f => f.flowId), ['route:approved']);
   assert.equal(flows[0].checkpointCount, 2);
+  const [prioritized] = patrolHelper.buildAdminPatrolFlowCatalog({ ...params,
+    savedRoutes: [{ ...params.savedRoutes[0], priority: 0 }] });
+  assert.equal(prioritized.lockedPriority, 0);
+  assert.equal(patrolHelper.publishedWorkflowPriority({ defaultInputsJson: { priority: 8 } }), 8);
   assert.deepEqual(flows[0].stopLabels, ['Điểm dừng chưa có tên', 'Nhóm điểm chưa có tên']);
   assert.deepEqual(flows[0].fixedCheckpoints, []);
   assert.deepEqual(flows[0].savedInputs, inputs);
@@ -53,7 +57,7 @@ test('Staff sees server-published bindings even before facility names or map coo
 test('Staff rechecks the exact approved route and robot when creating, activating and retrying', async () => {
   const workflowId = '79b00965-df7f-4e10-b5c6-ebe7ebe3f72e';
   const inputs = { map_id: 'map-a', checkpoints: [{ endpoint_id: 'one' }, { endpoint_id: 'two' }] };
-  const body = { workflowId, robotId: 'robot-a', scheduleCode: 'once', inputTemplateJson: inputs };
+  const body = { workflowId, robotId: 'robot-a', scheduleCode: 'once', inputTemplateJson: inputs, priority: 5 };
   const attempt = { kind: 'schedule', key: 'once', code: 'once', workflowId, flowId: 'route:a', body };
   let routes = [{ routeId: 'a', workflowId, inputs: { checkpoints: inputs.checkpoints, map_id: 'map-a' } }];
   let grants = ['robot-a'];
@@ -74,7 +78,11 @@ test('Staff rechecks the exact approved route and robot when creating, activatin
   await assert.rejects(verifyStaffPatrolAttempt(attempt, 'staff-b', 'map-a'));
   await assert.rejects(verifyStaffPatrolAttempt(attempt, 'staff-a', 'map-b'));
   await assert.rejects(check({ ...body, robotId: 'robot-b' }));
+  await assert.rejects(check({ ...body, priority: 0 }));
   const originals = routes;
+  routes = [{ ...originals[0], priority: 8 }];
+  await assert.rejects(check(), /ưu tiên/);
+  await verifyStaffPatrolAttempt({ ...attempt, body: { ...body, priority: 8 } }, 'staff-a', 'map-a');
   routes = [{ ...originals[0], routeId: 'b' }];
   await assert.rejects(check());
   routes = [{ ...originals[0], inputs: { ...inputs, checkpoints: [...inputs.checkpoints].reverse() } }];
@@ -1344,7 +1352,7 @@ test('8. Staff chỉ chọn workflow tuần tra của Admin (patrol_definition &
   assert.equal(Date.parse(fixedNowAttempt.body.endsAt) - Date.parse(fixedNowAttempt.body.startsAt), 300_000);
   assert.equal(fixedNowAttempt.body.robotId, '0e3f1083-2546-4f45-8004-5eda5cb75a6f');
   assert.deepEqual(fixedNowAttempt.body.inputTemplateJson, {});
-  assert.equal(fixedNowAttempt.body.priority, 7);
+  assert.equal(fixedNowAttempt.body.priority, 5); // No published priority on this legacy workflow.
 
   // Staff đặt lịch workflow cố định kèm robot được cấp quyền.
   const fixedStaffSchedule = scheduleHelper.prepareAdminFlowPatrolAttempt({
@@ -1398,15 +1406,22 @@ test('Staff hẹn các kiểu lịch trên tuyến đã xuất bản bằng robo
     repeatCountSetting: 0,
     lockedRounds: 1,
     lockedSpeedMps: 0.25,
+    lockedPriority: 0,
     fixedCheckpoints: [{ targetMode: 'ENDPOINT', endpointId: 'door', primaryEndpointId: 'door' }],
   };
   const base = {
     adminFlow: flow, mapId: flow.mapId, maps: [SAMPLE_MAP], robots: [{ robotId: 'robot-a' }], robotId: 'robot-a',
-    actorRole: 'STAFF', priority: 0, startsAtIso: '2030-01-31T22:30:00.000Z',
+    actorRole: 'STAFF', priority: 9, startsAtIso: '2030-01-31T22:30:00.000Z',
     intervalSec: 300, cronExpression: scheduleHelper.dailyPatrolCron('06:45'),
     timezone: 'Asia/Ho_Chi_Minh', nowMs: Date.UTC(2026, 0, 1),
   };
   for (const timing of ['NOW', 'ONCE', 'INTERVAL', 'CRON']) {
+    for (const published of [0, 8, 10, undefined]) {
+      const attempt = scheduleHelper.prepareAdminFlowPatrolAttempt({
+        ...base, timing, adminFlow: { ...flow, lockedPriority: published },
+      });
+      assert.equal(attempt.body.priority, published ?? 5);
+    }
     assert.ok(scheduleHelper.validateStaffAdminFlowSelection({ ...base, robots: [], timing })
       .some(error => error.includes('cấp quyền')));
   }
@@ -1507,4 +1522,150 @@ test('Hai tuyến Admin cùng workflow giữ đúng inputs và chạy bằng API
   });
   assert.equal(schedule.kind, 'schedule');
   assert.deepEqual(calls, ['create', 'activate']);
+});
+
+test('WF_PATROL_V2 patrol_definition có endpointId đi kèm endpointGroupId vẫn hiện cho Staff và Admin', () => {
+  const workflowId = '8b1d45a6-1a64-480b-9b7a-3d21b0c9f112';
+  const catalog = patrolHelper.buildStaffPatrolCheckpointCatalog({
+    activeMap: SAMPLE_MAP,
+    endpoints: SAMPLE_ENDPOINTS.map((e) => ({ ...e, accessible: true })),
+    rooms: SAMPLE_ROOMS,
+    endpointGroups: [
+      {
+        endpointGroupId: 'grp-xray',
+        mapId: SAMPLE_MAP.mapId,
+        groupCode: 'GRP_XRAY',
+        groupName: 'Nhóm X-Quang',
+        roomId: 'room-xray',
+        active: true,
+      },
+    ],
+    groupMembers: [
+      {
+        endpointGroupId: 'grp-xray',
+        mapId: SAMPLE_MAP.mapId,
+        endpointId: 'ep-xray-1',
+        sequenceNo: 1,
+        active: true,
+      },
+      {
+        endpointGroupId: 'grp-xray',
+        mapId: SAMPLE_MAP.mapId,
+        endpointId: 'ep-xray-2',
+        sequenceNo: 2,
+        active: true,
+      },
+    ],
+  });
+
+  const v2Summary = {
+    workflowId,
+    workflowCode: 'WF_PATROL_V2_ABC123',
+    workflowName: 'Tuần tra V2 nhóm phòng',
+    serviceType: 'PATROL',
+    status: 'PUBLISHED',
+  };
+  const v2Detail = {
+    workflow: {
+      ...v2Summary,
+      status: 'PUBLISHED',
+      acceptsNewJobs: true,
+      defaultInputsJson: { map_id: SAMPLE_MAP.mapId, patrol_repeat_count: 2 },
+      inputUiJson: {
+        patrol_definition: {
+          name: 'Tuần tra V2 nhóm phòng',
+          mapId: SAMPLE_MAP.mapId,
+          repeatCount: 2,
+          maxSpeedMps: 0.25,
+          // BE PatrolWorkflowService.Checkpoint luôn gửi @NotNull endpointId cùng endpointGroupId
+          checkpoints: [
+            { endpointId: 'ep-er', sensingType: 'PATROL_FALL', endpointGroupId: null },
+            { endpointId: 'ep-xray-1', sensingType: 'PATROL_FALL', endpointGroupId: 'grp-xray' },
+          ],
+        },
+        patrol_group_exhaustion: 'SKIP_CHECKPOINT',
+      },
+    },
+    steps: [
+      {
+        stepId: 's-grp-move',
+        stepTypeCode: 'MOVE',
+        stepCode: 'GROUP_2_MOVE',
+        sequenceNo: 5,
+        enabled: true,
+        paramsJson: { mode: 'PATROL', max_speed_mps: 0.25 },
+        inputMappingJson: { map_id: SAMPLE_MAP.mapId, endpoint_id: { $ref: '/outputs/GROUP_2_SELECT/data/endpoint_id' } },
+      },
+    ],
+  };
+
+  // Staff với danh mục đầy đủ -> resolve đúng điểm đơn + ENDPOINT_GROUP
+  const staffFlows = patrolHelper.buildAdminPatrolFlowCatalog({
+    activeMap: SAMPLE_MAP,
+    publishedWorkflows: [v2Summary],
+    workflowDetailsById: { [workflowId]: v2Detail },
+    checkpointCatalog: catalog,
+    endpoints: SAMPLE_ENDPOINTS,
+    staffView: true,
+  });
+  assert.equal(staffFlows.length, 1);
+  assert.equal(staffFlows[0].flowId, `workflow:${workflowId}`);
+  assert.deepEqual(
+    staffFlows[0].fixedCheckpoints.map((cp) => [cp.targetMode, cp.endpointGroupId || cp.endpointId]),
+    [['ENDPOINT', 'ep-er'], ['ENDPOINT_GROUP', 'grp-xray']]
+  );
+
+  // Staff khi danh mục phòng/nhóm chưa kịp tải -> vẫn hiện tuyến để chọn chạy
+  const preloadedStaffFlows = patrolHelper.buildAdminPatrolFlowCatalog({
+    activeMap: SAMPLE_MAP,
+    publishedWorkflows: [v2Summary],
+    workflowDetailsById: { [workflowId]: v2Detail },
+    checkpointCatalog: [],
+    endpoints: [],
+    staffView: true,
+  });
+  assert.equal(preloadedStaffFlows.length, 1);
+  assert.deepEqual(preloadedStaffFlows[0].stopLabels, ['Điểm dừng chưa có tên', 'Nhóm điểm chưa có tên']);
+
+  // Admin view cũng hiện tuyến V2
+  const adminFlows = patrolHelper.buildAdminPatrolFlowCatalog({
+    activeMap: SAMPLE_MAP,
+    publishedWorkflows: [v2Summary],
+    workflowDetailsById: { [workflowId]: v2Detail },
+    checkpointCatalog: catalog,
+    endpoints: SAMPLE_ENDPOINTS,
+    staffView: false,
+  });
+  assert.equal(adminFlows.length, 1);
+});
+
+test('extractAdminPatrolWorkflowMapId hỗ trợ đủ patrol_definition, defaultInputsJson và MOVE inputMappingJson', () => {
+  assert.equal(
+    patrolHelper.extractAdminPatrolWorkflowMapId({
+      workflow: { inputUiJson: { patrol_definition: { map_id: 'map-snake' } } },
+      steps: [],
+    }),
+    'map-snake'
+  );
+  assert.equal(
+    patrolHelper.extractAdminPatrolWorkflowMapId({
+      workflow: { defaultInputsJson: { mapId: 'map-camel' } },
+      steps: [],
+    }),
+    'map-camel'
+  );
+  assert.equal(
+    patrolHelper.extractAdminPatrolWorkflowMapId({
+      workflow: {},
+      steps: [
+        {
+          stepTypeCode: 'MOVE',
+          enabled: true,
+          paramsJson: { mode: 'PATROL' },
+          inputMappingJson: { map_id: 'map-mapping' },
+        },
+      ],
+    }),
+    'map-mapping'
+  );
 });

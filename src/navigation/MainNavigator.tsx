@@ -154,7 +154,12 @@ export function MainNavigator() {
   }, [token, user?.accountId]);
 
   const sosDuty = useMemo(
-    () => evaluateStaffSosDutyAccess({ user, staffMe, shifts, rooms }),
+    () => evaluateStaffSosDutyAccess({
+      user,
+      staffMe: staffMe?.account.accountId === user?.accountId ? staffMe : null,
+      shifts: staffMe && staffMe.account.accountId === user?.accountId ? shifts : [],
+      rooms,
+    }),
     [user, staffMe, shifts, rooms]
   );
 
@@ -162,6 +167,7 @@ export function MainNavigator() {
     <>
       <DeliveryNotificationMonitor />
       <Tab.Navigator
+        key={user?.accountId}
         detachInactiveScreens={false}
         tabBar={(props) => <ModernPillTabBar {...props} />}
         screenOptions={{

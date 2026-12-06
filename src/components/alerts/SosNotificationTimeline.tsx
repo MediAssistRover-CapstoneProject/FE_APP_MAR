@@ -1,13 +1,18 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { ChevronDown, ChevronUp, ShieldAlert, Video } from 'lucide-react-native';
 import { alertApi, isRestrictedIntrusion } from '../../api/modules/alert.api';
 import { mediaSessionApi } from '../../api/modules/mediaSession.api';
 import type { AlertResponse } from '../../api/types';
 import { userMessage } from '../../api/userMessage';
+import { groupSosNotificationsByDay, type SosFacebookFeedEntry, type buildSosUnifiedFacebookFeed } from '../../screens/main/facebookNotificationFeed';
 import { MediaCallModal } from '../media/MediaCallModal';
 
 type Props = {
+  feed: Pick<ReturnType<typeof buildSosUnifiedFacebookFeed>, 'newEntries' | 'earlierEntries'>;
+  nowMs: number;
+  renderEntry: (entry: SosFacebookFeedEntry, time: string) => React.ReactNode;
+  emptyState: React.ReactNode;
   alerts: AlertResponse[];
   error?: string;
   onRefresh: () => Promise<void>;
@@ -133,48 +138,59 @@ function Review({ alert, onUpdate, onRefresh, onFinish }: Pick<Props, 'onUpdate'
   );
 }
 
-export function RestrictedIntrusionList({ alerts, error, onRefresh, onUpdate, onRead, unreadIds }: Props) {
+export function SosNotificationTimeline({
+  feed, nowMs, renderEntry, emptyState, alerts, error, onRefresh, onUpdate, onRead, unreadIds,
+}: Props) {
   const [selected, setSelected] = useState<string | null>(null);
   const [feedback, setFeedback] = useState('');
-  const visible = unreadIds ? alerts.filter(a => a.alertId === selected || unreadIds.has(a.alertId)) : alerts;
-  if (!visible.length && !error && !feedback) return null;
-  return (
-    <View style={s.card}>
-      <View style={s.heading}><ShieldAlert size={19} color="#97500B" /><Text style={s.title}>Cảnh báo vùng cấm</Text></View>
-      {!!error && <TouchableOpacity accessibilityRole="button" onPress={() => void onRefresh()}><Text style={s.error}>{error} Thử lại</Text></TouchableOpacity>}
-      {!!feedback && <Text accessibilityLiveRegion="polite" style={s.link}>{feedback}</Text>}
-      {visible.map(alert => {
-        const expanded = selected === alert.alertId;
-        const Chevron = expanded ? ChevronUp : ChevronDown;
-        const time = new Date(alert.dataJson?.detected_at || alert.createdAt || '');
-        return <View key={alert.alertId} style={s.item}>
-          <TouchableOpacity accessibilityRole="button" accessibilityState={{ expanded }} style={s.row}
-            onPress={() => {
-              setFeedback('');
-              setSelected(expanded ? null : alert.alertId);
-              if (!expanded) onRead(alert.alertId);
-            }}>
-            <View style={s.flex}>
-              <Text style={s.zone}>{userMessage(alert.dataJson?.zone_name, 'Phát hiện người trong vùng cấm')}</Text>
-              <Text style={s.meta}>{alert.status === 'OPEN' ? 'Mới' : 'Đang xử lý'}
-                {Number.isFinite(time.getTime()) ? ' · ' + time.toLocaleString('vi-VN', {
-                  hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit',
-                }) : ''}</Text>
-            </View>
-            <Chevron size={17} color="#597081" />
-          </TouchableOpacity>
-          {expanded && <Review alert={alert} onUpdate={onUpdate} onRefresh={onRefresh} onFinish={setFeedback} />}
-        </View>;
-      })}
-    </View>
-  );
+  const days = useMemo(() => {
+    // Keep an open review mounted when opening it also marks the alert as read.
+    const visible = unreadIds ? alerts.filter(a => a.alertId === selected || unreadIds.has(a.alertId)) : alerts;
+    return groupSosNotificationsByDay(feed, visible, nowMs);
+  }, [feed, alerts, unreadIds, selected, nowMs]);
+  return <>
+    {!!error && <TouchableOpacity accessibilityRole="button" onPress={() => void onRefresh()}><Text style={s.error}>{error} Thử lại</Text></TouchableOpacity>}
+    {!!feedback && <Text accessibilityLiveRegion="polite" style={s.link}>{feedback}</Text>}
+    {days.map(day => (
+      <View key={day.key} style={s.day}>
+        <Text accessibilityRole="header" style={s.dayHeading}>{day.label}</Text>
+        <View style={s.card}>
+          {day.rows.map(({ entry, time }) => {
+            if (entry.kind !== 'ZONE') return <React.Fragment key={entry.id}>{renderEntry(entry, time)}</React.Fragment>;
+            const { alert } = entry;
+            const expanded = selected === alert.alertId;
+            const Chevron = expanded ? ChevronUp : ChevronDown;
+            return (
+              <View key={entry.id} style={s.item}>
+                <TouchableOpacity accessibilityRole="button" accessibilityState={{ expanded }} style={s.row}
+                  onPress={() => {
+                    setFeedback('');
+                    setSelected(expanded ? null : alert.alertId);
+                    if (!expanded) onRead(alert.alertId);
+                  }}>
+                  <ShieldAlert size={20} color="#97500B" />
+                  <View style={s.flex}>
+                    <Text style={s.zone}>{userMessage(alert.dataJson?.zone_name, 'Phát hiện người trong vùng cấm')}</Text>
+                    <Text style={s.meta}>{['Vùng cấm', alert.status === 'OPEN' ? 'Mới' : 'Đang xử lý', time].filter(Boolean).join(' · ')}</Text>
+                  </View>
+                  <Chevron size={17} color="#597081" />
+                </TouchableOpacity>
+                {expanded && <Review alert={alert} onUpdate={onUpdate} onRefresh={onRefresh} onFinish={setFeedback} />}
+              </View>
+            );
+          })}
+        </View>
+      </View>
+    ))}
+    {!days.length && !error && emptyState}
+  </>;
 }
 
 const s = StyleSheet.create({
-  card: { backgroundColor: '#fff', borderRadius: 16, padding: 16, gap: 10, borderWidth: 1, borderColor: '#E1E7EB' },
-  heading: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  title: { color: '#162E3D', fontSize: 18, fontWeight: '700' },
-  item: { borderTopWidth: StyleSheet.hairlineWidth, borderColor: '#CBD5DC' },
+  day: { marginBottom: 14 },
+  dayHeading: { fontSize: 16, fontWeight: '700', color: '#162E3D', marginBottom: 8, paddingHorizontal: 2 },
+  card: { backgroundColor: '#fff', borderRadius: 16, overflow: 'hidden', borderWidth: 1, borderColor: '#E1E7EB' },
+  item: { paddingHorizontal: 13, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: '#CBD5DC' },
   row: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 10 },
   flex: { flex: 1, gap: 3 },
   zone: { color: '#162E3D', fontWeight: '600', fontSize: 16 },

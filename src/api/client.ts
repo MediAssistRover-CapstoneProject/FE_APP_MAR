@@ -31,6 +31,7 @@ export class ApiClient {
   private customBaseUrl: string | null = null;
   private token: string | null = null;
   private refreshToken: string | null = null;
+  private sessionGeneration = 0;
   private refreshPromise: Promise<boolean> | null = null;
   private sessionListener: ((accessToken: string | null, refreshToken: string | null) => void) | null = null;
 
@@ -52,6 +53,12 @@ export class ApiClient {
   }
 
   public setSession(accessToken: string | null, refreshToken: string | null) {
+    this.sessionGeneration++;
+    this.refreshPromise = null;
+    this.updateSessionTokens(accessToken, refreshToken);
+  }
+
+  private updateSessionTokens(accessToken: string | null, refreshToken: string | null) {
     this.token = accessToken;
     this.refreshToken = refreshToken;
     this.sessionListener?.(accessToken, refreshToken);
@@ -77,6 +84,8 @@ export class ApiClient {
     options: RequestInit = {},
     allowRefresh = true
   ): Promise<T> {
+    const generation = this.sessionGeneration;
+    const accessToken = this.token;
     const baseUrl = this.getBaseUrl();
     const url = endpoint.startsWith('http') ? endpoint : `${baseUrl}${endpoint}`;
     const multipart = isMultipartFormData(options.body);
@@ -118,12 +127,13 @@ export class ApiClient {
       if (
         response.status === 401 &&
         allowRefresh &&
+        generation === this.sessionGeneration &&
         this.refreshToken &&
         !endpoint.includes('/auth/login') &&
         !endpoint.includes('/auth/refresh')
       ) {
-        const refreshed = await this.refreshSession();
-        if (refreshed) {
+        const refreshed = this.token !== accessToken || await this.refreshSession();
+        if (refreshed && generation === this.sessionGeneration) {
           return this.request<T>(endpoint, options, false);
         }
       }
@@ -183,6 +193,7 @@ export class ApiClient {
     if (!this.refreshToken) return false;
     if (this.refreshPromise) return this.refreshPromise;
 
+    const generation = this.sessionGeneration;
     this.refreshPromise = (async () => {
       try {
         const response = await fetch(`${this.getBaseUrl()}/auth/refresh`, {
@@ -197,17 +208,18 @@ export class ApiClient {
           }),
         });
         const data = await response.json().catch(() => null);
+        if (generation !== this.sessionGeneration) return false;
         if (!response.ok || !data?.accessToken) {
           this.setSession(null, null);
           return false;
         }
-        this.setSession(data.accessToken, data.refreshToken || this.refreshToken);
+        this.updateSessionTokens(data.accessToken, data.refreshToken || this.refreshToken);
         return true;
       } catch {
-        this.setSession(null, null);
+        if (generation === this.sessionGeneration) this.setSession(null, null);
         return false;
       } finally {
-        this.refreshPromise = null;
+        if (generation === this.sessionGeneration) this.refreshPromise = null;
       }
     })();
 

@@ -16,7 +16,7 @@ import {
 import { Colors, Spacing, BorderRadius, Shadows } from '../../constants/theme';
 import { StaffHeader } from '../../components/common/StaffHeader';
 import { incidentApi } from '../../api/modules/incident.api';
-import { alertApi } from '../../api/modules/alert.api';
+import { alertApi, isRestrictedIntrusion } from '../../api/modules/alert.api';
 import { userMessage } from '../../api/userMessage';
 import { IncidentResponse } from '../../api/types';
 
@@ -42,6 +42,7 @@ export const IncidentScreen: React.FC = () => {
 
       // Bổ sung các sự cố SUSPECTED_FALL có endpointId=null liên kết từ bảng Alert
       const missingIds = alertsResult
+        .filter(alert => !isRestrictedIntrusion(alert))
         .map((a) => a.incidentId)
         .filter((id): id is string => Boolean(id && !byId.has(id)));
 

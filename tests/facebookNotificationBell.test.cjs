@@ -26,9 +26,13 @@ function loadTsModule(relPath, mocks = {}) {
 const readWorkspaceFile = (rel) => fs.readFileSync(path.resolve(__dirname, '..', rel), 'utf8');
 
 const userMessages = loadTsModule('src/api/userMessage.ts');
+const organizer = loadTsModule('src/screens/main/deliveryNotificationOrganizer.ts', {
+  './deliveryHandoff': loadTsModule('src/screens/main/deliveryHandoff.ts', { '../../api/userMessage': userMessages }),
+});
 const fbFeed = loadTsModule('src/screens/main/facebookNotificationFeed.ts', {
   '../../api/userMessage': userMessages,
   './sosDecision': loadTsModule('src/screens/main/sosDecision.ts'),
+  './deliveryNotificationOrganizer': organizer,
 });
 
 test('cảnh báo pin nằm trong thông báo chung và không chiếm thẻ của sự cố SOS', () => {
@@ -52,6 +56,35 @@ test('cảnh báo pin nằm trong thông báo chung và không chiếm thẻ c�
     fbFeed.buildSosUnifiedFacebookFeed({ ...data, filter: 'sos' }).newEntries.map((entry) => entry.alertId),
     ['sos-1']
   );
+});
+
+test('Thông báo SOS chia theo ngày Việt Nam, gộp mọi loại và giữ bộ lọc chưa đọc', () => {
+  const now = Date.parse('2030-01-01T17:05:00Z'); // 00:05 ngày 02/01
+  const alerts = [
+    { alertId: 's', notificationType: 'SOS', status: 'OPEN', createdAt: '2030-01-01T16:59:00Z' },
+    { alertId: 'b', notificationType: 'LOW_BATTERY', status: 'OPEN', createdAt: '2030-01-01T17:00:00Z' },
+    { alertId: 'x', notificationType: 'FALL', status: 'OPEN', createdAt: 'invalid' },
+  ];
+  const deliveryItems = [{ alertId: 'd', createdAt: '2029-12-31T16:59:00Z' }];
+  const zones = [{ alertId: 'z', createdAt: 'bad', dataJson: { detected_at: '2030-01-01T17:04:00Z' } }];
+  const args = { emergencyAlerts: alerts, incidents: [], deliveryItems, readKeys: ['sos:b'], nowMs: now };
+  const groups = fbFeed.groupSosNotificationsByDay(fbFeed.buildSosUnifiedFacebookFeed(args), zones, now);
+  assert.deepEqual(groups.map(g => g.key), ['2030-01-02', '2030-01-01', '2029-12-31', 'unknown']);
+  assert.deepEqual(groups.slice(0, 2).map(g => g.label), ['Hôm nay · 02/01/2030', 'Hôm qua · 01/01/2030']);
+  assert.match(groups[2].label, /31\/12\/2029/);
+  assert.deepEqual(groups[0].rows.map(r => [r.entry.kind, r.time]), [['ZONE', '00:04'], ['SYSTEM', '00:00']]);
+  assert.equal(groups[0].rows[1].entry.isUnread, false);
+  assert.equal(groups[2].rows[0].entry.kind, 'DELIVERY');
+  assert.equal(groups[3].rows[0].time, '');
+  const byFilter = filter => fbFeed.groupSosNotificationsByDay(
+    fbFeed.buildSosUnifiedFacebookFeed({ ...args, filter }), [], now
+  ).flatMap(g => g.rows.map(r => r.entry.alertId));
+  assert.deepEqual(byFilter('unread').filter(id => id === 'b'), []);
+  assert.deepEqual(byFilter('delivery'), ['d']);
+  assert.deepEqual(byFilter('sos'), ['s', 'x']);
+  assert.deepEqual(fbFeed.groupSosNotificationsByDay({ newEntries: [], earlierEntries: [] }, [], now), []);
+  const tomorrow = fbFeed.groupSosNotificationsByDay(fbFeed.buildSosUnifiedFacebookFeed(args), zones, now + 86400000);
+  assert.equal(tomorrow[0].label, 'Hôm qua · 02/01/2030');
 });
 
 test('1. formatFacebookRelativeTime định dạng giống Facebook (Vừa xong / phút / giờ / ngày / DD/MM lúc HH:mm)', () => {
@@ -292,6 +325,9 @@ test('4. Static guards: MainNavigator chuông đỏ, AlertScreen Facebook Feed c
     /if \(!isSosDuty\) \{\r?\n\s*return \([\s\S]*?\r?\n  \}\r?\n\r?\n  return \(/
   );
   assert.ok(normalBlockMatch, 'Expected dedicated !isSosDuty return branch in AlertScreen.tsx');
+  assert.doesNotMatch(normalBlockMatch[0], /SosNotificationTimeline|refreshIntrusions/);
+  assert.match(alertSrc, /useRestrictedIntrusions\(intrusionScope,/);
+
   assert.equal(
     /Colors\.danger|dangerSurface|#EF4444|#DC2626|#C62828|#B91C1C|#E41E3F|cardAlertRed|alertDot|activeAlertBadge/.test(
       normalBlockMatch[0]

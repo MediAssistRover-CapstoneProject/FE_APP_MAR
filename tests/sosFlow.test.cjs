@@ -73,6 +73,49 @@ test('restricted-zone review pages both active states and posts the reason to th
   assert.deepEqual(result.map(a => [a.alertId, a.status]), [['zone-1', 'ACKNOWLEDGED'], ['zone-2', 'OPEN']]);
   assert.equal((await alertApi.markFalseAlarm(alert.alertId, ' Đã kiểm tra qua camera ')).status, 'RESOLVED');
 });
+test('đổi tài khoản trong khi tải vùng cấm không lấy trang kế tiếp bằng phiên mới', async () => {
+  const calls = [];
+  let current = true;
+  const { alertApi } = loadTsModule('src/api/modules/alert.api.ts', {
+    '../endpoints': loadTsModule('src/api/endpoints.ts'),
+    '../client': { apiClient: { get: async path => {
+      calls.push(path);
+      await Promise.resolve();
+      current = false;
+      return { content: [], totalPages: 3 };
+    } } },
+  });
+  await alertApi.getRestrictedIntrusions(() => current);
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(path => new URL(path, 'https://local.test').searchParams.get('page') === '0'));
+});
+
+test('yêu cầu vùng cấm đang chờ không được thử lại bằng phiên của tài khoản đăng nhập sau', async t => {
+  const { ApiClient } = loadTsModule('src/api/client.ts', {
+    './config': { API_CONFIG: { BASE_URL: 'https://local.test', TIMEOUT_MS: 1000 } },
+  });
+  const api = new ApiClient();
+  const calls = [];
+  let finish;
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    calls.push(url);
+    return new Promise(resolve => { finish = (status, data) => resolve({ status, ok: status === 200, json: async () => data }); });
+  });
+  api.setSession('sos', 'sos-refresh');
+  const oldList = api.get('/alerts?type=PATROL_RESTRICTED_INTRUSION');
+  api.setSession('staff', 'staff-refresh');
+  finish(401, {});
+  await assert.rejects(oldList, error => error.status === 401);
+  assert.equal(calls.length, 1);
+
+  api.setSession('sos-again', 'sos-refresh-again');
+  const oldRefresh = api.refreshSession();
+  api.setSession('staff-again', 'staff-refresh-again');
+  finish(200, { accessToken: 'old-result', refreshToken: 'old-refresh-result' });
+  assert.equal(await oldRefresh, false);
+  assert.equal(api.getToken(), 'staff-again');
+});
+
 const sosWatchdog = loadTsModule('src/screens/main/sosAlertWatchdog.ts', {
   './sosDecision': sosDecision,
 });

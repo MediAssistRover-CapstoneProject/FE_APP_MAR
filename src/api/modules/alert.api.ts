@@ -11,7 +11,7 @@ import { AlertResponse, AlertQueryParams, PageResponse } from '../types';
 export const RESTRICTED_INTRUSION_TYPE = 'PATROL_RESTRICTED_INTRUSION';
 
 export function isRestrictedIntrusion(alert: Pick<AlertResponse, 'notificationType'>): boolean {
-  return alert.notificationType === RESTRICTED_INTRUSION_TYPE;
+  return alert.notificationType?.trim().toUpperCase() === RESTRICTED_INTRUSION_TYPE;
 }
 
 export const alertApi = {
@@ -46,20 +46,24 @@ export const alertApi = {
     return page?.content || [];
   },
 
-  async getAllAlerts(params: Omit<AlertQueryParams, 'page' | 'size'> = {}): Promise<AlertResponse[]> {
+  async getAllAlerts(
+    params: Omit<AlertQueryParams, 'page' | 'size'> = {},
+    isCurrent: () => boolean = () => true
+  ): Promise<AlertResponse[]> {
     const first = await this.getAlerts({ ...params, page: 0, size: 100 });
     const alerts = [...(first.content || [])];
     for (let page = 1; page < first.totalPages; page += 1) {
+      if (!isCurrent()) return [];
       const next = await this.getAlerts({ ...params, page, size: 100 });
       alerts.push(...(next.content || []));
     }
     return alerts;
   },
 
-  async getRestrictedIntrusions(): Promise<AlertResponse[]> {
+  async getRestrictedIntrusions(isCurrent?: () => boolean): Promise<AlertResponse[]> {
     const [open, acknowledged] = await Promise.all(
       (['OPEN', 'ACKNOWLEDGED'] as const).map(status =>
-        this.getAllAlerts({ type: RESTRICTED_INTRUSION_TYPE, status })
+        this.getAllAlerts({ type: RESTRICTED_INTRUSION_TYPE, status }, isCurrent)
       )
     );
     // A review may be acknowledged between the two queries.

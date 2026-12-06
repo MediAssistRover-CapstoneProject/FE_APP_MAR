@@ -75,6 +75,31 @@ const ROOM_LETAN = {
 
 const ROOMS = [ROOM_SOS, ROOM_TIEMCHUNG, ROOM_LETAN];
 
+test('vùng cấm chỉ dành cho tài khoản hiện tại đã check-in ca SOS còn hiệu lực', () => {
+  const user = { accountId: SOS_STAFF_ID, username: 'staff_sos', role: 'STAFF' };
+  const now = Date.parse('2030-05-01T02:00:00Z');
+  const shift = {
+    shiftId: 'shift-a', roomId: ROOM_SOS.roomId, status: 'ACTIVE',
+    startsAt: '2030-05-01T01:00:00Z', endsAt: '2030-05-01T05:00:00Z',
+    checkedInAt: '2030-05-01T01:00:00Z',
+  };
+  const me = { account: user, staffProfile: { active: true }, activeShifts: [shift] };
+  const allowed = (account = user, profile = me, rooms = ROOMS, at = now) =>
+    staffSosDuty.activeRestrictedAlertShift(account, profile, rooms, at)?.shiftId;
+  assert.equal(allowed(), shift.shiftId);
+  assert.equal(allowed({ ...user, accountId: STAFF1_ID }), undefined);
+  assert.equal(allowed({ ...user, role: 'ADMIN' }), undefined);
+  assert.equal(allowed(null), undefined);
+  assert.equal(allowed(user, null), undefined);
+  assert.equal(allowed(user, { ...me, activeShifts: [] }), undefined);
+  assert.equal(allowed(user, me, []), undefined);
+  assert.equal(allowed(user, me, ROOMS, Date.parse(shift.endsAt)), undefined);
+  for (const patch of [{ checkedInAt: null }, { checkedOutAt: shift.startsAt },
+    { status: 'PLANNED' }, { roomId: ROOM_LETAN.roomId }]) {
+    assert.equal(allowed(user, { ...me, activeShifts: [{ ...shift, ...patch }] }), undefined);
+  }
+});
+
 test('nút Về sạc trong Nhiệm vụ chỉ hiện với Staff SOS', () => {
   const canReturn = staffSosDuty.canStaffSosRequestChargerReturn;
   const staff = { accountId: SOS_STAFF_ID, role: 'STAFF', username: 'nurse' };

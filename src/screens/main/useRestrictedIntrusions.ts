@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { alertApi } from '../../api/modules/alert.api';
 import type { AlertResponse } from '../../api/types';
 import { userMessage } from '../../api/userMessage';
@@ -10,16 +10,31 @@ export function useRestrictedIntrusions(scope: string, intervalMs: number) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const revision = useRef(0);
   const pending = useRef(false);
+  const activeScope = useRef('');
+  useLayoutEffect(() => {
+    activeScope.current = scope;
+    setSnapshot(null);
+    return () => {
+      activeScope.current = '';
+      revision.current++;
+      pending.current = false;
+    };
+  }, [scope]);
 
   const refresh = useCallback(async () => {
-    if (!scope || pending.current) return;
+    if (!scope || activeScope.current !== scope || pending.current) return;
     pending.current = true;
     const request = ++revision.current;
     try {
-      const alerts = await alertApi.getRestrictedIntrusions();
+      const alerts = await alertApi.getRestrictedIntrusions(() => request === revision.current);
       if (request === revision.current) setSnapshot({ scope, alerts });
     } catch (err) {
       if (request === revision.current) {
+        const status = (err as { status?: number } | null)?.status;
+        if (status === 401 || status === 403) {
+          setSnapshot(null);
+          return;
+        }
         setSnapshot(previous => ({
           scope,
           alerts: previous?.scope === scope ? previous.alerts : EMPTY,
@@ -43,6 +58,7 @@ export function useRestrictedIntrusions(scope: string, intervalMs: number) {
   }, [scope, intervalMs, refresh]);
 
   const update = useCallback((alert: AlertResponse) => {
+    if (!scope || activeScope.current !== scope) return;
     revision.current++;
     pending.current = false;
     setSnapshot(previous => {

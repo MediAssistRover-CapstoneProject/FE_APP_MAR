@@ -1,6 +1,7 @@
 import type { AlertResponse, IncidentResponse } from '../../api/types';
 import { userMessage } from '../../api/userMessage';
 import { isBatteryAlert } from './sosDecision';
+import { buildDayLabels, getCalendarDateParts } from './deliveryNotificationOrganizer';
 import type {
   DeliveryDayGroup,
   DeliveryMonthGroup,
@@ -441,4 +442,48 @@ export function buildSosUnifiedFacebookFeed(params: {
     deliveryCount,
     totalCount: allEntries.length,
   };
+}
+
+type SosTimelineEntry = SosFacebookFeedEntry | {
+  kind: 'ZONE';
+  id: string;
+  timestampMs: number;
+  alert: AlertResponse;
+};
+
+export function groupSosNotificationsByDay(
+  feed: Pick<ReturnType<typeof buildSosUnifiedFacebookFeed>, 'newEntries' | 'earlierEntries'>,
+  zoneAlerts: AlertResponse[],
+  nowMs: number
+) {
+  const vietnamOffsetMinutes = 7 * 60;
+  const today = getCalendarDateParts(nowMs, vietnamOffsetMinutes);
+  const entries: SosTimelineEntry[] = [...feed.newEntries, ...feed.earlierEntries];
+  for (const alert of zoneAlerts) {
+    entries.push({
+      kind: 'ZONE', id: 'zone:' + alert.alertId, alert,
+      timestampMs: parseTimestampMs(alert.createdAt) || parseTimestampMs(alert.dataJson?.detected_at),
+    });
+  }
+  entries.sort((a, b) => b.timestampMs - a.timestampMs || a.id.localeCompare(b.id));
+
+  type Day = { key: string; label: string; rows: { entry: SosTimelineEntry; time: string }[] };
+  const days = new Map<string, Day>();
+  for (const entry of entries) {
+    const parts = entry.timestampMs ? getCalendarDateParts(entry.timestampMs, vietnamOffsetMinutes) : null;
+    const key = parts?.dayKey ?? 'unknown';
+    let day = days.get(key);
+    if (!day) {
+      const labels = buildDayLabels(parts, today);
+      day = {
+        key,
+        label: parts && (labels.isToday || labels.isYesterday)
+          ? labels.title + ' · ' + parts.shortDateLabel : labels.title,
+        rows: [],
+      };
+      days.set(key, day);
+    }
+    day.rows.push({ entry, time: parts?.timeLabel ?? '' });
+  }
+  return Array.from(days.values());
 }

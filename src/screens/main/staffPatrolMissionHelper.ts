@@ -47,6 +47,7 @@ export interface AdminPatrolFlowItem {
   description: string;
   mapId?: string | null;
   checkpointCount: number;
+  lockedPriority?: number | null;
   lockedRounds: number;
   repeatCountSetting?: number;
   lockedSpeedMps: number;
@@ -493,7 +494,8 @@ const ADMIN_TEMPLATE_CODE_RE = /^WF_PATROL_TEMPLATE(?:_|$)/i;
 function resolveCheckpointRefToOption(
   rawRef: any,
   checkpointCatalog: StaffPatrolCheckpointOption[],
-  endpoints: EndpointResponse[]
+  endpoints: EndpointResponse[],
+  options?: { allowDualGroupAndEndpoint?: boolean }
 ): StaffPatrolCheckpointOption | null {
   if (!rawRef) return null;
   const groupId =
@@ -505,7 +507,7 @@ function resolveCheckpointRefToOption(
       ? normalizeText(rawRef.endpoint_id || rawRef.endpointId)
       : '';
 
-  if (groupId && epId) return null;
+  if (groupId && epId && !options?.allowDualGroupAndEndpoint) return null;
   if (groupId) {
     return checkpointCatalog.find(
       (c) => c.targetMode === 'ENDPOINT_GROUP' && c.endpointGroupId === groupId
@@ -546,18 +548,25 @@ export function isReusablePatrolSystemTemplate(
 }
 
 export function extractAdminPatrolWorkflowMapId(detail?: WorkflowDetailResponse | null): string {
-  const uiDefMapId = normalizeText(detail?.workflow?.inputUiJson?.patrol_definition?.mapId);
+  const uiDef = detail?.workflow?.inputUiJson?.patrol_definition as Record<string, any> | undefined;
+  const uiDefMapId = normalizeText(uiDef?.mapId || uiDef?.map_id);
   if (uiDefMapId) {
     return uiDefMapId;
   }
   const defaults = (detail?.workflow?.defaultInputsJson || {}) as Record<string, any>;
-  if (normalizeText(defaults.map_id)) {
-    return normalizeText(defaults.map_id);
+  if (normalizeText(defaults.map_id || defaults.mapId)) {
+    return normalizeText(defaults.map_id || defaults.mapId);
   }
-  const moveStep = (detail?.steps || []).find(
-    (st) => st.enabled !== false && st.stepTypeCode === 'MOVE' && st.paramsJson?.map_id
-  );
-  return normalizeText(moveStep?.paramsJson?.map_id);
+  for (const st of detail?.steps || []) {
+    if (st.enabled === false || st.stepTypeCode !== 'MOVE') continue;
+    const paramMapId = normalizeText(st.paramsJson?.map_id);
+    if (paramMapId) return paramMapId;
+    const mappingMapId = typeof st.inputMappingJson?.map_id === 'string'
+      ? normalizeText(st.inputMappingJson.map_id)
+      : '';
+    if (mappingMapId) return mappingMapId;
+  }
+  return '';
 }
 
 /**
@@ -604,6 +613,10 @@ export function listOtherMapAdminPatrolWorkflows(params: {
     });
   }
   return others;
+}
+
+export function publishedWorkflowPriority(workflow?: WorkflowDetailResponse['workflow']): number | undefined {
+  return workflow?.priority ?? workflow?.defaultInputsJson?.priority ?? workflow?.inputUiJson?.patrol_definition?.priority;
 }
 
 /**
@@ -654,11 +667,13 @@ export function buildAdminPatrolFlowCatalog(params: {
   const fixedRouteFlows: AdminPatrolFlowItem[] = [];
 
   // The published route owns its bindings. The facility catalog only supplies names and coordinates.
-  function describeStops(refs: unknown[], allowMissing: boolean) {
+  function describeStops(refs: unknown[], allowMissing: boolean, allowDualGroupAndEndpoint = false) {
     const points: StaffPatrolCheckpointOption[] = [];
     const labels: string[] = [];
     for (const ref of refs) {
-      const point = resolveCheckpointRefToOption(ref, checkpointCatalog, mapScopedEndpoints);
+      const point = resolveCheckpointRefToOption(ref, checkpointCatalog, mapScopedEndpoints, {
+        allowDualGroupAndEndpoint,
+      });
       if (point) {
         points.push(point);
         labels.push(point.label);
@@ -667,7 +682,9 @@ export function buildAdminPatrolFlowCatalog(params: {
       const binding = ref && typeof ref === 'object' ? ref as Record<string, unknown> : {};
       const ep = normalizeText(typeof ref === 'string' ? ref : binding.endpoint_id || binding.endpointId);
       const group = normalizeText(binding.endpoint_group_id || binding.endpointGroupId);
-      if (!allowMissing || Boolean(ep) === Boolean(group)) return null;
+      if (!allowMissing || (!allowDualGroupAndEndpoint && Boolean(ep) && Boolean(group)) || (!ep && !group)) {
+        return null;
+      }
       labels.push(group ? 'Nhóm điểm chưa có tên' : 'Điểm dừng chưa có tên');
     }
     return { labels, points: points.length === refs.length ? points : [] };
@@ -687,6 +704,7 @@ export function buildAdminPatrolFlowCatalog(params: {
       Number.isInteger(rawRepeat) && rawRepeat >= 1 ? Math.min(20, rawRepeat) : 1;
     fixedRouteFlows.push({
       flowId: `route:${route.routeId}`,
+      lockedPriority: route.priority,
       kind: 'FIXED_ROUTE',
       workflowId: route.workflowId,
       workflowCode: workflow?.workflowCode ?? '',
@@ -734,6 +752,7 @@ export function buildAdminPatrolFlowCatalog(params: {
 
     fixedRouteFlows.push({
       flowId: `schedule:${sch.scheduleId}`,
+      lockedPriority: sch.priority,
       kind: 'FIXED_ROUTE',
       workflowId: sch.workflowId,
       workflowCode: parentWf?.workflowCode || sch.scheduleCode,
@@ -775,8 +794,9 @@ export function buildAdminPatrolFlowCatalog(params: {
       : [];
 
     const workflowMapId = extractAdminPatrolWorkflowMapId(detail);
+    const workflowCode = normalizeText(summary.workflowCode || wfObj?.workflowCode);
     if (params.staffView && (workflowMapId !== mapId || wfObj?.status !== 'PUBLISHED' ||
-      !summary.workflowCode?.startsWith('WF_PATROL_'))) continue;
+      !workflowCode.startsWith('WF_PATROL_'))) continue;
     if (mapId && workflowMapId && workflowMapId !== mapId) {
       continue;
     }
@@ -815,8 +835,11 @@ export function buildAdminPatrolFlowCatalog(params: {
 
     // Kiểm tra các điểm dừng cố định do Admin thiết lập trong patrol_definition, defaultInputsJson hoặc MOVE steps
     let refs: unknown[] = [];
+    let allowDualGroupAndEndpoint = false;
     if (Array.isArray(uiDef?.checkpoints) && uiDef.checkpoints.length) {
       refs = uiDef.checkpoints;
+      // Backend PatrolWorkflowService.Checkpoint pairs @NotNull endpointId with optional endpointGroupId.
+      allowDualGroupAndEndpoint = true;
     } else if (Array.isArray(defaults.checkpoints) && defaults.checkpoints.length) {
       refs = defaults.checkpoints;
     } else if (moveSteps.length) {
@@ -824,7 +847,8 @@ export function buildAdminPatrolFlowCatalog(params: {
         .map((st) => {
           const p = (st.paramsJson || {}) as Record<string, any>;
           const m = (st.inputMappingJson || {}) as Record<string, any>;
-          if (mapId && p.map_id && String(p.map_id) !== mapId) return null;
+          const stepMapId = normalizeText(p.map_id || (typeof m.map_id === 'string' ? m.map_id : ''));
+          if (mapId && stepMapId && stepMapId !== mapId) return null;
           const epConst =
             typeof p.endpoint_id === 'string'
               ? p.endpoint_id
@@ -845,10 +869,11 @@ export function buildAdminPatrolFlowCatalog(params: {
       if (directStepRefs.length === moveSteps.length) refs = directStepRefs;
     }
 
-    const stops = describeStops(refs, !!params.staffView && workflowMapId === mapId && !!mapId);
+    const stops = describeStops(refs, !!params.staffView && workflowMapId === mapId && !!mapId, allowDualGroupAndEndpoint);
     if (stops && stops.labels.length > 0) {
       fixedRouteFlows.push({
         flowId: `workflow:${summary.workflowId}`,
+        lockedPriority: publishedWorkflowPriority(wfObj),
         kind: 'FIXED_ROUTE',
         workflowId: summary.workflowId,
         workflowCode: summary.workflowCode,

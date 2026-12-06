@@ -979,6 +979,7 @@ export interface JobQueryParams {
 
 // ----- 15. Published Workflows, Patrol Templates & Battery Policy Types -----
 export interface PublishedPatrolRoute {
+  priority?: number | null;
   routeId: string;
   workflowId: string;
   name: string;
@@ -1006,6 +1007,7 @@ export interface PublishedWorkflowSummaryResponse {
 }
 
 export interface WorkflowResponse extends PublishedWorkflowSummaryResponse {
+  priority?: number | null;
   startStepId?: string | null;
   publishedByAccountId?: string | null;
   inputSchemaJson?: Record<string, any> | null;

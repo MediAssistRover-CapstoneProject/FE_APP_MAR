@@ -41,6 +41,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       });
 
       set({
+        user: null,
         token: loginRes.accessToken,
         refreshToken: loginRes.refreshToken,
         mustChangePassword: loginRes.mustChangePassword,
@@ -88,9 +89,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   fetchMe: async () => {
+    const { user, token } = get();
+    if (!user?.accountId || !token) return;
+    const sameSession = () => get().token === token && get().user?.accountId === user.accountId;
     try {
       const me = await authApi.getMe();
-      if (me?.accountId) {
+      if (sameSession() && me?.accountId === user.accountId) {
         set({ user: me });
         return;
       }
@@ -98,8 +102,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       // Fallback sang staffApi.getStaffMe nếu /auth/me lỗi
     }
     try {
+      if (!sameSession()) return;
       const staffRes = await staffApi.getStaffMe();
-      if (staffRes?.account?.accountId) {
+      if (sameSession() && staffRes?.account?.accountId === user.accountId) {
         set({ user: staffRes.account });
       }
     } catch (err) {

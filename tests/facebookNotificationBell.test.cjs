@@ -35,6 +35,20 @@ const fbFeed = loadTsModule('src/screens/main/facebookNotificationFeed.ts', {
   './deliveryNotificationOrganizer': organizer,
 });
 
+test('SOS cargo arrival opens its job from the delivery feed without triggering an emergency', () => {
+  const alert = { alertId: 'arrival', status: 'OPEN', notificationType: 'DELIVERY_SOS_HANDOVER_ARRIVED',
+    dataJson: { job_id: 'job-7' } };
+  const decision = loadTsModule('src/screens/main/sosDecision.ts');
+  assert.equal(decision.classifyEmergencyAlertKind(alert), 'OTHER');
+  const input = { emergencyAlerts: [alert], handoverAlerts: [alert], deliveryItems: [], incidents: [], readKeys: [] };
+  const feed = fbFeed.buildSosUnifiedFacebookFeed({ ...input, filter: 'delivery' });
+  assert.equal(feed.totalCount, 1);
+  assert.equal(feed.sosCount, 0);
+  assert.equal(feed.newEntries[0].handoverJobId, 'job-7');
+  assert.equal(feed.newEntries[0].isActiveEmergency, false);
+  assert.equal(fbFeed.buildSosUnifiedFacebookFeed({ ...input, readKeys: ['alert:arrival'] }).unreadCount, 0);
+});
+
 test('cảnh báo pin nằm trong thông báo chung và không chiếm thẻ của sự cố SOS', () => {
   const battery = {
     alertId: 'battery-1',

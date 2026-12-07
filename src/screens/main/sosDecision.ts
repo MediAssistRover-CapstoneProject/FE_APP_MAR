@@ -189,6 +189,12 @@ export function isBatteryAlert(alert?: SosAlertLike | null): boolean {
   ].some((type) => typeof type === 'string' && /(?:^|[^a-z])battery(?:$|[^a-z])/i.test(type));
 }
 
+export const DELIVERY_SOS_ARRIVAL = 'DELIVERY_SOS_HANDOVER_ARRIVED';
+
+export function isDeliverySosArrival(alert?: SosAlertLike | null): boolean {
+  return alert?.notificationType?.trim().toUpperCase() === DELIVERY_SOS_ARRIVAL;
+}
+
 function hasGestureSosToken(value: string): boolean {
   if (!value) return false;
   return (
@@ -205,7 +211,7 @@ export function classifyEmergencyAlertKind(
   alertItem?: SosAlertLike | null,
   incident?: Partial<Pick<IncidentResponse, 'incidentType' | 'incidentId'>> | null
 ): EmergencyAlertKind {
-  if (isBatteryAlert(alertItem)) return 'OTHER';
+  if (isBatteryAlert(alertItem) || isDeliverySosArrival(alertItem)) return 'OTHER';
   const incidentType = (incident?.incidentType || '').toUpperCase().trim();
   const notifType = (alertItem?.notificationType || '').toUpperCase().trim();
   const data = (alertItem?.dataJson || {}) as Record<string, unknown>;

@@ -88,9 +88,28 @@ export type AuthVerificationPurpose = 'DELIVERY_SENDER' | 'DELIVERY_RECEIVER';
 
 export interface StaffPhoneQrResponse {
   authJobStepId: string;
-  purpose: AuthVerificationPurpose;
+  purpose: AuthVerificationPurpose | 'DELIVERY_SOS';
   expiresAt: string;
   rows: string[];
+}
+
+export interface DeliverySosHandover {
+  jobId: string;
+  deliveryRequestId: string;
+  robotId: string | null;
+  endpointId: string | null;
+  endpointName: string | null;
+  status: 'NOT_STARTED' | 'RETURNING_TO_SOS' | 'WAITING_FOR_LOCALIZATION' |
+    'AWAITING_SOS_HANDOVER' | 'RECOVERED_AT_SOS' | 'RECOVERY_REQUIRED' | 'CANCELLED';
+  jobStatus: string;
+  currentJobStepId: string | null;
+  currentStepCode: string | null;
+  canRequestQr: boolean;
+  currentStepExpiresAt: string | null;
+  arrivedAt: string | null;
+  recoveredAt: string | null;
+  recoveredByAccountId: string | null;
+  errorCode: string | null;
 }
 
 export interface AuthVerificationResponse {
@@ -148,6 +167,10 @@ export interface JobStepResponseReceipt {
 // 4. API CLIENT METHODS
 // ========================================================
 export const deliveryApi = {
+  getSosHandover(jobId: string): Promise<DeliverySosHandover> {
+    return apiClient.get<DeliverySosHandover>(`/jobs/${encodeURIComponent(jobId)}/delivery-sos-handover`);
+  },
+
   /**
    * Tạo yêu cầu vận chuyển y tế (POST /api/v1/delivery-requests)
    * Bắt buộc truyền Idempotency-Key trong Header

@@ -198,6 +198,7 @@ export function selectedRunningStep(job: JobResponse | null): JobStepResponse | 
 }
 
 export function deliveryPhase(step?: JobStepResponse): DeliveryPhase | undefined {
+  if (step?.stepCodeSnapshot?.endsWith('_SOS')) return;
   const purpose = step?.resolvedInputsJson?.purpose;
   if (purpose === 'DELIVERY_SENDER') return 'sender';
   if (purpose === 'DELIVERY_RECEIVER') return 'receiver';
@@ -667,6 +668,48 @@ export async function loadPairFaceReadiness(params: {
   };
 }
 
+export function qrRejectionMessage(reason: unknown): string | null {
+  if (typeof reason !== 'string') return null;
+  switch (reason.trim().toUpperCase()) {
+    case 'STAFF_QR_NOT_ACCEPTED':
+    case 'QR PROOF IS INVALID':
+    case 'QR PROOF CLAIMS DO NOT MATCH THE CHALLENGE':
+      return 'Mã QR không hợp lệ. Vui lòng kiểm tra mã của đúng đơn rồi thử lại.';
+    case 'QR PROOF IS OUTSIDE THIS JOB':
+    case 'QR SCAN IS OUTSIDE THE ACTIVE AUTHENTICATE STEP':
+      return 'Mã QR thuộc đơn hoặc bước xác thực khác.';
+    case 'QR PROOF HAS EXPIRED':
+    case 'STAFF PHONE QR EXPIRED':
+    case 'QR AUTHENTICATION WINDOW HAS EXPIRED':
+      return 'Mã QR đã hết hạn. Vui lòng kiểm tra bước hiện tại.';
+    case 'QR CHALLENGE BELONGS TO ANOTHER STAFF ACCOUNT':
+      return 'Mã QR thuộc tài khoản nhân viên khác.';
+    case 'QR PROOF HAS ALREADY BEEN USED':
+    case 'QR PROOF HAS ALREADY BEEN USED BY ANOTHER ACCOUNT':
+      return 'Mã QR này đã được sử dụng.';
+    case 'QR CHALLENGE IS NO LONGER ACTIVE':
+      return 'Phiên quét QR đã kết thúc.';
+    case 'ONLY THE ON-DUTY SOS RESPONDER CAN OBTAIN THIS QR':
+      return 'Chỉ nhân viên được phân công đang trực phòng SOS mới lấy được mã QR này.';
+    case 'QR_CAMERA_ROBOT_NOT_READY':
+      return 'Camera quét QR của robot chưa sẵn sàng.';
+    default:
+      return null;
+  }
+}
+
+export function qrStepFeedback(step?: JobStepResponse): string | null {
+  if (step?.stepTypeSnapshot !== 'AUTHENTICATE' || step.status === 'SUCCEEDED' ||
+      step.resolvedInputsJson?.method !== 'QR_CODE') return null;
+  const reasons = [step.resultJson?.reason, step.resultJson?.error_code,
+    step.errorDetailsJson?.reason, step.errorDetailsJson?.message, step.errorCode];
+  for (const reason of reasons) {
+    const message = qrRejectionMessage(reason);
+    if (message) return message;
+  }
+  return step.resultJson?.verified === false ? 'Máy chủ chưa xác thực được mã QR này.' : null;
+}
+
 function faceFailureReasonLabel(reasonCode?: string | null): string | null {
   switch (String(reasonCode || '').trim().toUpperCase()) {
     case 'NO_MATCH':
@@ -768,7 +811,11 @@ export function evaluateFaceAuthRuntimeState(input: {
     ? 'Bạn (Người nhận hàng)'
     : delivery?.recipientName || 'Nhân viên nhận hàng';
 
-  const expiresAt = typeof authStep?.resultJson?.expires_at === 'string' ? authStep.resultJson.expires_at : null;
+  const started = Date.parse(authStep?.startedAt || '');
+  const timeout = authStep?.timeoutSecSnapshot;
+  const expiresAt = typeof authStep?.resultJson?.expires_at === 'string' ? authStep.resultJson.expires_at
+    : Number.isFinite(started) && typeof timeout === 'number' && timeout > 0
+      ? new Date(started + timeout * 1000).toISOString() : null;
   const expiresMs = expiresAt ? Date.parse(expiresAt) : NaN;
   const remainingSeconds = Number.isFinite(expiresMs)
     ? Math.max(0, Math.ceil((expiresMs - nowMs) / 1000))
@@ -777,6 +824,8 @@ export function evaluateFaceAuthRuntimeState(input: {
   const reasonCodeRaw =
     (typeof authStep?.resultJson?.reason === 'string' && authStep.resultJson.reason) ||
     (typeof authStep?.resultJson?.error_code === 'string' && authStep.resultJson.error_code) ||
+    (typeof authStep?.errorDetailsJson?.reason === 'string' && authStep.errorDetailsJson.reason) ||
+    authStep?.errorCode ||
     job.errorCode ||
     null;
   const reasonCode = reasonCodeRaw ? String(reasonCodeRaw).trim().toUpperCase() : null;
@@ -949,7 +998,7 @@ export function evaluateFaceAuthRuntimeState(input: {
         expiresAt,
         remainingSeconds,
         reasonCode,
-        title: 'Khuôn mặt chưa khớp — Vui lòng thử lại trước Camera Robot',
+        title: reasonCode === 'NO_MATCH' ? 'Khuôn mặt chưa khớp' : 'Chưa xác thực được khuôn mặt',
         message:
           (failureDetail || 'Camera robot chưa xác nhận khớp khuôn mặt.') +
           ' Giữ 1 khuôn mặt rõ nét trước camera robot khi robot đứng yên (không tự chuyển sang QR).',

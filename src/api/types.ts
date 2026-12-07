@@ -885,6 +885,8 @@ export interface JobStepResponse {
   selectedAt?: string | null;
   rowVersion?: number;
   errorCode?: string | null;
+  errorDetailsJson?: Record<string, unknown> | null;
+  timeoutSecSnapshot?: number | null;
   interruptionReason?: string | null;
   interruptionRequestedAt?: string | null;
 }

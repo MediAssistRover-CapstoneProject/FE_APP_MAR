@@ -17,6 +17,7 @@ function load(name, imports = {}) {
   return module.exports;
 }
 const h = load('deliveryHandoff');
+const sos = load('deliverySosHandover');
 const cancellation = load('deliveryCancellation');
 const { robotDeliveryProof } = load('robotDeliveryProof', { './deliveryHandoff': h });
 const jobId = '11111111-1111-4111-8111-111111111111', stepId = '22222222-2222-4222-8222-222222222222';
@@ -25,6 +26,61 @@ const requestId = '55555555-5555-4555-8555-555555555555';
 const step = () => ({ jobStepId: stepId, stepCodeSnapshot: 'AUTH_SENDER', stepTypeSnapshot: 'AUTHENTICATE', status: 'RUNNING', resolvedInputsJson: { method: 'QR_CODE', purpose: 'DELIVERY_SENDER' } });
 const job = () => ({ jobId, status: 'RUNNING', selectedJobStepId: stepId, schemaVersion: 3, beOrchestrated: true, serviceRequestId: requestId, inputJson: { expected_sender_account_id: actor }, steps: [step()] });
 const context = { jobId, stepId, purpose: 'DELIVERY_SENDER', accountId: actor };
+
+test('current QR step maps backend rejection reasons without treating an unanswered scan as invalid', () => {
+  assert.equal(h.qrStepFeedback(step()), null);
+  assert.match(h.qrStepFeedback({ ...step(), errorDetailsJson: { message: 'Staff phone QR expired' } }), /hết hạn/);
+  assert.match(h.qrStepFeedback({ ...step(), resultJson: { reason: 'STAFF_QR_NOT_ACCEPTED' } }), /không hợp lệ/);
+  assert.equal(h.qrStepFeedback({ ...step(), status: 'SUCCEEDED', errorCode: 'STAFF_QR_NOT_ACCEPTED' }), null);
+});
+
+test('SOS return starts only on a visited branch and disallows the ordinary receiver response', () => {
+  const receiver = { ...step(), stepCodeSnapshot: 'AUTH_RECEIVER', resultJson: { reason: 'NO_FACE' } };
+  const payload = { jobStepId: other, stepCodeSnapshot: 'PAYLOAD_SOS', stepTypeSnapshot: 'HANDLE_PAYLOAD',
+    status: 'RUNNING', resolvedInputsJson: { action: 'UNLOAD', items: [{ item_code: 'BAG', quantity: 1 }] } };
+  const active = { ...job(), steps: [receiver, { ...payload, status: 'PENDING' }] };
+  assert.equal(sos.hasSosHandover(active), false);
+  assert.equal(sos.hasSosHandover({ ...active, selectedJobStepId: other }), true);
+  assert.equal(sos.hasSosHandover({ ...active, status: 'FAILED', selectedJobStepId: null, steps: [{ ...payload, selectedAt: '2026-12-07T10:00:00Z' }] }), true);
+  assert.equal(h.handoffResponse(payload), undefined);
+});
+
+test('SOS QR requires server permission, matching step, purpose and both expiry times', () => {
+  const view = { jobId, status: 'AWAITING_SOS_HANDOVER', jobStatus: 'RUNNING', currentStepCode: 'AUTH_SOS',
+    currentJobStepId: stepId, canRequestQr: true, currentStepExpiresAt: '2026-12-07T10:02:00Z' };
+  const now = Date.parse('2026-12-07T10:00:00Z');
+  const qr = { purpose: 'DELIVERY_SOS', authJobStepId: stepId, expiresAt: '2026-12-07T10:01:00Z', rows: ['01','11'] };
+  assert.equal(sos.validSosQr(view, qr, now), true);
+  for (const change of [{ canRequestQr: false }, { status: 'RETURNING_TO_SOS' }, { currentStepCode: 'PAYLOAD_SOS' },
+    { jobStatus: 'FAILED' }, { currentStepExpiresAt: new Date(now).toISOString() }])
+    assert.equal(sos.validSosQr({ ...view, ...change }, qr, now), false);
+  for (const change of [{ purpose: 'DELIVERY_RECEIVER' }, { authJobStepId: other }, { rows: ['001','1'] }])
+    assert.equal(sos.validSosQr(view, { ...qr, ...change }, now), false);
+  assert.equal(sos.validSosQr(view, qr, Date.parse(qr.expiresAt)), false);
+});
+
+test('SOS handover uses the current cargo snapshot, separate step receipts and server terminal state', () => {
+  const view = { jobId, currentJobStepId: stepId, currentStepCode: 'PAYLOAD_SOS', status: 'AWAITING_SOS_HANDOVER',
+    jobStatus: 'RUNNING', currentStepExpiresAt: '2026-12-07T10:02:00Z' };
+  const now = Date.parse('2026-12-07T10:01:00Z');
+  const items = [{ item_code: 'A', quantity: 2, batch: 'B', unit: 'gói' }];
+  const stepData = { ...step(), stepCodeSnapshot: 'PAYLOAD_SOS', resolvedInputsJson: { items } };
+  const latest = { ...job(), steps: [stepData] };
+  const confirm = sos.handoverConfirmation(view, latest, now);
+  assert.deepEqual(confirm.payload, { responseType: 'PAYLOAD_CONFIRMED', data: { confirmed: true, items } });
+  assert.equal(sos.handoverConfirmation(view, { ...latest, selectedJobStepId: other }, now), null);
+  assert.equal(sos.handoverConfirmation(view, { ...latest, steps: [] }, now), null);
+  const key = sos.sosResponseKey(stepId, actor, confirm.payload);
+  assert.equal(key, sos.sosResponseKey(stepId, actor, structuredClone(confirm.payload)));
+  assert.notEqual(key, sos.sosResponseKey(other, actor, confirm.payload));
+  assert.notEqual(key, sos.sosResponseKey(stepId, actor, { ...confirm.payload, data: { confirmed: true, items: [] } }));
+  for (const [code, responseType, data] of [['CLOSE_SOS','DOOR_CLOSED',{closed:true}], ['VERIFY_SOS','LOCK_CHECKED',{locked:true}]])
+    assert.deepEqual(sos.handoverConfirmation({ ...view, currentStepCode: code }, null, now).payload, { responseType, data });
+  for (const status of ['WAITING_FOR_LOCALIZATION','RETURNING_TO_SOS','RECOVERY_REQUIRED','CANCELLED','RECOVERED_AT_SOS'])
+    assert.equal(sos.handoverConfirmation({ ...view, status }, latest, now), null);
+  assert.equal(sos.handoverConfirmation(view, latest, Date.parse(view.currentStepExpiresAt)), null);
+  assert.equal(sos.handoverLabels.RECOVERED_AT_SOS, 'Đã thu hồi tại SOS');
+});
 const proof = (parts = {}) => {
   const claims = [other, parts.jobId ?? jobId, stepId, parts.purpose ?? 'DELIVERY_SENDER', parts.expires ?? '2100000000'].join('|');
   return 'MARQR1.' + Buffer.from(claims).toString('base64url') + '.' + 'A'.repeat(43);
@@ -808,6 +864,13 @@ test('F3 & F4: Sender shows QR on Face deliveries while Receiver strictly uses F
     nowMs: Date.parse('2026-11-19T12:00:40Z'),
   });
   assert.equal(mismatchState.stage, 'MISMATCH');
+  const noFace = h.evaluateFaceAuthRuntimeState({
+    job: { ...receiverLegFaceJob, steps: [receiverLegFaceJob.steps[0],
+      { ...authReceiverStep, status: 'RUNNING', errorDetailsJson: { reason: 'NO_FACE' } }] },
+    delivery: faceDelivery, currentAccountId: receiverId, nowMs: Date.parse('2026-11-19T12:00:40Z'),
+  });
+  assert.match(noFace.message, /chưa phát hiện thấy khuôn mặt/);
+  assert.doesNotMatch(noFace.title, /chưa khớp/);
   assert.match(mismatchState.message, /không tự chuyển sang QR/);
   assert.equal(h.scanContext(mismatchJob, receiverId, faceDelivery), undefined);
 

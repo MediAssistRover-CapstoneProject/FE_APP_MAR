@@ -49,6 +49,8 @@ import { apiClient } from '../../api/client';
 import { userMessage } from '../../api/userMessage';
 import { StaffOnDutyPicker } from '../../components/staff/StaffOnDutyPicker';
 import { DeliveryCancelAction } from '../../components/delivery/DeliveryCancelAction';
+import { DeliverySosHandoverCard } from '../../components/delivery/DeliverySosHandoverCard';
+import { hasSosHandover } from './deliverySosHandover';
 
 import {
   ScanLine,
@@ -94,6 +96,7 @@ import {
   expectedDeliveryAccount,
   faceAuthContext,
   getDeliveryStepLabel,
+  qrStepFeedback,
   handoffResponse,
   handoffResponseKey,
   isAuthStepCompleted,
@@ -1345,13 +1348,14 @@ export const MissionScreen: React.FC = () => {
   const isFaceJob = activeJobMethod === 'FACE_VERIFICATION';
   const currentStep = activeJob?.steps?.find(step => step.jobStepId === activeJob.selectedJobStepId);
   const currentStepCode = currentStep?.stepCodeSnapshot;
+  const isSosHandover = hasSosHandover(activeJob);
   const runningStep = selectedRunningStep(activeJob);
   const phase = deliveryPhase(runningStep);
   const assignedAccount = expectedDeliveryAccount(activeJob, phase, snapshot?.delivery);
   const myTurn = !assignedAccount || !user?.accountId || assignedAccount === user.accountId.toLowerCase();
   const qrContext = scanContext(activeJob, user?.accountId, snapshot?.delivery);
   const faceContext = isFaceJob ? faceAuthContext(activeJob, user?.accountId, snapshot?.delivery) : undefined;
-  const isFaceStageActive = isFaceJob && isCurrentStepFaceStage(activeJob, snapshot?.delivery);
+  const isFaceStageActive = !isSosHandover && isFaceJob && isCurrentStepFaceStage(activeJob, snapshot?.delivery);
   const faceRuntimeState = isFaceStageActive
     ? evaluateFaceAuthRuntimeState({
         job: activeJob,
@@ -2664,7 +2668,14 @@ export const MissionScreen: React.FC = () => {
                 <Text style={styles.detailCode}>{activeJobInfo.authMethodLabel}</Text>
               </View>
             </View>
+            {isSosHandover ? (
+              isFocused && appState === 'active' && <DeliverySosHandoverCard key={scope + activeJob.jobId} jobId={activeJob.jobId} />
+            ) : <>
             <View style={styles.stepProgressCard}>
+              {!!qrStepFeedback(currentStep) && <Text accessibilityRole="alert" style={styles.error}>{qrStepFeedback(currentStep)}</Text>}
+              {currentStepCode === 'AUTH_RECEIVER' && activeJob.steps?.some(s => s.stepCodeSnapshot === 'PREPARE_SOS') && (
+                <Text style={styles.small}>Người nhận có thể thử lại trong 120 giây. Nếu hết hạn, robot giữ ngăn hàng khóa và chuyển sang quy trình thu hồi tại SOS.</Text>
+              )}
               <View style={styles.stepProgressHeader}>
                 <View style={styles.stepProgressIcon}>
                   {activeJob.status === 'QUEUED' || activeJob.status === 'SUSPENDED' || activeJob.status === 'SUSPENDING' ? (
@@ -2915,6 +2926,7 @@ export const MissionScreen: React.FC = () => {
                   response.data.items.map((item: any, index: number) => <Text key={index} style={styles.small}>{item.item_name || item.item_code || 'Hàng được giao'} · {item.quantity} {item.unit || ''}</Text>)}
               </View>}
             </View>
+            </>}
             <DeliveryCancelAction
               key={`${scope}:${activeJob.jobId}`}
               snapshot={{ job: activeJob, delivery: snapshot?.delivery }}

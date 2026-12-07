@@ -1,6 +1,6 @@
 import type { AlertResponse, IncidentResponse } from '../../api/types';
 import { userMessage } from '../../api/userMessage';
-import { isBatteryAlert } from './sosDecision';
+import { isBatteryAlert, isDeliverySosArrival } from './sosDecision';
 import { buildDayLabels, getCalendarDateParts } from './deliveryNotificationOrganizer';
 import type {
   DeliveryDayGroup,
@@ -25,6 +25,7 @@ export interface SosFacebookFeedEntry {
   timestampMs: number;
   sosSubKind?: 'FALL' | 'GESTURE_SOS' | 'BUTTON_SOS' | 'OTHER';
   deliveryItem?: OrganizedDeliveryNotificationItem;
+  handoverJobId?: string;
   alertItem?: AlertResponse;
   linkedIncident?: IncidentResponse;
 }
@@ -305,6 +306,7 @@ function buildSosEntryStatusLabel(
 
 export function buildSosUnifiedFacebookFeed(params: {
   emergencyAlerts: AlertResponse[];
+  handoverAlerts?: AlertResponse[];
   incidents: IncidentResponse[];
   deliveryItems: OrganizedDeliveryNotificationItem[];
   readKeys: Iterable<string>;
@@ -335,6 +337,21 @@ export function buildSosUnifiedFacebookFeed(params: {
   const seenIncidents = new Set<string>();
   let sosCount = 0;
   let deliveryCount = 0;
+
+  for (const alert of params.handoverAlerts || []) {
+    const jobId = alert.dataJson?.job_id;
+    if (!isDeliverySosArrival(alert) || !alert.alertId || typeof jobId !== 'string' || !jobId.trim()) continue;
+    const id = buildDeliveryReadKey(alert.alertId);
+    deliveryCount += 1;
+    allEntries.push({
+      id, kind: 'DELIVERY', alertId: alert.alertId, handoverJobId: jobId,
+      isUnread: alert.status === 'OPEN' && !readSet.has(id), isActiveEmergency: false,
+      title: 'Robot đã đến điểm SOS', subtitle: 'Mở đơn để tiếp nhận hàng tại phòng SOS.',
+      statusLabel: 'Thu hồi hàng',
+      relativeTime: formatFacebookRelativeTime(alert.createdAt, nowMs, params.tzOffsetMinutes),
+      timestampMs: parseTimestampMs(alert.createdAt),
+    });
+  }
 
   for (const alert of params.emergencyAlerts || []) {
     if (!alert?.alertId) continue;

@@ -1,0 +1,66 @@
+import { useEffect, useState } from 'react';
+import { fetch as streamFetch } from 'expo/fetch';
+import { ENDPOINTS } from '../../api/endpoints';
+import { alertApi } from '../../api/modules/alert.api';
+import type { AlertResponse } from '../../api/types';
+import { DELIVERY_SOS_ARRIVAL, isDeliverySosArrival } from './sosDecision';
+
+const empty: AlertResponse[] = [];
+
+async function watchAlerts(baseUrl: string, token: string, signal: AbortSignal, refresh: () => void) {
+  const res = await streamFetch(baseUrl + ENDPOINTS.STAFF.NOTIFICATION_EVENTS, {
+    headers: { Accept: 'text/event-stream', Authorization: `Bearer ${token}` }, signal,
+  });
+  if (!res.ok || !res.body) return;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (!signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() || '';
+      if (frames.some(frame => /^event:[ \t]*alerts[ \t]*\r?$/m.test(frame))) refresh();
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export function useDeliverySosAlerts(scope: string, active: boolean, baseUrl: string, token: string | null) {
+  const [result, setResult] = useState<{ scope: string; rows: AlertResponse[] } | null>(null);
+  useEffect(() => {
+    if (!scope || !active || !token) return;
+    const controller = new AbortController();
+    const current = () => !controller.signal.aborted;
+    let inFlight = false;
+    let dirty = false;
+    const refresh = async () => {
+      if (!current()) return;
+      if (inFlight) { dirty = true; return; }
+      inFlight = true;
+      try {
+        const rows = await alertApi.getAllAlerts({ type: DELIVERY_SOS_ARRIVAL, status: 'OPEN' }, current);
+        if (current()) setResult({ scope, rows: rows.filter(a => isDeliverySosArrival(a) && a.status === 'OPEN') });
+      } catch (e) {
+        if (current() && [401, 403].includes((e as { status?: number })?.status || 0)) setResult(null);
+      } finally {
+        inFlight = false;
+        if (dirty) { dirty = false; void refresh(); }
+      }
+    };
+    let reconnect: ReturnType<typeof setTimeout>;
+    const connect = async () => {
+      try { await watchAlerts(baseUrl, token, controller.signal, refresh); }
+      catch { /* The REST poll also catches up on interrupted streams. */ }
+      if (current()) reconnect = setTimeout(connect, 30_000);
+    };
+    void refresh();
+    void connect();
+    const poll = setInterval(refresh, 20_000);
+    return () => { controller.abort(); clearTimeout(reconnect); clearInterval(poll); };
+  }, [scope, active, baseUrl, token]);
+  return scope && token && result?.scope === scope ? result.rows : empty;
+}

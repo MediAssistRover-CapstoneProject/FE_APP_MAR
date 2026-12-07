@@ -11,7 +11,7 @@ import {
   Vibration,
   View,
 } from 'react-native';
-import Svg, { Rect } from 'react-native-svg';
+import { StaffQrMatrix } from './StaffQrMatrix';
 import WebView from 'react-native-webview';
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
 import {
@@ -33,7 +33,8 @@ import { dispatchApi } from '../../api/modules/dispatch.api';
 import { QR_JOB_POLL_MS, QR_WAITING_POLL_MS } from '../../api/pollingPolicy';
 import type { JobResponse } from '../../api/types';
 import { useAuthStore } from '../../store/useAuthStore';
-import { isAuthStepCompleted } from '../../screens/main/deliveryHandoff';
+import { isAuthStepCompleted, qrStepFeedback, qrRejectionMessage } from '../../screens/main/deliveryHandoff';
+import { hasSosHandover } from '../../screens/main/deliverySosHandover';
 import { playNativeSuccessChime, preloadNativeSuccessChime } from './nativeSuccessChime';
 import { playWebSuccessChime, QR_SUCCESS_AUDIO_HTML } from './qrSuccessSound';
 
@@ -71,6 +72,7 @@ export const QRScannerModal = ({
   const [qrLoading, setQrLoading] = useState(false);
   const [qrData, setQrData] = useState<StaffPhoneQrResponse | null>(null);
   const [qrError, setQrError] = useState('');
+  const [scanFeedback, setScanFeedback] = useState<string | null>(null);
   const [isWaitingForRobot, setIsWaitingForRobot] = useState(false);
   const [secondsRemaining, setSecondsRemaining] = useState<number | null>(null);
 
@@ -81,6 +83,8 @@ export const QRScannerModal = ({
   const [isQrVerified, setIsQrVerified] = useState(false);
   const locked = useRef(false);
   const mounted = useRef(true);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const verifiedTriggeredRef = useRef(false);
   const vibratedRef = useRef(false);
   const chimeStartedRef = useRef(false);
@@ -251,6 +255,13 @@ export const QRScannerModal = ({
       if (!mounted.current) return;
       const rawMsg = String(err?.message || '');
       const status = err?.status;
+      const feedback = qrRejectionMessage(rawMsg) || qrRejectionMessage(err?.code);
+      if (feedback) {
+        setQrData(null);
+        setIsWaitingForRobot(false);
+        setQrError(feedback);
+        return;
+      }
 
       if (status === 403 || rawMsg.includes('403') || rawMsg.toLowerCase().includes('unauthorized') || rawMsg.toLowerCase().includes('not assigned')) {
         setIsWaitingForRobot(false);
@@ -259,11 +270,8 @@ export const QRScannerModal = ({
         return;
       }
 
-      const isAuthStepError =
-        rawMsg.includes('AUTHENTICATE') ||
-        rawMsg.includes('schema 3') ||
-        status === 400 ||
-        status === 422;
+      const isAuthStepError = rawMsg.includes('requires an active schema 3 delivery AUTHENTICATE step') ||
+        rawMsg.includes('requires the selected, unexpired AUTHENTICATE step');
 
       if (isAuthStepError) {
         setIsWaitingForRobot(true);
@@ -326,17 +334,31 @@ export const QRScannerModal = ({
 
   // Chỉ theo dõi nhanh Job (1.5s/lần) khi đang hiện QR cho Robot quét (MissionScreen đã tạm dừng poll bên dưới)
   useEffect(() => {
-    if (isQrVerified || !jobId || !stepId || activeTab !== 'show_qr' || !qrData) return;
+    if (isQrVerified || !jobId || !stepId) return;
+    if (purpose !== 'DELIVERY_RECEIVER' && (activeTab !== 'show_qr' || !qrData)) return;
     let cancelled = false;
+    let pending = false;
     const pollJobProgress = async () => {
+      if (pending) return;
+      pending = true;
       try {
         const latestJob = await dispatchApi.getJobDetail(jobId);
         if (cancelled || !mounted.current) return;
+        if (purpose === 'DELIVERY_RECEIVER' && hasSosHandover(latestJob)) {
+          setScanFeedback(null);
+          onCloseRef.current();
+          return;
+        }
         if (isAuthStepCompleted(latestJob, stepId, purpose)) {
+          setScanFeedback(null);
           triggerVerificationSuccess();
+        } else {
+          setScanFeedback(qrStepFeedback(latestJob.steps?.find(s => s.jobStepId === stepId && s.jobStepId === latestJob.selectedJobStepId)));
         }
       } catch {
         // Giữ nguyên màn hình chờ nếu rớt mạng tạm thời
+      } finally {
+        pending = false;
       }
     };
     const timer = setInterval(() => {
@@ -360,7 +382,7 @@ export const QRScannerModal = ({
       }
     } catch (err: any) {
       if (!mounted.current) return;
-      setCameraError(userMessage(err, 'Không thể xác thực mã QR giao nhận.'));
+      setCameraError(qrRejectionMessage(err?.message) || qrRejectionMessage(err?.code) || userMessage(err, 'Không thể xác thực mã QR giao nhận.'));
       setScanState('error');
     }
   };
@@ -550,18 +572,10 @@ export const QRScannerModal = ({
                     </View>
                   ) : qrData && qrMatrixSize > 0 ? (
                     <View style={styles.qrVisualContainer}>
+                      {!!scanFeedback && <Text accessibilityRole="alert" style={styles.error}>{scanFeedback}</Text>}
                       {/* Khung vẽ ma trận SVG QR chính xác từ Server */}
                       <View style={styles.svgQrWrapper}>
-                        <Svg width={250} height={250} viewBox={`0 0 ${qrMatrixSize} ${qrMatrixSize}`}>
-                          <Rect width={qrMatrixSize} height={qrMatrixSize} fill="#FFFFFF" />
-                          {qrData.rows.map((row, y) =>
-                            row.split('').map((val, x) =>
-                              val === '1' ? (
-                                <Rect key={`${x}-${y}`} x={x} y={y} width={1} height={1} fill="#000000" />
-                              ) : null
-                            )
-                          )}
-                        </Svg>
+                        <StaffQrMatrix rows={qrData.rows} />
                       </View>
 
                       {/* Đồng hồ đếm ngược */}

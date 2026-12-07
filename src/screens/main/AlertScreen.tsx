@@ -48,6 +48,9 @@ import { SwipeableOverlaySheet } from '../../components/common/SwipeableOverlayS
 import { incidentApi } from '../../api/modules/incident.api';
 import { alertApi, isRestrictedIntrusion } from '../../api/modules/alert.api';
 import { SosNotificationTimeline } from '../../components/alerts/SosNotificationTimeline';
+import { DeliverySosHandoverCard } from '../../components/delivery/DeliverySosHandoverCard';
+import { MobileBottomSheet } from '../../components/common/MobileBottomSheet';
+import { useDeliverySosAlerts } from './useDeliverySosAlerts';
 import { useRestrictedIntrusions } from './useRestrictedIntrusions';
 import { deliveryApi, type DeliveryResponse } from '../../api/modules/delivery.api';
 import { dispatchApi } from '../../api/modules/dispatch.api';
@@ -126,6 +129,7 @@ import {
   getFallConfirmationActionState,
   getMediaViewerPolicyForMode,
   isBatteryAlert,
+  isDeliverySosArrival,
   isCameraViewOnlyEmergency,
   isNonVoluntaryEndReason,
   isSosButtonIncident,
@@ -302,7 +306,8 @@ export const AlertScreen: React.FC = () => {
   );
   const appStateRef = useRef<AppStateStatus>(appState);
 
-  const signedIn = useAuthStore((s) => Boolean(s.token));
+  const token = useAuthStore((s) => s.token);
+  const signedIn = !!token;
   const currentUser = useAuthStore((s) => s.user);
   const currentServerUrl = apiClient.getBaseUrl();
   const currentAccountKey = currentUser?.accountId || currentUser?.username;
@@ -347,6 +352,7 @@ export const AlertScreen: React.FC = () => {
   const [normalUnreadOnly, setNormalUnreadOnly] = useState(false);
   const [sosSubView, setSosSubView] = useState<'fb_feed' | 'emergency'>('fb_feed');
   const [sosFeedFilter, setSosFeedFilter] = useState<SosFeedFilterTab>('all');
+  const [openHandover, setOpenHandover] = useState<{ scope: string; jobId: string } | null>(null);
   const pendingAlertScrollKey = useRef<string | null>(null);
   const [selectedDeliveryMonth, setSelectedDeliveryMonth] = useState<string>('ALL');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -1662,6 +1668,10 @@ export const AlertScreen: React.FC = () => {
   const alertPollingPlan = getAlertPollingPlan({ isFocused, appState });
   const zoneShift = signedIn ? activeRestrictedAlertShift(currentUser, staffMe, rooms) : undefined;
   const intrusionScope = zoneShift ? deliveryScopeKey + ':' + zoneShift.shiftId : '';
+  const sosAlerts = useDeliverySosAlerts(intrusionScope, appState === 'active', currentServerUrl, token);
+  const handoverAlerts = React.useMemo(() => sosAlerts.filter(alert =>
+    !!alert.dataJson?.job_id && alertRecipientsIncludesAccount(alert, currentUser?.accountId)
+  ), [sosAlerts, currentUser?.accountId]);
   const shiftEndsAt = zoneShift?.endsAt;
   useEffect(() => {
     if (!shiftEndsAt) return;
@@ -1762,7 +1772,7 @@ export const AlertScreen: React.FC = () => {
         if (accountAtStart && userAccountIdRef.current !== accountAtStart) return;
 
         const hasActiveEmergencyOpen = openAlerts.some(
-          (a) => !isDeliveryNotificationAlert(a) && !isBatteryAlert(a)
+          (a) => !isDeliveryNotificationAlert(a) && !isDeliverySosArrival(a) && !isBatteryAlert(a)
         );
         const now = Date.now();
         if (hasActiveEmergencyOpen || now - lastIdleMediaSessionPollAtRef.current >= 18_000) {
@@ -2471,7 +2481,7 @@ export const AlertScreen: React.FC = () => {
     const seenIncidentIds = new Set<string>();
     const result: AlertResponse[] = [];
     for (const a of liveAlerts) {
-      if (isDeliveryNotificationAlert(a)) continue;
+      if (isDeliveryNotificationAlert(a) || isDeliverySosArrival(a)) continue;
       if (a.incidentId && !isBatteryAlert(a)) {
         if (seenIncidentIds.has(a.incidentId)) continue;
         seenIncidentIds.add(a.incidentId);
@@ -2695,13 +2705,14 @@ export const AlertScreen: React.FC = () => {
     () =>
       buildSosUnifiedFacebookFeed({
         emergencyAlerts: displayAlerts,
+        handoverAlerts,
         incidents: liveIncidents,
         deliveryItems: organizedDeliveryFeed.items,
         readKeys: bellReadKeys,
         filter: sosFeedFilter,
         nowMs,
       }),
-    [displayAlerts, liveIncidents, organizedDeliveryFeed.items, bellReadKeys, sosFeedFilter, nowMs]
+    [displayAlerts, handoverAlerts, liveIncidents, organizedDeliveryFeed.items, bellReadKeys, sosFeedFilter, nowMs]
   );
 
   const intrusionKeys = React.useMemo(() => intrusions.map(a => 'zone:' + a.alertId), [intrusions]);
@@ -2714,8 +2725,8 @@ export const AlertScreen: React.FC = () => {
         isSosDuty,
         organizedDeliveryItems: organizedDeliveryFeed.items,
         emergencyAlerts: displayAlerts,
-      }).concat(intrusionKeys),
-    [isSosDuty, organizedDeliveryFeed.items, displayAlerts, intrusionKeys]
+      }).concat(intrusionKeys, handoverAlerts.map(a => buildDeliveryReadKey(a.alertId))),
+    [isSosDuty, organizedDeliveryFeed.items, displayAlerts, intrusionKeys, handoverAlerts]
   );
 
   useEffect(() => {
@@ -2992,6 +3003,10 @@ export const AlertScreen: React.FC = () => {
       if (entry.id) {
         markBellKeysRead([entry.id]);
       }
+      if (entry.handoverJobId && intrusionScope) {
+        setOpenHandover({ scope: intrusionScope, jobId: entry.handoverJobId });
+        return;
+      }
       if (entry.kind === 'DELIVERY' && entry.deliveryItem) {
         handleOpenDeliveryOrderFromNotification(entry.deliveryItem);
         return;
@@ -3004,7 +3019,7 @@ export const AlertScreen: React.FC = () => {
       }
       setSosSubView('emergency');
     },
-    [markBellKeysRead, handleOpenDeliveryOrderFromNotification]
+    [markBellKeysRead, handleOpenDeliveryOrderFromNotification, intrusionScope]
   );
 
   const handleLockStaleDeliveryNotification = useCallback(
@@ -3255,9 +3270,9 @@ export const AlertScreen: React.FC = () => {
       return renderFacebookDeliveryRow(entry.deliveryItem, entry.isUnread, { timeLabel: time });
     }
     const isBattery = entry.kind === 'SYSTEM';
-    const Icon = isBattery ? BatteryLow : ShieldAlert;
-    const color = entry.isUnread || entry.isActiveEmergency ? (isBattery ? '#92400E' : '#B91C1C') : '#475569';
-    const backgroundColor = entry.isUnread ? (isBattery ? '#FEF3C7' : '#FEE2E2') : '#F1F5F9';
+    const Icon = entry.handoverJobId ? PackageCheck : isBattery ? BatteryLow : ShieldAlert;
+    const color = entry.handoverJobId ? '#116B76' : entry.isUnread || entry.isActiveEmergency ? (isBattery ? '#92400E' : '#B91C1C') : '#475569';
+    const backgroundColor = entry.handoverJobId ? '#DDF5F1' : entry.isUnread ? (isBattery ? '#FEF3C7' : '#FEE2E2') : '#F1F5F9';
     return (
       <TouchableOpacity style={[styles.fbNotifRow, entry.isUnread && styles.fbNotifRowUnread]}
         accessibilityRole="button" onPress={() => handlePressSosFeedEntry(entry)} activeOpacity={0.82}>
@@ -3617,6 +3632,13 @@ export const AlertScreen: React.FC = () => {
     <View style={styles.container}>
       <StaffHeader />
 
+      {isFocused && appState === 'active' && openHandover && openHandover.scope === intrusionScope && (
+          <MobileBottomSheet visible title="Bàn giao hàng tại SOS" onClose={() => setOpenHandover(null)}>
+            {({ onScroll }) => <ScrollView onScroll={onScroll} contentContainerStyle={{ padding: 16 }}>
+              <DeliverySosHandoverCard key={openHandover.scope + openHandover.jobId} jobId={openHandover.jobId} responderAccountId={currentUser?.accountId} />
+            </ScrollView>}
+          </MobileBottomSheet>
+      )}
       <View style={styles.sosSubTabBar}>
         <TouchableOpacity
           style={[styles.sosSubTabBtn, sosSubView === 'fb_feed' && styles.sosSubTabBtnActiveBlue]}

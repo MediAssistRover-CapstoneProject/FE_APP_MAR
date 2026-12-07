@@ -25,8 +25,10 @@ function loadTsModule(relPath, mocks = {}) {
 
 const readFile = (rel) => fs.readFileSync(path.resolve(__dirname, '..', rel), 'utf8');
 
-const patrolHelper = loadTsModule('src/screens/main/staffPatrolMissionHelper.ts');
 const scheduleHelper = loadTsModule('src/screens/main/patrolScheduleHelper.ts');
+const patrolHelper = loadTsModule('src/screens/main/staffPatrolMissionHelper.ts', {
+  './patrolScheduleHelper': scheduleHelper,
+});
 
 test('Staff sees server-published bindings even before facility names or map coordinates load', () => {
   const workflowId = '79b00965-df7f-4e10-b5c6-ebe7ebe3f72e';
@@ -54,7 +56,24 @@ test('Staff sees server-published bindings even before facility names or map coo
     savedRoutes: [{ ...params.savedRoutes[0], inputs: bad }] }), []);
 });
 
-test('Staff rechecks the exact approved route and robot when creating, activating and retrying', async () => {
+test('Staff map selection uses current server status even with an offline robot and a stale preferred map', () => {
+  const maps = ['INACTIVE', 'ACTIVE', 'ARCHIVED', 'DRAFT', 'ACTIVE'].map((status, i) => ({ mapId: 'map-' + i, status }));
+  const selection = patrolHelper.selectStaffPatrolMaps(maps, 'map-0');
+  assert.deepEqual(selection.maps, [maps[1], maps[4]]);
+  assert.equal(selection.selected, maps[1]);
+  assert.equal(patrolHelper.selectStaffPatrolMaps(maps, 'map-4').selected, maps[4]);
+  assert.equal(patrolHelper.selectStaffPatrolMaps([maps[0]], 'map-0').selected, null);
+  assert.equal(patrolHelper.selectStaffPatrolMaps([], 'map-1').selected, null);
+  const workflowId = '79b00965-df7f-4e10-b5c6-ebe7ebe3f72e';
+  const params = { staffView: true, activeMap: selection.selected, publishedWorkflows: [], checkpointCatalog: [],
+    savedRoutes: maps.map(map => ({ routeId: map.mapId, workflowId, inputs: { map_id: map.mapId, checkpoints: [{ endpoint_id: 'door' }] } })) };
+  const flows = patrolHelper.buildAdminPatrolFlowCatalog(params);
+  assert.deepEqual(flows.map(f => f.mapId), ['map-1']);
+  assert.deepEqual(scheduleHelper.validateStaffAdminFlowSelection({ adminFlow: flows[0], maps: selection.maps,
+    mapId: 'map-1', robotId: 'robot', robots: [{ robotId: 'robot', status: 'OFFLINE' }], timing: 'NOW' }), []);
+});
+
+test('Staff rechecks the exact approved route, active map and robot when creating, activating and retrying', async () => {
   const workflowId = '79b00965-df7f-4e10-b5c6-ebe7ebe3f72e';
   const inputs = { map_id: 'map-a', checkpoints: [{ endpoint_id: 'one' }, { endpoint_id: 'two' }] };
   const body = { workflowId, robotId: 'robot-a', scheduleCode: 'once', inputTemplateJson: inputs, priority: 5 };
@@ -62,7 +81,9 @@ test('Staff rechecks the exact approved route and robot when creating, activatin
   let routes = [{ routeId: 'a', workflowId, inputs: { checkpoints: inputs.checkpoints, map_id: 'map-a' } }];
   let grants = ['robot-a'];
   let fixedActive = true;
-  const { verifyStaffPatrolAttempt } = loadTsModule('src/screens/main/staffPatrolAccess.ts', {
+  let mapStatus = 'ACTIVE';
+  const { verifyStaffPatrolAttempt, verifyStaffPatrolAccess } = loadTsModule('src/screens/main/staffPatrolAccess.ts', {
+    '../../api/modules/facility.api': { facilityApi: { getMapDetail: async mapId => ({ mapId, status: mapStatus }) } },
     '../../api/modules/auth.api': { authApi: { getMe: async () => ({
       role: 'STAFF', accountId: 'staff-a', patrolScheduleRobotIds: grants,
     }) } },
@@ -103,6 +124,15 @@ test('Staff rechecks the exact approved route and robot when creating, activatin
   assert.deepEqual(writes, ['create', 'activate']);
   const fixed = { ...attempt, flowId: 'workflow:' + workflowId, body: { ...body, inputTemplateJson: {} } };
   await verifyStaffPatrolAttempt(fixed, 'staff-a', 'map-a');
+  writes.length = 0;
+  await assert.rejects(scheduleHelper.continuePatrolSubmission(attempt, {
+    ...deps, createSchedule: async () => { writes.push('create'); mapStatus = 'INACTIVE'; return saved; },
+  }), /không còn hoạt động/);
+  assert.deepEqual(writes, ['create']);
+  await assert.rejects(verifyStaffPatrolAccess(body, 'staff-a'), /không còn hoạt động/);
+  await assert.rejects(verifyStaffPatrolAccess(fixed.body, 'staff-a'), /không còn hoạt động/);
+  await assert.rejects(verifyStaffPatrolAttempt(fixed, 'staff-a', ''), /bản đồ/);
+  mapStatus = 'ACTIVE';
   fixedActive = false;
   await assert.rejects(verifyStaffPatrolAttempt(fixed, 'staff-a', 'map-a'));
 });
@@ -849,8 +879,7 @@ test('5. buildAdminPatrolFlowCatalog chỉ lấy Workflow thật của Admin (b�
   assert.equal(adminFlows[1].lockedRounds, 2);
   assert.equal(adminFlows[1].lockedSpeedMps, 0.2);
 
-  // Phát hiện chính xác workflow của Admin đang gắn ở bản đồ cũ INACTIVE
-  const otherMapWfs = patrolHelper.listOtherMapAdminPatrolWorkflows({
+  const otherMapParams = {
     activeMap: SAMPLE_MAP,
     publishedWorkflows,
     workflowDetailsById,
@@ -858,11 +887,15 @@ test('5. buildAdminPatrolFlowCatalog chỉ lấy Workflow thật của Admin (b�
       SAMPLE_MAP,
       { mapId: 'map-old-inactive', mapName: 'Test tu quet TF 01-12', status: 'INACTIVE' },
     ],
+  };
+  assert.deepEqual(patrolHelper.listOtherMapAdminPatrolWorkflows(otherMapParams), []);
+  const otherMapWfs = patrolHelper.listOtherMapAdminPatrolWorkflows({
+    ...otherMapParams, maps: otherMapParams.maps.map(map => ({ ...map, status: 'ACTIVE' })),
   });
   assert.equal(otherMapWfs.length, 1);
   assert.equal(otherMapWfs[0].workflowName, 'đi');
   assert.equal(otherMapWfs[0].mapName, 'Test tu quet TF 01-12');
-  assert.equal(otherMapWfs[0].mapStatus, 'INACTIVE');
+  assert.equal(otherMapWfs[0].mapStatus, 'ACTIVE');
 
   // Chặn nếu thiếu adminFlow khi requireAdminFlow = true
   assert.match(
@@ -1668,4 +1701,305 @@ test('extractAdminPatrolWorkflowMapId hỗ trợ đủ patrol_definition, defaul
     }),
     'map-mapping'
   );
+});
+
+test('Chạy tuần tra ngay cho Staff xác minh song song và bắt job mới ngay để mở SSE', async () => {
+  const workflowId = '79b00965-df7f-4e10-b5c6-ebe7ebe3f72e';
+  const mapId = 'map-a';
+  const inputs = { map_id: mapId, checkpoints: [{ endpoint_id: 'one' }, { endpoint_id: 'two' }] };
+  const body = { workflowId, robotId: 'robot-a', scheduleCode: 'once', inputTemplateJson: inputs, priority: 5 };
+
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let grants = ['robot-a'];
+  let routesError = null;
+  const track = (fn) => async (...args) => {
+    inFlight += 1;
+    maxConcurrent = Math.max(maxConcurrent, inFlight);
+    try {
+      await new Promise((r) => setTimeout(r, 25));
+      return await fn(...args);
+    } finally {
+      inFlight -= 1;
+    }
+  };
+
+  const { verifyStaffPatrolAccess } = loadTsModule('src/screens/main/staffPatrolAccess.ts', {
+    '../../api/modules/facility.api': {
+      facilityApi: { getMapDetail: track(async (id) => ({ mapId: id, status: 'ACTIVE' })) },
+    },
+    '../../api/modules/auth.api': {
+      authApi: {
+        getMe: track(async () => ({
+          role: 'STAFF',
+          accountId: 'staff-a',
+          patrolScheduleRobotIds: grants,
+        })),
+      },
+    },
+    '../../api/modules/patrol.api': {
+      patrolApi: {
+        getPublishedPatrolRoutes: track(async () => {
+          if (routesError) throw routesError;
+          return [{ routeId: 'a', workflowId, inputs }];
+        }),
+        getPublishedWorkflowDetail: track(async () => ({
+          workflow: {
+            workflowId,
+            workflowCode: 'WF_PATROL_A',
+            serviceType: 'PATROL',
+            status: 'PUBLISHED',
+            acceptsNewJobs: true,
+            defaultInputsJson: { map_id: mapId },
+          },
+        })),
+      },
+    },
+    './staffPatrolMissionHelper': patrolHelper,
+    './patrolScheduleHelper': scheduleHelper,
+  });
+
+  await verifyStaffPatrolAccess(body, 'staff-a', 'route:a', mapId, 5);
+  assert.ok(maxConcurrent >= 2, `Expected concurrent HTTP reads (>=2), got ${maxConcurrent}`);
+
+  // Profile grant error takes precedence even when routes fetch fails concurrently
+  grants = [];
+  routesError = new Error('network error');
+  await assert.rejects(
+    verifyStaffPatrolAccess(body, 'staff-a', 'route:a', mapId, 5),
+    /chưa được cấp quyền tuần tra/
+  );
+
+  // findSpawnedPatrolJobForSchedule matches scheduleId first and safely falls back to recent open patrol job
+  const submittedAtMs = Date.UTC(2026, 11, 7, 3, 0, 0);
+  const watch = {
+    scheduleId: 'sch-now',
+    workflowId,
+    robotId: 'robot-a',
+    submittedAtMs,
+    expiresAtMs: submittedAtMs + scheduleHelper.IMMEDIATE_PATROL_POLL_WINDOW_MS,
+  };
+  const oldCompleted = {
+    jobId: 'job-old',
+    workflowId,
+    robotId: 'robot-a',
+    status: 'SUCCEEDED',
+    queuedAt: new Date(submittedAtMs - 60_000).toISOString(),
+  };
+  const otherRobot = {
+    jobId: 'job-other-robot',
+    workflowId,
+    robotId: 'robot-b',
+    status: 'QUEUED',
+    queuedAt: new Date(submittedAtMs + 1_000).toISOString(),
+  };
+  const matchedBySchedule = {
+    jobId: 'job-exact',
+    scheduleId: 'sch-now',
+    workflowId,
+    robotId: 'robot-a',
+    status: 'RUNNING',
+  };
+  assert.equal(
+    scheduleHelper.findSpawnedPatrolJobForSchedule([oldCompleted, otherRobot, matchedBySchedule], watch)?.jobId,
+    'job-exact'
+  );
+
+  const fallbackOpen = {
+    jobId: 'job-fallback',
+    workflowId,
+    robotId: 'robot-a',
+    status: 'QUEUED',
+    queuedAt: new Date(submittedAtMs + 2_000).toISOString(),
+  };
+  assert.equal(
+    scheduleHelper.findSpawnedPatrolJobForSchedule([oldCompleted, otherRobot, fallbackOpen], watch)?.jobId,
+    'job-fallback'
+  );
+  assert.equal(scheduleHelper.findSpawnedPatrolJobForSchedule([oldCompleted, otherRobot], watch), null);
+
+  // Static guards for fast burst-polling + Staff SSE tab wiring
+  const wsSrc = readFile('src/components/patrol/StaffPatrolWorkspace.tsx');
+  assert.match(wsSrc, /IMMEDIATE_PATROL_POLL_INTERVAL_MS/);
+  assert.match(wsSrc, /findSpawnedPatrolJobForSchedule/);
+  assert.doesNotMatch(wsSrc, /scheduleApi\.getScheduleDetail\(id,\s*true\)/);
+
+  const modalSrc = readFile('src/components/patrol/PatrolScheduleModal.tsx');
+  assert.match(modalSrc, /IMMEDIATE_PATROL_POLL_INTERVAL_MS/);
+  assert.match(modalSrc, /findSpawnedPatrolJobForSchedule/);
+  assert.match(modalSrc, /getPatrolJobDetail\(targetJobId,\s*isAdmin\)/);
+  assert.match(modalSrc, /if \(immediate\)[\s\S]{0,600}setTab\('live'\)/);
+});
+
+test('aggregatePatrolMissions cập nhật chuẩn 0/3 -> 1/3 -> 2/3 -> 3/3 cho WF_PATROL_TEMPLATE_V5 và WF_PATROL_V2_* (nhóm điểm + lịch cố định)', () => {
+  const wfV5Id = 'wf-v5-id';
+  const wfFixedV2Id = 'wf-fixed-v2-id';
+  const mapId = SAMPLE_MAP.mapId;
+  const groups = [
+    { endpointGroupId: 'grp-xray', mapId, roomId: 'room-xray', groupCode: 'GRP_XR', groupName: 'Nhóm X-quang', active: true },
+  ];
+  const groupMembers = [
+    { endpointGroupId: 'grp-xray', endpointId: 'ep-xray-1', mapId, sequenceNo: 1, active: true },
+    { endpointGroupId: 'grp-xray', endpointId: 'ep-xray-2', mapId, sequenceNo: 2, active: true },
+  ];
+
+  const v5Job = {
+    jobId: 'job-v5-route',
+    workflowId: wfV5Id,
+    workflowCode: 'WF_PATROL_TEMPLATE_V5',
+    mapId,
+    robotId: 'robot-1',
+    jobCode: 'JPAT1',
+    status: 'RUNNING',
+    priority: 5,
+    queuedAt: '2026-12-07T07:10:00Z',
+    inputJson: {
+      map_id: mapId,
+      checkpoints: [
+        { endpoint_id: 'ep-er' },
+        { endpoint_group_id: 'grp-xray' },
+        { endpoint_id: 'ep-lobby' },
+      ],
+      patrol_repeat_count: 1,
+    },
+  };
+
+  // Stage 1/3: Điểm 1 DONE, đang tới điểm 2 (nhóm điểm Phòng X-quang), điểm 3 Chưa tới
+  const summaryStage1 = patrolHelper.aggregatePatrolMissions({
+    jobs: [v5Job],
+    jobDetailsById: {
+      [v5Job.jobId]: {
+        job: { ...v5Job, selectedJobStepId: 'st-m2' },
+        steps: [
+          { jobStepId: 'st-c1', stepCodeSnapshot: 'CHECKPOINT_1', stepTypeSnapshot: 'CHECK_CONDITION', status: 'SUCCEEDED', executionSequenceNo: 1 },
+          { jobStepId: 'st-m1', stepCodeSnapshot: 'MOVE_1', stepTypeSnapshot: 'MOVE', status: 'SUCCEEDED', executionSequenceNo: 2, endedAt: '2026-12-07T07:11:00Z', resolvedInputsJson: { endpoint_id: 'ep-er' } },
+          { jobStepId: 'st-c2', stepCodeSnapshot: 'CHECKPOINT_2', stepTypeSnapshot: 'CHECK_CONDITION', status: 'SUCCEEDED', executionSequenceNo: 3 },
+          { jobStepId: 'st-m2', stepCodeSnapshot: 'GROUP_2_MOVE', stepTypeSnapshot: 'MOVE', status: 'RUNNING', executionSequenceNo: 4, startedAt: '2026-12-07T07:11:02Z', resolvedInputsJson: { endpoint_id: 'ep-xray-1' } },
+        ],
+        patrol: { round: 1, repeatCount: 1 },
+      },
+    },
+    workflowDetailsById: {
+      [wfV5Id]: { workflow: { workflowId: wfV5Id, workflowCode: 'WF_PATROL_TEMPLATE_V5', workflowName: 'Tuyến 3 điểm', defaultInputsJson: { patrol_repeat_count: 1 } } },
+    },
+    endpoints: SAMPLE_ENDPOINTS,
+    rooms: SAMPLE_ROOMS,
+    endpointGroups: groups,
+    groupMembers,
+  })[0];
+
+  assert.equal(summaryStage1.completedStops, 1);
+  assert.equal(summaryStage1.totalStops, 3);
+  assert.equal(summaryStage1.jobId, v5Job.jobId);
+  assert.match(summaryStage1.statusDetail, /1\/3 điểm/);
+  assert.equal(summaryStage1.stops[0].status, 'DONE');
+  assert.equal(summaryStage1.stops[0].statusLabel, 'Đã hoàn thành');
+  assert.equal(summaryStage1.stops[1].status, 'RUNNING');
+  assert.equal(summaryStage1.stops[1].label, 'Phòng X-quang');
+  assert.equal(summaryStage1.stops[1].xM, 8.2);
+  assert.equal(summaryStage1.stops[2].status, 'QUEUED');
+  assert.equal(summaryStage1.stops[2].statusLabel, 'Chưa tới');
+
+  // Stage 2/3: Điểm 1 & 2 DONE (qua SENSE/MOVE), đang tới điểm 3
+  const summaryStage2 = patrolHelper.aggregatePatrolMissions({
+    jobs: [v5Job],
+    jobDetailsById: {
+      [v5Job.jobId]: {
+        job: { ...v5Job, selectedJobStepId: 'st-m3' },
+        steps: [
+          { jobStepId: 'st-m1', stepCodeSnapshot: 'MOVE_1', stepTypeSnapshot: 'MOVE', status: 'SUCCEEDED', executionSequenceNo: 1, resolvedInputsJson: { endpoint_id: 'ep-er' } },
+          { jobStepId: 'st-m2', stepCodeSnapshot: 'GROUP_2_MOVE', stepTypeSnapshot: 'MOVE', status: 'SUCCEEDED', executionSequenceNo: 2, resolvedInputsJson: { endpoint_id: 'ep-xray-2' } },
+          { jobStepId: 'st-m3', stepCodeSnapshot: 'MOVE_3', stepTypeSnapshot: 'MOVE', status: 'RUNNING', executionSequenceNo: 3, resolvedInputsJson: { endpoint_id: 'ep-lobby' } },
+        ],
+        patrol: { round: 1, repeatCount: 1 },
+      },
+    },
+    workflowDetailsById: {
+      [wfV5Id]: { workflow: { workflowId: wfV5Id, workflowCode: 'WF_PATROL_TEMPLATE_V5', workflowName: 'Tuyến 3 điểm', defaultInputsJson: { patrol_repeat_count: 1 } } },
+    },
+    endpoints: SAMPLE_ENDPOINTS,
+    rooms: SAMPLE_ROOMS,
+    endpointGroups: groups,
+    groupMembers,
+  })[0];
+  assert.equal(summaryStage2.completedStops, 2);
+  assert.equal(summaryStage2.totalStops, 3);
+  assert.match(summaryStage2.statusDetail, /2\/3 điểm/);
+  assert.equal(summaryStage2.stops[1].status, 'DONE');
+  assert.equal(summaryStage2.stops[2].status, 'RUNNING');
+
+  // Fixed workflow WF_PATROL_V2_* từ lịch hẹn (inputJson rỗng {}) vẫn tách đủ 3 điểm & 2/3 DONE
+  const fixedScheduleJob = {
+    jobId: 'job-fixed-v2',
+    workflowId: wfFixedV2Id,
+    workflowCode: 'WF_PATROL_V2_FIXED',
+    mapId,
+    robotId: 'robot-1',
+    jobCode: 'JPAT2',
+    status: 'RUNNING',
+    priority: 5,
+    queuedAt: '2026-12-07T07:15:00Z',
+    inputJson: {},
+  };
+  const fixedWfDetail = {
+    workflow: {
+      workflowId: wfFixedV2Id,
+      workflowCode: 'WF_PATROL_V2_FIXED',
+      workflowName: 'Tuyến cố định 3 điểm',
+      defaultInputsJson: { map_id: mapId, patrol_repeat_count: 1 },
+      inputUiJson: {
+        patrol_definition: {
+          mapId,
+          checkpoints: [
+            { endpointId: 'ep-er' },
+            { endpointId: 'ep-xray-1', endpointGroupId: 'grp-xray' },
+            { endpointId: 'ep-lobby' },
+          ],
+        },
+      },
+    },
+    steps: [
+      { stepCode: 'MOVE_1', stepTypeCode: 'MOVE', sequenceNo: 1, enabled: true },
+      { stepCode: 'SENSE_1', stepTypeCode: 'EXECUTE_SENSING', sequenceNo: 2, enabled: true },
+      { stepCode: 'GROUP_2_MOVE', stepTypeCode: 'MOVE', sequenceNo: 3, enabled: true },
+      { stepCode: 'SENSE_2', stepTypeCode: 'EXECUTE_SENSING', sequenceNo: 4, enabled: true },
+      { stepCode: 'MOVE_3', stepTypeCode: 'MOVE', sequenceNo: 5, enabled: true },
+      { stepCode: 'SENSE_3', stepTypeCode: 'EXECUTE_SENSING', sequenceNo: 6, enabled: true },
+    ],
+  };
+  const fixedSummary = patrolHelper.aggregatePatrolMissions({
+    jobs: [fixedScheduleJob],
+    jobDetailsById: {
+      [fixedScheduleJob.jobId]: {
+        job: { ...fixedScheduleJob, selectedJobStepId: 'fx-m3' },
+        steps: [
+          { jobStepId: 'fx-m1', stepCodeSnapshot: 'MOVE_1', stepTypeSnapshot: 'MOVE', status: 'SUCCEEDED', executionSequenceNo: 1 },
+          { jobStepId: 'fx-s1', stepCodeSnapshot: 'SENSE_1', stepTypeSnapshot: 'EXECUTE_SENSING', status: 'SUCCEEDED', executionSequenceNo: 2 },
+          { jobStepId: 'fx-m2', stepCodeSnapshot: 'GROUP_2_MOVE', stepTypeSnapshot: 'MOVE', status: 'SUCCEEDED', executionSequenceNo: 3, resolvedInputsJson: { endpoint_id: 'ep-xray-1' } },
+          { jobStepId: 'fx-s2', stepCodeSnapshot: 'SENSE_2', stepTypeSnapshot: 'EXECUTE_SENSING', status: 'SUCCEEDED', executionSequenceNo: 4 },
+          { jobStepId: 'fx-m3', stepCodeSnapshot: 'MOVE_3', stepTypeSnapshot: 'MOVE', status: 'RUNNING', executionSequenceNo: 5, resolvedInputsJson: { endpoint_id: 'ep-lobby' } },
+        ],
+        patrol: { round: 1, repeatCount: 1 },
+      },
+    },
+    workflowDetailsById: { [wfFixedV2Id]: fixedWfDetail },
+    endpoints: SAMPLE_ENDPOINTS,
+    rooms: SAMPLE_ROOMS,
+    endpointGroups: groups,
+    groupMembers,
+  })[0];
+  assert.equal(fixedSummary.totalStops, 3);
+  assert.equal(fixedSummary.completedStops, 2);
+  assert.equal(fixedSummary.stops[0].status, 'DONE');
+  assert.equal(fixedSummary.stops[1].status, 'DONE');
+  assert.equal(fixedSummary.stops[2].status, 'RUNNING');
+
+  // Static guards cho UI đồng bộ tiến độ tuần tra 0/3..3/3
+  const wsSrc = readFile('src/components/patrol/StaffPatrolWorkspace.tsx');
+  assert.match(wsSrc, /effectiveSelectedMissionId/);
+  assert.match(wsSrc, /shouldPollActivePatrolDetail/);
+  assert.match(wsSrc, /endpointGroups,\s*groupMembers,\s*savedRoutes/);
+  const modalSrc = readFile('src/components/patrol/PatrolScheduleModal.tsx');
+  assert.match(modalSrc, /workflowDetail:\s*monitoredWorkflowDetail/);
+  assert.match(modalSrc, /completedCpCount/);
 });

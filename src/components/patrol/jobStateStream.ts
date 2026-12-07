@@ -1,4 +1,4 @@
-import type { JobDetailResponse, JobResponse } from '../../api/types';
+import type { JobDetailResponse, JobResponse, JobStepResponse } from '../../api/types';
 
 export type ParsedJobRealtimeSseEvent =
   | { eventName: 'job-state'; data: JobDetailResponse }
@@ -82,6 +82,43 @@ export function parseJobRealtimeSseChunk(rawChunk: string): {
   return { events, remainder };
 }
 
+const TERMINAL_STEP_STATUSES = new Set([
+  'SUCCEEDED',
+  'FAILED',
+  'CANCELLED',
+  'TIMED_OUT',
+]);
+
+function measureStepListFreshness(steps: JobStepResponse[] | null | undefined): [number, number, number, number] {
+  if (!Array.isArray(steps) || steps.length === 0) return [0, 0, 0, 0];
+  let maxSeq = 0;
+  let terminalCount = 0;
+  let sumRev = 0;
+  for (const step of steps) {
+    if (!step) continue;
+    const seq = Number(step.executionSequenceNo || 0);
+    if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
+    if (TERMINAL_STEP_STATUSES.has(String(step.status || '').toUpperCase())) {
+      terminalCount += 1;
+    }
+    const rev = Number(step.rowVersion);
+    if (Number.isFinite(rev)) sumRev += rev;
+  }
+  return [steps.length, maxSeq, terminalCount, sumRev];
+}
+
+function compareStepListsFreshness(
+  currentSteps: JobStepResponse[] | null | undefined,
+  incomingSteps: JobStepResponse[] | null | undefined
+): number {
+  const a = measureStepListFreshness(currentSteps);
+  const b = measureStepListFreshness(incomingSteps);
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
 /**
  * Hợp nhất `JobDetailResponse` từ SSE và REST mà không bao giờ để bản ghi `rowVersion` cũ ghi đè bản mới hơn.
  */
@@ -103,6 +140,20 @@ export function pickNewerJobDetail(
       return current;
     }
     if (incomingRev === currentRev) {
+      const stepDiff = compareStepListsFreshness(current.steps, incoming.steps);
+      if (stepDiff > 0) {
+        const mergedJob: JobResponse = {
+          ...incoming.job,
+          ...current.job,
+          selectedJobStepId: current.job.selectedJobStepId || incoming.job.selectedJobStepId,
+        };
+        return {
+          job: mergedJob,
+          tasks: current.tasks?.length ? current.tasks : incoming.tasks || [],
+          steps: current.steps || [],
+          patrol: current.patrol ?? incoming.patrol ?? null,
+        };
+      }
       return {
         job: { ...current.job, ...incoming.job },
         tasks: incoming.tasks?.length ? incoming.tasks : current.tasks || [],

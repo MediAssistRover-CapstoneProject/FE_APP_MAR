@@ -27,7 +27,6 @@ import {
   ArrowLeft,
   Camera,
   CheckCircle2,
-  MapPin,
   Mic,
   MicOff,
   Monitor,
@@ -622,7 +621,6 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
   canConfirmIncident = false,
   decisionPermissionReason,
   isSubmittingDecision = false,
-  locationSummary,
   onConfirmWhileViewing,
   onFalseAlarmWhileViewing,
   onOpenMapRouteWhileViewing,
@@ -1098,16 +1096,6 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
           )}
         </View>
 
-        {/* Location summary bar from /location (MONITOR mode) */}
-        {!isAssist && locationSummary ? (
-          <View style={styles.locationBanner}>
-            <MapPin size={14} color="#38BDF8" />
-            <Text style={styles.locationBannerText} numberOfLines={2}>
-              {locationSummary}
-            </Text>
-          </View>
-        ) : null}
-
         {/* Active-review verification bar while MONITOR session is active */}
         {!isAssist && incidentId && (
           <View style={styles.verifyBar}>
@@ -1435,23 +1423,6 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 14,
     fontWeight: '700',
-  },
-  locationBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    backgroundColor: '#0F172A',
-    borderTopWidth: 1,
-    borderTopColor: 'rgba(148, 163, 184, 0.2)',
-  },
-  locationBannerText: {
-    flex: 1,
-    color: '#E2E8F0',
-    fontSize: 12,
-    fontWeight: '600',
-    lineHeight: 16,
   },
   verifyBar: {
     backgroundColor: '#172554',

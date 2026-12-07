@@ -885,6 +885,9 @@ test('F3 & F4: Sender shows QR on Face deliveries while Receiver strictly uses F
   assert.equal(missionSrc.includes('isCurrentStepFaceStage'), true);
   assert.equal(missionSrc.includes('{scan && ('), true);
   assert.equal(missionSrc.includes('{qrContext && ('), true);
+  assert.equal(missionSrc.includes('Theo dõi quét khuôn mặt'), false);
+  assert.equal(missionSrc.includes('<FaceScanModal'), false);
+  assert.equal(missionSrc.includes('selectedPickupDuty.room.roomCode'), false);
 });
 
 test('F5 & F6: Sender face auth never unlocks Receiver step, and PAYLOAD -> DOOR_CLOSED -> LOCK_CHECKED run in strict order', () => {

@@ -402,3 +402,117 @@ test('6. Static guards: endpoints.ts, schedule.api.ts, patrol.api.ts, PatrolSche
   assert.match(mapSrc, /<PatrolScheduleModal/);
   assert.match(mapSrc, /Tuần tra/);
 });
+
+test('7. WF_PATROL_TEMPLATE_V5 3 điểm tiến triển 0/3 -> 1/3 -> 2/3 -> 3/3, reset vòng 2 và pickNewerJobDetail giữ step mới hơn', () => {
+  const endpoints = [
+    { endpointId: 'ep-1', endpointCode: 'XR1', endpointName: 'Phòng X-quang', xM: 1, yM: 2 },
+    { endpointId: 'ep-2-main', endpointCode: 'PK1', endpointName: 'Cửa chính Phụ khoa', xM: 3, yM: 4 },
+    { endpointId: 'ep-2-alt', endpointCode: 'PK2', endpointName: 'Cửa phụ Phụ khoa', xM: 3.4, yM: 4.2 },
+    { endpointId: 'ep-3', endpointCode: 'LT1', endpointName: 'Quầy lễ tân', xM: 6, yM: 1 },
+  ];
+  const groups = [{ endpointGroupId: 'grp-2', groupName: 'Phòng phụ khoa' }];
+  const baseJob = {
+    jobId: 'job-v5-3pts',
+    status: 'RUNNING',
+    rowVersion: 4,
+    inputJson: {
+      checkpoints: [
+        { endpoint_id: 'ep-1' },
+        { endpoint_group_id: 'grp-2' },
+        { endpoint_id: 'ep-3' },
+      ],
+      patrol_repeat_count: 2,
+    },
+  };
+
+  // Stage 0/3: Đang tới điểm 1
+  const stage0Steps = [
+    { jobStepId: 's1', stepCodeSnapshot: 'CHECKPOINT_1', stepTypeSnapshot: 'CHECK_CONDITION', status: 'SUCCEEDED', executionSequenceNo: 1, startedAt: '2026-12-07T07:00:00Z' },
+    { jobStepId: 's2', stepCodeSnapshot: 'MOVE_1', stepTypeSnapshot: 'MOVE', status: 'RUNNING', executionSequenceNo: 2, startedAt: '2026-12-07T07:00:01Z', resolvedInputsJson: { endpoint_id: 'ep-1' } },
+  ];
+  const cp0 = patrolHelper.extractPatrolJobCheckpoints(
+    { job: { ...baseJob, selectedJobStepId: 's2' }, steps: stage0Steps, patrol: { round: 1, repeatCount: 2 } },
+    endpoints,
+    groups
+  );
+  assert.equal(cp0.filter((c) => c.completed).length, 0);
+  assert.equal(cp0[0].current, true);
+  assert.equal(cp0[0].phaseLabel, 'Đang di chuyển tới điểm');
+  assert.equal(cp0[1].phaseLabel, 'Chưa tới');
+  assert.equal(cp0[2].phaseLabel, 'Chưa tới');
+
+  // Stage 1/3: Điểm 1 MOVE_1 SUCCEEDED (không có SENSE_1 trong V5), đang tới điểm 2
+  const stage1Steps = [
+    { ...stage0Steps[0] },
+    { ...stage0Steps[1], status: 'SUCCEEDED', endedAt: '2026-12-07T07:00:25Z' },
+    { jobStepId: 's3', stepCodeSnapshot: 'CHECKPOINT_2', stepTypeSnapshot: 'CHECK_CONDITION', status: 'SUCCEEDED', executionSequenceNo: 3 },
+    { jobStepId: 's4', stepCodeSnapshot: 'GROUP_2_MOVE', stepTypeSnapshot: 'MOVE', status: 'RUNNING', executionSequenceNo: 4, startedAt: '2026-12-07T07:00:26Z', resolvedInputsJson: { endpoint_id: 'ep-2-main' } },
+  ];
+  const cp1 = patrolHelper.extractPatrolJobCheckpoints(
+    { job: { ...baseJob, selectedJobStepId: 's4' }, steps: stage1Steps, patrol: { round: 1, repeatCount: 2 } },
+    endpoints,
+    groups
+  );
+  assert.equal(cp1.filter((c) => c.completed).length, 1);
+  assert.equal(cp1[0].completed, true);
+  assert.equal(cp1[0].phaseLabel, 'Đã hoàn thành');
+  assert.equal(cp1[1].current, true);
+  assert.equal(cp1[2].phaseLabel, 'Chưa tới');
+
+  // Stage 2/3: Điểm 2 GROUP_2_MOVE bị PATH_UNAVAILABLE rồi fallback qua ep-2-alt SUCCEEDED -> đang tới điểm 3
+  const stage2Steps = [
+    ...stage1Steps.slice(0, 3),
+    { ...stage1Steps[3], status: 'FAILED', errorCode: 'PATH_UNAVAILABLE', executionSequenceNo: 4 },
+    { jobStepId: 's5', stepCodeSnapshot: 'GROUP_2_MOVE', stepTypeSnapshot: 'MOVE', status: 'SUCCEEDED', executionSequenceNo: 5, endedAt: '2026-12-07T07:01:02Z', resolvedInputsJson: { endpoint_id: 'ep-2-alt' } },
+    { jobStepId: 's6', stepCodeSnapshot: 'CHECKPOINT_3', stepTypeSnapshot: 'CHECK_CONDITION', status: 'SUCCEEDED', executionSequenceNo: 6 },
+    { jobStepId: 's7', stepCodeSnapshot: 'MOVE_3', stepTypeSnapshot: 'MOVE', status: 'RUNNING', executionSequenceNo: 7, startedAt: '2026-12-07T07:01:03Z', resolvedInputsJson: { endpoint_id: 'ep-3' } },
+  ];
+  const cp2 = patrolHelper.extractPatrolJobCheckpoints(
+    { job: { ...baseJob, selectedJobStepId: 's7' }, steps: stage2Steps, patrol: { round: 1, repeatCount: 2 } },
+    endpoints,
+    groups
+  );
+  assert.equal(cp2.filter((c) => c.completed).length, 2);
+  assert.equal(cp2[0].completed, true);
+  assert.equal(cp2[1].completed, true);
+  assert.equal(cp2[1].failed, false);
+  assert.equal(cp2[1].resolvedEndpointName, 'Cửa phụ Phụ khoa');
+  assert.equal(cp2[2].current, true);
+
+  // Stage 3/3 (Round 1 xong cả 3 điểm, kể cả trước khi HAS_CHECKPOINT_4 kịp kết thúc job)
+  const stage3Steps = [
+    ...stage2Steps.slice(0, -1),
+    { ...stage2Steps[stage2Steps.length - 1], status: 'SUCCEEDED', endedAt: '2026-12-07T07:01:30Z' },
+    { jobStepId: 's8', stepCodeSnapshot: 'HAS_CHECKPOINT_4', stepTypeSnapshot: 'CHECK_CONDITION', status: 'RUNNING', executionSequenceNo: 8 },
+  ];
+  const cp3 = patrolHelper.extractPatrolJobCheckpoints(
+    { job: { ...baseJob, selectedJobStepId: 's8' }, steps: stage3Steps, patrol: { round: 1, repeatCount: 2 } },
+    endpoints,
+    groups
+  );
+  assert.equal(cp3.filter((c) => c.completed).length, 3);
+  assert.ok(cp3.every((c) => c.completed && c.phaseLabel === 'Đã hoàn thành'));
+
+  // Round 2 bắt đầu tại CHECKPOINT_1 -> reset về 0/3 rồi lên 1/3 đúng theo vòng mới
+  const round2StartSteps = [
+    ...stage3Steps.slice(0, -1),
+    { jobStepId: 's8', stepCodeSnapshot: 'HAS_CHECKPOINT_4', stepTypeSnapshot: 'CHECK_CONDITION', status: 'SUCCEEDED', executionSequenceNo: 8 },
+    { jobStepId: 's9', stepCodeSnapshot: 'CHECKPOINT_1', stepTypeSnapshot: 'CHECK_CONDITION', status: 'SUCCEEDED', executionSequenceNo: 9 },
+    { jobStepId: 's10', stepCodeSnapshot: 'MOVE_1', stepTypeSnapshot: 'MOVE', status: 'RUNNING', executionSequenceNo: 10, resolvedInputsJson: { endpoint_id: 'ep-1' } },
+  ];
+  const cpRound2Start = patrolHelper.extractPatrolJobCheckpoints(
+    { job: { ...baseJob, selectedJobStepId: 's10' }, steps: round2StartSteps, patrol: { round: 2, repeatCount: 2 } },
+    endpoints,
+    groups
+  );
+  assert.equal(cpRound2Start.filter((c) => c.completed).length, 0);
+  assert.equal(cpRound2Start[0].current, true);
+  assert.equal(cpRound2Start[1].phaseLabel, 'Chưa tới');
+
+  // pickNewerJobDetail giữ danh sách step tiến xa hơn khi job.rowVersion bằng nhau
+  const newerLocal = { job: { ...baseJob, selectedJobStepId: 's4', rowVersion: 4 }, steps: stage1Steps, patrol: { round: 1, repeatCount: 2 } };
+  const staleSnap = { job: { ...baseJob, selectedJobStepId: 's2', rowVersion: 4 }, steps: stage0Steps, patrol: { round: 1, repeatCount: 2 } };
+  const picked = jobStream.pickNewerJobDetail(newerLocal, staleSnap);
+  assert.equal(picked.steps.length, stage1Steps.length);
+  assert.equal(picked.job.selectedJobStepId, 's4');
+});

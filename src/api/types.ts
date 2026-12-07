@@ -883,6 +883,7 @@ export interface JobStepResponse {
   startedAt?: string | null;
   endedAt?: string | null;
   selectedAt?: string | null;
+  rowVersion?: number;
   errorCode?: string | null;
   interruptionReason?: string | null;
   interruptionRequestedAt?: string | null;

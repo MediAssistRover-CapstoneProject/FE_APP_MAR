@@ -18,6 +18,7 @@ import {
   WorkflowJobCreateRequest,
   WorkflowJobCreateResult,
 } from '../../api/types';
+import { extractPatrolJobCheckpoints } from './patrolScheduleHelper';
 
 export type StaffPatrolSpeedPreset = 0.15 | 0.25 | 0.35;
 export type StaffPatrolPriorityPreset = 'normal' | 'high';
@@ -156,6 +157,7 @@ export interface PatrolMissionRoutePoint {
 
 export interface PatrolMissionSummary {
   missionId: string;
+  jobId?: string | null;
   kind: 'STAFF_BATCH' | 'WORKFLOW_JOB';
   title: string;
   flowCode?: string | null;
@@ -174,6 +176,7 @@ export interface PatrolMissionSummary {
   progressPercent: number;
   rounds: number;
   currentRound: number;
+  continuous?: boolean;
   speedMps?: number | null;
   priority: number;
   note?: string | null;
@@ -570,8 +573,7 @@ export function extractAdminPatrolWorkflowMapId(detail?: WorkflowDetailResponse 
 }
 
 /**
- * Tìm các Workflow tuần tra cụ thể do Admin tạo nhưng đang gắn với bản đồ khác (VD: bản đồ cũ đã INACTIVE),
- * giúp giao diện giải thích rõ ràng vì sao bản đồ đang ACTIVE hiện chưa hiện các workflow đó.
+ * Gợi ý chuyển sang bản đồ đang hoạt động khác có tuyến tuần tra đã xuất bản.
  */
 export function listOtherMapAdminPatrolWorkflows(params: {
   activeMap: MapResponse | null | undefined;
@@ -603,16 +605,23 @@ export function listOtherMapAdminPatrolWorkflows(params: {
     if (!wfMapId || wfMapId === activeMapId) continue;
 
     const mapMeta = mapsById.get(wfMapId);
+    if (mapMeta?.status !== 'ACTIVE') continue;
     others.push({
       workflowId: summary.workflowId,
       workflowCode: summary.workflowCode,
       workflowName: summary.workflowName || 'Tuyến tuần tra',
       mapId: wfMapId,
-      mapName: mapMeta?.mapName || null,
-      mapStatus: mapMeta?.status || null,
+      mapName: mapMeta.mapName || null,
+      mapStatus: mapMeta.status,
     });
   }
   return others;
+}
+
+export function selectStaffPatrolMaps(serverMaps: MapResponse[], preferredMapId?: string | null) {
+  const maps = serverMaps.filter(map => map.status === 'ACTIVE');
+  const selected = maps.find(map => map.mapId === preferredMapId) ?? maps[0] ?? null;
+  return { maps, selected };
 }
 
 export function publishedWorkflowPriority(workflow?: WorkflowDetailResponse['workflow']): number | undefined {
@@ -1303,7 +1312,7 @@ function mapStopVisualStatus(params: {
     }
     switch (st) {
       case 'SUCCEEDED':
-        return { status: 'DONE', statusLabel: 'Đã làm xong', rawStatus: st };
+        return { status: 'DONE', statusLabel: 'Đã hoàn thành', rawStatus: st };
       case 'RUNNING':
       case 'ACCEPTED':
         return { status: 'RUNNING', statusLabel: 'Đang di chuyển tới', rawStatus: st };
@@ -1311,31 +1320,31 @@ function mapStopVisualStatus(params: {
       case 'SUSPENDED':
         return { status: 'PAUSED', statusLabel: 'Tạm dừng', rawStatus: st };
       case 'QUEUED':
-        return { status: 'QUEUED', statusLabel: 'Đang chờ lượt', rawStatus: st };
+        return { status: 'QUEUED', statusLabel: 'Chưa tới', rawStatus: st };
       case 'CANCELLED':
-        return { status: 'CANCELLED', statusLabel: 'Đã hủy', rawStatus: st };
+        return { status: 'CANCELLED', statusLabel: 'Chưa tới (đã dừng)', rawStatus: st };
       case 'FAILED':
       case 'RECOVERY_REQUIRED':
         return { status: 'FAILED', statusLabel: 'Cần kiểm tra', rawStatus: st };
       default:
-        return { status: 'QUEUED', statusLabel: 'Đang xử lý', rawStatus: st || 'UNKNOWN' };
+        return { status: 'QUEUED', statusLabel: 'Chưa tới', rawStatus: st || 'UNKNOWN' };
     }
   }
 
   const reqStatus = String(request?.status || 'QUEUED').toUpperCase();
   switch (reqStatus) {
     case 'COMPLETED':
-      return { status: 'DONE', statusLabel: 'Đã làm xong', rawStatus: reqStatus };
+      return { status: 'DONE', statusLabel: 'Đã hoàn thành', rawStatus: reqStatus };
     case 'IN_PROGRESS':
     case 'RUNNING':
       return { status: 'RUNNING', statusLabel: 'Đang di chuyển tới', rawStatus: reqStatus };
     case 'CANCELLED':
-      return { status: 'CANCELLED', statusLabel: 'Đã hủy', rawStatus: reqStatus };
+      return { status: 'CANCELLED', statusLabel: 'Chưa tới (đã dừng)', rawStatus: reqStatus };
     case 'FAILED':
     case 'RECOVERY_REQUIRED':
       return { status: 'FAILED', statusLabel: 'Cần kiểm tra', rawStatus: reqStatus };
     default:
-      return { status: 'QUEUED', statusLabel: 'Đang chờ lượt', rawStatus: reqStatus };
+      return { status: 'QUEUED', statusLabel: 'Chưa tới', rawStatus: reqStatus };
   }
 }
 
@@ -1388,6 +1397,9 @@ export function aggregatePatrolMissions(params: {
   workflowDetailsById?: Record<string, WorkflowDetailResponse>;
   endpoints?: EndpointResponse[];
   rooms?: RoomDto[];
+  endpointGroups?: EndpointGroupResponse[];
+  groupMembers?: EndpointGroupMemberResponse[];
+  savedRoutes?: PublishedPatrolRoute[];
   pausedBatchesById?: Record<string, PausedPatrolBatchState>;
   dismissedMissionIds?: Iterable<string>;
 }): PatrolMissionSummary[] {
@@ -1398,6 +1410,9 @@ export function aggregatePatrolMissions(params: {
     workflowDetailsById = {},
     endpoints = [],
     rooms = [],
+    endpointGroups = [],
+    groupMembers = [],
+    savedRoutes = [],
     pausedBatchesById = {},
     dismissedMissionIds,
   } = params;
@@ -1737,6 +1752,7 @@ export function aggregatePatrolMissions(params: {
     const patrolState = detail?.patrol;
     const wfDetail = job.workflowId ? workflowDetailsById[job.workflowId] : undefined;
     const wfDefaults = (wfDetail?.workflow?.defaultInputsJson || {}) as Record<string, any>;
+    const wfUiDef = (wfDetail?.workflow?.inputUiJson?.patrol_definition || {}) as Record<string, any>;
     const wfMoveSteps = Array.isArray(wfDetail?.steps)
       ? [...wfDetail!.steps!]
           .filter((st) => st.enabled !== false && st.stepTypeCode === 'MOVE')
@@ -1744,75 +1760,37 @@ export function aggregatePatrolMissions(params: {
       : [];
 
     const input = (job.inputJson || {}) as Record<string, any>;
-    let checkpointIds: string[] = [];
-    if (Array.isArray(input.checkpoints) && input.checkpoints.length > 0) {
-      checkpointIds = input.checkpoints.map((c: any) =>
-        typeof c === 'object' && c
-          ? String(c.endpoint_id || c.endpointId || c.endpoint_group_id || '')
-          : String(c || '')
-      ).filter(Boolean);
-    } else if (wfMoveSteps.length > 0) {
-      checkpointIds = wfMoveSteps
-        .map((st) => normalizeText(st.paramsJson?.endpoint_id || st.inputMappingJson?.endpoint_id))
-        .filter(Boolean);
-    }
-
-    const rounds = Math.max(
-      1,
-      Number(
-        patrolState?.repeatCount ??
-          input.patrol_repeat_count ??
-          input.repeat_count ??
-          wfDefaults.patrol_repeat_count ??
-          1
-      )
-    );
+    const rawRepeat = patrolState?.continuous
+      ? 0
+      : patrolState?.repeatCount ??
+        input.patrol_repeat_count ??
+        input.repeat_count ??
+        wfDefaults.patrol_repeat_count ??
+        wfUiDef.repeatCount ??
+        1;
+    const continuous = patrolState?.continuous === true || Number(rawRepeat) === 0;
     const currentRound = Math.max(1, Number(patrolState?.round ?? 1));
-    const totalStops = Math.max(1, (checkpointIds.length || 1) * rounds);
-    const visual = mapStopVisualStatus({ job });
+    const rounds = continuous
+      ? currentRound
+      : Math.max(1, Number(rawRepeat) || 1);
 
-    const stops: PatrolMissionStopItem[] = checkpointIds.map((epId, idx) => {
-      const display = resolveEndpointDisplay(epId, endpointsById, roomsById);
-      const isTarget = patrolState?.targetEndpointId === epId;
-      const stopStatus: PatrolStopVisualStatus =
-        job.status === 'SUCCEEDED'
-          ? 'DONE'
-          : isTarget && (job.status === 'RUNNING' || job.status === 'ACCEPTED')
-          ? 'RUNNING'
-          : isTarget && (job.status === 'SUSPENDED' || job.status === 'SUSPENDING')
-          ? 'PAUSED'
-          : visual.status === 'CANCELLED'
-          ? 'CANCELLED'
-          : visual.status === 'FAILED'
-          ? 'FAILED'
-          : 'QUEUED';
+    const effectiveDetail: JobDetailResponse = detail
+      ? { ...detail, job: { ...job, ...detail.job } }
+      : {
+          job,
+          steps: Array.isArray(job.steps) ? job.steps : [],
+          tasks: Array.isArray(job.tasks) ? job.tasks : [],
+          patrol: null,
+        };
 
-      return {
-        stopNumber: idx + 1,
-        roundNumber: currentRound,
-        label: display.label,
-        code: display.code,
-        endpointId: epId,
-        xM: display.xM ?? null,
-        yM: display.yM ?? null,
-        jobId: job.jobId,
-        jobCode: job.jobCode,
-        rawStatus: job.status,
-        status: stopStatus,
-        statusLabel:
-          stopStatus === 'DONE'
-            ? 'Đã làm xong'
-            : stopStatus === 'RUNNING'
-            ? 'Đang di chuyển tới'
-            : stopStatus === 'PAUSED'
-            ? 'Tạm dừng'
-            : stopStatus === 'CANCELLED'
-            ? 'Đã hủy'
-            : stopStatus === 'FAILED'
-            ? 'Cần kiểm tra'
-            : 'Trong lộ trình',
-      };
+    const cpItems = extractPatrolJobCheckpoints(effectiveDetail, endpoints, endpointGroups, {
+      workflowDetail: wfDetail,
+      rooms,
+      groupMembers,
+      savedRoutes,
     });
+
+    const visual = mapStopVisualStatus({ job });
 
     let overallStatus: PatrolMissionOverallStatus = 'QUEUED';
     if (job.status === 'RUNNING' || job.status === 'ACCEPTED') overallStatus = 'RUNNING';
@@ -1821,13 +1799,82 @@ export function aggregatePatrolMissions(params: {
     else if (job.status === 'CANCELLED') overallStatus = 'CANCELLED';
     else if (job.status === 'FAILED' || job.status === 'RECOVERY_REQUIRED') overallStatus = 'ATTENTION';
 
+    const stops: PatrolMissionStopItem[] = cpItems.map((cp) => {
+      const stopStatus: PatrolStopVisualStatus = cp.completed
+        ? 'DONE'
+        : cp.current
+        ? job.status === 'SUSPENDED' || job.status === 'SUSPENDING'
+          ? 'PAUSED'
+          : 'RUNNING'
+        : cp.failed
+        ? 'FAILED'
+        : visual.status === 'CANCELLED'
+        ? 'CANCELLED'
+        : 'QUEUED';
+
+      const statusLabel =
+        stopStatus === 'DONE'
+          ? 'Đã hoàn thành'
+          : stopStatus === 'RUNNING'
+          ? cp.phaseLabel
+          : stopStatus === 'PAUSED'
+          ? 'Tạm dừng'
+          : stopStatus === 'FAILED'
+          ? 'Cần kiểm tra'
+          : stopStatus === 'CANCELLED'
+          ? 'Chưa tới (đã dừng)'
+          : 'Chưa tới';
+
+      return {
+        stopNumber: cp.index,
+        roundNumber: currentRound,
+        label: cp.label,
+        code: cp.resolvedEndpointName || undefined,
+        endpointId: cp.endpointId ?? null,
+        xM: cp.xM ?? null,
+        yM: cp.yM ?? null,
+        jobId: job.jobId,
+        jobCode: job.jobCode,
+        rawStatus: job.status,
+        status: stopStatus,
+        statusLabel,
+        startedAt: cp.startedAt ?? null,
+        endedAt: cp.endedAt ?? null,
+      };
+    });
+
     const palette = statusPalette(overallStatus);
-    const activeStop =
-      stops.find((s) => s.status === 'RUNNING' || s.status === 'PAUSED') || stops[0] || null;
+    const totalStops = Math.max(1, stops.length || 1);
     const completedStops =
       overallStatus === 'COMPLETED'
         ? totalStops
-        : Math.min(totalStops, Math.max(0, (currentRound - 1) * checkpointIds.length));
+        : Math.min(totalStops, stops.filter((s) => s.status === 'DONE').length);
+
+    const activeStop =
+      stops.find((s) => s.status === 'RUNNING' || s.status === 'PAUSED') ||
+      stops.find((s) => s.status !== 'DONE') ||
+      stops[stops.length - 1] ||
+      null;
+
+    const roundPrefix = continuous
+      ? `Vòng ${currentRound} (liên tục) · `
+      : rounds > 1
+      ? `Vòng ${currentRound}/${rounds} · `
+      : '';
+    const statusDetail =
+      overallStatus === 'RUNNING'
+        ? `${roundPrefix}Đã hoàn thành ${completedStops}/${totalStops} điểm${
+            activeStop && activeStop.status !== 'DONE' ? ` · Đang tới ${activeStop.label}` : ''
+          }`
+        : overallStatus === 'PAUSED'
+        ? `${roundPrefix}Tạm dừng · Đã hoàn thành ${completedStops}/${totalStops} điểm`
+        : overallStatus === 'QUEUED'
+        ? `Chờ xuất phát · 0/${totalStops} điểm`
+        : overallStatus === 'COMPLETED'
+        ? `${rounds > 1 ? `Hoàn tất ${rounds} vòng · ` : ''}Đã hoàn thành ${totalStops}/${totalStops} điểm tuần tra`
+        : overallStatus === 'CANCELLED'
+        ? `Đã dừng · Hoàn thành ${completedStops}/${totalStops} điểm`
+        : job.failureReason || `Gián đoạn · Hoàn thành ${completedStops}/${totalStops} điểm`;
 
     const routePoints: PatrolMissionRoutePoint[] = stops
       .filter((s) => isValidNumber(s.xM) && isValidNumber(s.yM))
@@ -1850,12 +1897,13 @@ export function aggregatePatrolMissions(params: {
 
     summaries.push({
       missionId: `job:${job.jobId}`,
+      jobId: job.jobId,
       kind: 'WORKFLOW_JOB',
       title: wfName
         ? stops.length > 0
           ? `${wfName}: ${stops.slice(0, 3).map((s) => s.label).join(' → ')}`
           : wfName
-        : `Tuần tra tự động (${checkpointIds.length || 1} điểm)`,
+        : `Tuần tra tự động (${stops.length || 1} điểm)`,
       flowCode: wfCode,
       flowName: wfName || null,
       routeSummary: stops.map((s) => s.label).join(' → '),
@@ -1874,12 +1922,7 @@ export function aggregatePatrolMissions(params: {
           : overallStatus === 'ATTENTION'
           ? 'Cần kiểm tra'
           : 'Đang chờ lượt',
-      statusDetail:
-        overallStatus === 'RUNNING' && activeStop
-          ? `Vòng ${currentRound}/${rounds} · Đang tới ${activeStop.label}`
-          : overallStatus === 'COMPLETED'
-          ? `Hoàn tất ${rounds} vòng tuần tra`
-          : job.failureReason || visual.statusLabel,
+      statusDetail,
       statusColor: palette.color,
       statusBg: palette.bg,
       statusBorder: palette.border,
@@ -1888,9 +1931,10 @@ export function aggregatePatrolMissions(params: {
       progressPercent:
         overallStatus === 'COMPLETED'
           ? 100
-          : Math.round((completedStops / Math.max(1, totalStops)) * 100),
+          : Math.min(99, Math.round((completedStops / Math.max(1, totalStops)) * 100)),
       rounds,
       currentRound,
+      continuous,
       speedMps: resolvedSpeedMps,
       priority: job.priority,
       note: null,

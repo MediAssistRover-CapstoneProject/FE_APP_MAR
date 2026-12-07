@@ -4,6 +4,7 @@ import type {
   EndpointResponse,
   JobDetailResponse,
   JobResponse,
+  JobStepResponse,
   MapResponse,
   PatrolJobState,
   PatrolTemplateResult,
@@ -15,6 +16,7 @@ import type {
   ScheduleCreateRequest,
   ScheduleResponse,
   ScheduleType,
+  WorkflowDetailResponse,
   WorkflowJobCreateRequest,
   WorkflowJobCreateResult,
   WorkflowResponse,
@@ -1088,6 +1090,38 @@ export async function continuePatrolSubmission(
   };
 }
 
+export const IMMEDIATE_PATROL_POLL_INTERVAL_MS = 1_500;
+export const IMMEDIATE_PATROL_POLL_WINDOW_MS = 30_000;
+
+export interface PendingImmediatePatrolWatch {
+  scheduleId: string;
+  workflowId?: string | null;
+  robotId?: string | null;
+  submittedAtMs: number;
+  expiresAtMs: number;
+}
+
+export function findSpawnedPatrolJobForSchedule(
+  jobs: JobResponse[] | null | undefined,
+  watch: PendingImmediatePatrolWatch | null | undefined
+): JobResponse | null {
+  if (!watch?.scheduleId || !Array.isArray(jobs) || jobs.length === 0) return null;
+  const bySchedule = jobs.find((j) => j && j.scheduleId === watch.scheduleId);
+  if (bySchedule) return bySchedule;
+
+  // Fallback if scheduleId was omitted: match an open patrol job queued around/after submission for the same workflow & robot
+  const minQueuedMs = watch.submittedAtMs - 10_000;
+  return (
+    jobs.find((j) => {
+      if (!j || !OPEN_PATROL_JOB_STATUSES.has(String(j.status || ''))) return false;
+      if (watch.workflowId && j.workflowId && j.workflowId !== watch.workflowId) return false;
+      if (watch.robotId && j.robotId && j.robotId !== watch.robotId) return false;
+      const queuedMs = Date.parse(String(j.queuedAt || j.startedAt || ''));
+      return Number.isFinite(queuedMs) && queuedMs >= minQueuedMs;
+    }) || null
+  );
+}
+
 export function isPatrolJobStopPending(job?: Partial<JobResponse> | null): boolean {
   if (!job) return false;
   if (job.stopStatus === 'PENDING' || job.stopStatus === 'RECOVERY_REQUIRED') return true;
@@ -1147,36 +1181,287 @@ export interface PatrolCheckpointProgressItem {
   completed: boolean;
   failed: boolean;
   resolvedEndpointName: string | null;
+  endpointId?: string | null;
+  endpointGroupId?: string | null;
+  xM?: number | null;
+  yM?: number | null;
+  startedAt?: string | null;
+  endedAt?: string | null;
+}
+
+export interface ExtractPatrolCheckpointsOptions {
+  workflowDetail?: WorkflowDetailResponse | null;
+  rooms?: RoomDto[];
+  groupMembers?: EndpointGroupMemberResponse[];
+  savedRoutes?: PublishedPatrolRoute[];
+}
+
+const STEP_CHECKPOINT_NUM_RE = /^(?:HAS_CHECKPOINT|CHECKPOINT|MOVE|SENSE|GROUP)_(\d+)(?:_|$)/;
+
+function extractStepCheckpointNum(step: Partial<JobStepResponse> | null | undefined): number | null {
+  const m = STEP_CHECKPOINT_NUM_RE.exec(String(step?.stepCodeSnapshot || '').trim());
+  if (!m) return null;
+  const num = Number(m[1]);
+  return Number.isInteger(num) && num >= 1 ? num : null;
+}
+
+function finiteCoord(value: unknown): number | null {
+  const n = Number(value);
+  return typeof value !== 'boolean' && value !== null && value !== undefined && Number.isFinite(n)
+    ? n
+    : null;
+}
+
+function collectOrderedJobSteps(detail: JobDetailResponse): JobStepResponse[] {
+  const fromSteps = Array.isArray(detail.steps) && detail.steps.length > 0 ? detail.steps : null;
+  const fromTasks =
+    !fromSteps && Array.isArray(detail.tasks)
+      ? detail.tasks.flatMap((t) => (Array.isArray(t?.steps) ? t.steps : []))
+      : null;
+  const fromJob =
+    !fromSteps && (!fromTasks || fromTasks.length === 0) && Array.isArray(detail.job?.steps)
+      ? detail.job.steps
+      : null;
+  const raw = fromSteps || (fromTasks && fromTasks.length > 0 ? fromTasks : null) || fromJob || [];
+  return [...raw].sort(
+    (a, b) => Number(a?.executionSequenceNo || 0) - Number(b?.executionSequenceNo || 0)
+  );
+}
+
+function resolvePatrolCheckpointBindings(
+  detail: JobDetailResponse,
+  rawSteps: JobStepResponse[],
+  options?: ExtractPatrolCheckpointsOptions
+): any[] {
+  const inputCheckpoints = detail.job?.inputJson?.checkpoints;
+  if (Array.isArray(inputCheckpoints) && inputCheckpoints.length > 0) {
+    return inputCheckpoints;
+  }
+
+  const snapshotCheckpoints = detail.job?.contextJson?.patrol_checkpoint_snapshot?.checkpoints;
+  if (Array.isArray(snapshotCheckpoints) && snapshotCheckpoints.length > 0) {
+    return snapshotCheckpoints.map((item: any) => ({
+      endpoint_group_id: item?.endpoint_group_id || undefined,
+      endpoint_id: item?.endpoint?.endpoint_id || undefined,
+    }));
+  }
+
+  const wfObj = options?.workflowDetail?.workflow;
+  const uiCheckpoints = wfObj?.inputUiJson?.patrol_definition?.checkpoints;
+  if (Array.isArray(uiCheckpoints) && uiCheckpoints.length > 0) {
+    return uiCheckpoints.map((cp: any) => ({
+      endpoint_group_id: cp?.endpointGroupId || cp?.endpoint_group_id || undefined,
+      endpoint_id: cp?.endpointId || cp?.endpoint_id || undefined,
+    }));
+  }
+
+  const defaultCheckpoints = wfObj?.defaultInputsJson?.checkpoints;
+  if (Array.isArray(defaultCheckpoints) && defaultCheckpoints.length > 0) {
+    return defaultCheckpoints;
+  }
+
+  const wfSteps = Array.isArray(options?.workflowDetail?.steps)
+    ? [...options!.workflowDetail!.steps!]
+        .filter((st) => st && st.enabled !== false)
+        .sort((a, b) => Number(a.sequenceNo || 0) - Number(b.sequenceNo || 0))
+    : [];
+
+  if (wfSteps.length > 0) {
+    const byNum = new Map<number, { endpoint_id?: string; endpoint_group_id?: string }>();
+    for (const st of wfSteps) {
+      const code = String(st.stepCode || '').trim();
+      const moveMatch = /^MOVE_(\d+)$/.exec(code);
+      if (moveMatch) {
+        const num = Number(moveMatch[1]);
+        const epId =
+          (typeof st.paramsJson?.endpoint_id === 'string' && st.paramsJson.endpoint_id) ||
+          (typeof st.inputMappingJson?.endpoint_id === 'string' && st.inputMappingJson.endpoint_id) ||
+          '';
+        if (epId && !byNum.has(num)) {
+          byNum.set(num, { endpoint_id: epId });
+        }
+        continue;
+      }
+      const grpMatch = /^GROUP_(\d+)_RESOLVE$/.exec(code);
+      if (grpMatch) {
+        const num = Number(grpMatch[1]);
+        const grpId =
+          (typeof st.inputMappingJson?.endpoint_group_id === 'string' &&
+            st.inputMappingJson.endpoint_group_id) ||
+          (typeof st.paramsJson?.endpoint_group_id === 'string' && st.paramsJson.endpoint_group_id) ||
+          '';
+        if (grpId) {
+          byNum.set(num, { endpoint_group_id: grpId });
+        }
+      }
+    }
+    if (byNum.size > 0) {
+      return [...byNum.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([, ref]) => ref);
+    }
+  }
+
+  let maxCpFromRuntime = 0;
+  for (const s of rawSteps) {
+    const num = extractStepCheckpointNum(s);
+    if (num && num > maxCpFromRuntime) maxCpFromRuntime = num;
+  }
+  if (maxCpFromRuntime > 0) {
+    return Array.from({ length: maxCpFromRuntime }, (_, idx) => {
+      const num = idx + 1;
+      const moveStep = rawSteps.find(
+        (s) =>
+          extractStepCheckpointNum(s) === num &&
+          s.stepTypeSnapshot === 'MOVE' &&
+          s.resolvedInputsJson?.endpoint_id
+      );
+      return moveStep?.resolvedInputsJson?.endpoint_id
+        ? { endpoint_id: String(moveStep.resolvedInputsJson.endpoint_id) }
+        : {};
+    });
+  }
+
+  return [];
 }
 
 export function extractPatrolJobCheckpoints(
   detail: JobDetailResponse | null | undefined,
   endpoints: EndpointResponse[],
-  groups: EndpointGroupResponse[]
+  groups: EndpointGroupResponse[],
+  options?: ExtractPatrolCheckpointsOptions
 ): PatrolCheckpointProgressItem[] {
-  const bindings = detail?.job?.inputJson?.checkpoints;
-  if (!detail?.job || !Array.isArray(bindings) || bindings.length === 0) {
+  if (!detail?.job) {
     return [];
   }
 
-  const steps = [...(detail.steps || [])].sort(
-    (a, b) => Number(a.executionSequenceNo || 0) - Number(b.executionSequenceNo || 0)
-  );
-  const selected =
-    steps.find((s) => s.jobStepId === detail.job.selectedJobStepId) ||
-    steps.find(
-      (s) =>
-        Boolean(detail.patrol?.selectedStepId) &&
-        ['RUNNING', 'READY', 'DISPATCHED', 'WAITING'].includes(String(s.status || ''))
+  const rawSteps = collectOrderedJobSteps(detail);
+  const bindings = resolvePatrolCheckpointBindings(detail, rawSteps, options);
+  if (bindings.length === 0) {
+    return [];
+  }
+
+  const roomsById = new Map<string, RoomDto>();
+  for (const room of options?.rooms || []) {
+    if (room?.roomId) roomsById.set(room.roomId, room);
+  }
+  const endpointsById = new Map<string, EndpointResponse>();
+  for (const ep of endpoints) {
+    if (ep?.endpointId) endpointsById.set(ep.endpointId, ep);
+  }
+  const groupMembers = options?.groupMembers || [];
+  const wfSteps = options?.workflowDetail?.steps || [];
+
+  const wfExpectsSensing = (cpNum: number): boolean => {
+    if (wfSteps.length > 0) {
+      return wfSteps.some(
+        (st) =>
+          st.enabled !== false &&
+          (st.stepCode === `SENSE_${cpNum}` ||
+            (st.stepTypeCode === 'EXECUTE_SENSING' &&
+              STEP_CHECKPOINT_NUM_RE.exec(String(st.stepCode || ''))?.[1] === String(cpNum)))
+      );
+    }
+    return rawSteps.some(
+      (s) => s.stepTypeSnapshot === 'EXECUTE_SENSING' && extractStepCheckpointNum(s) === cpNum
     );
+  };
 
-  const isJobTerminal = ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(detail.job.status);
+  // Slice execution history to the active patrol round (JobStepResponse omits patrolRound).
+  let roundSteps: JobStepResponse[] = [];
+  let maxCpSeen = 0;
+  let cp1Done = false;
+  for (const step of rawSteps) {
+    const cpNum = extractStepCheckpointNum(step);
+    const code = String(step?.stepCodeSnapshot || '').trim();
+    if (cpNum === 1) {
+      const singleCheckpointRepeat =
+        bindings.length === 1 &&
+        cp1Done &&
+        !step.interruptionReason &&
+        (code === 'CHECKPOINT_1' || code === 'GROUP_1_RESOLVE' || code === 'MOVE_1');
+      if (maxCpSeen > 1 || singleCheckpointRepeat) {
+        roundSteps = [];
+        maxCpSeen = 0;
+        cp1Done = false;
+      }
+    }
+    roundSteps.push(step);
+    if (cpNum && cpNum > maxCpSeen) {
+      maxCpSeen = cpNum;
+    }
+    if (
+      cpNum === 1 &&
+      step.status === 'SUCCEEDED' &&
+      (step.stepTypeSnapshot === 'EXECUTE_SENSING' ||
+        (!wfExpectsSensing(1) && step.stepTypeSnapshot === 'MOVE'))
+    ) {
+      cp1Done = true;
+    }
+  }
 
-  return bindings.map((point: any, idx: number) => {
+  const jobStatus = String(detail.job.status || '').toUpperCase();
+  const isJobTerminal = ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(jobStatus);
+  const selected =
+    roundSteps.find((s) => detail.job.selectedJobStepId && s.jobStepId === detail.job.selectedJobStepId) ||
+    roundSteps.find((s) => detail.patrol?.selectedStepId && s.jobStepId === detail.patrol.selectedStepId) ||
+    [...roundSteps]
+      .reverse()
+      .find((s) => ['RUNNING', 'READY', 'DISPATCHED', 'WAITING'].includes(String(s.status || '')));
+
+  const snapshotList: any[] = Array.isArray(
+    detail.job.contextJson?.patrol_checkpoint_snapshot?.checkpoints
+  )
+    ? detail.job.contextJson.patrol_checkpoint_snapshot.checkpoints
+    : [];
+
+  const bindingsMeta = bindings.map((point: any, idx: number) => {
+    const snapshotItem = snapshotList[idx];
+    const groupId = String(
+      (typeof point === 'object' && point ? point.endpoint_group_id || point.endpointGroupId : '') ||
+        (snapshotItem?.target_mode === 'ENDPOINT_GROUP' ? snapshotItem?.endpoint_group_id : '') ||
+        ''
+    ).trim();
+    const epId = String(
+      (typeof point === 'string'
+        ? point
+        : typeof point === 'object' && point
+        ? point.endpoint_id || point.endpointId
+        : '') ||
+        snapshotItem?.endpoint?.endpoint_id ||
+        ''
+    ).trim();
+    const isGroup = Boolean(groupId || snapshotItem?.target_mode === 'ENDPOINT_GROUP');
+
+    const candidateIds = new Set<string>();
+    if (epId) candidateIds.add(epId);
+    if (Array.isArray(snapshotItem?.targets)) {
+      for (const t of snapshotItem.targets) {
+        if (t?.endpoint_id) candidateIds.add(String(t.endpoint_id));
+      }
+    }
+    if (groupId) {
+      for (const m of groupMembers) {
+        if (m.endpointGroupId === groupId && m.active !== false && m.endpointId) {
+          candidateIds.add(m.endpointId);
+        }
+      }
+    }
+    return { snapshotItem, groupId, epId, isGroup, candidateIds };
+  });
+
+  const isJobActiveState = ['RUNNING', 'ACCEPTED', 'SUSPENDED', 'SUSPENDING'].includes(jobStatus);
+  const fallbackTargetIdx =
+    roundSteps.length === 0 && !isJobTerminal && isJobActiveState && detail.patrol?.targetEndpointId
+      ? bindingsMeta.findIndex((meta) =>
+          meta.candidateIds.has(String(detail.patrol!.targetEndpointId))
+        )
+      : -1;
+
+  return bindingsMeta.map((meta, idx) => {
     const number = idx + 1;
-    const prefixRegex = new RegExp(`^(?:CHECKPOINT|MOVE|SENSE|GROUP)_${number}(?:_|$)`);
-    const technical = steps.filter((s) => prefixRegex.test(String(s.stepCodeSnapshot || '')));
-    const current = Boolean(!isJobTerminal && selected && technical.includes(selected));
+    const { snapshotItem, groupId, epId, isGroup } = meta;
+    const technical = roundSteps.filter((s) => extractStepCheckpointNum(s) === number);
     const visited = technical.filter(
       (s) =>
         s.selectedAt ||
@@ -1185,61 +1470,152 @@ export function extractPatrolJobCheckpoints(
         !['PENDING', 'NOT_VISITED'].includes(String(s.status || ''))
     );
     const latest = visited.length > 0 ? visited[visited.length - 1] : null;
+    const moveSteps = technical.filter((s) => s.stepTypeSnapshot === 'MOVE');
+    const succeededMove = [...moveSteps].reverse().find((s) => s.status === 'SUCCEEDED') || null;
+    const hasSucceededMove = Boolean(succeededMove);
+    const hasFailedMove = moveSteps.some((s) => s.status === 'FAILED' || Boolean(s.errorCode));
+    const sensingStep =
+      [...technical].reverse().find((s) => s.stepTypeSnapshot === 'EXECUTE_SENSING') || null;
+    const hasSucceededSensing = sensingStep?.status === 'SUCCEEDED';
+    const expectsSensing = wfExpectsSensing(number);
 
-    const failed = Boolean(latest?.errorCode || latest?.status === 'FAILED');
-    const completed = Boolean(
-      !current &&
-        !failed &&
-        latest?.stepTypeSnapshot === 'EXECUTE_SENSING' &&
-        latest?.status === 'SUCCEEDED'
+    const selectedInThisCp = Boolean(!isJobTerminal && selected && technical.includes(selected));
+    const selectedStepAlreadyFinishedCp = Boolean(
+      selectedInThisCp &&
+        selected?.status === 'SUCCEEDED' &&
+        (hasSucceededSensing || (!expectsSensing && hasSucceededMove))
     );
 
-    const phaseLabel = current
-      ? selected?.stepTypeSnapshot === 'EXECUTE_SENSING'
-        ? 'Đang quan sát ngã (3s)'
+    const current = selectedInThisCp
+      ? !selectedStepAlreadyFinishedCp
+      : roundSteps.length === 0 && !isJobTerminal && isJobActiveState
+      ? fallbackTargetIdx >= 0
+        ? idx === fallbackTargetIdx
+        : idx === 0
+      : false;
+
+    const completed =
+      jobStatus === 'SUCCEEDED'
+        ? roundSteps.length === 0
+          ? true
+          : hasSucceededSensing || hasSucceededMove
+        : roundSteps.length === 0 && isJobActiveState && fallbackTargetIdx > idx
+        ? true
+        : Boolean(!current && (hasSucceededSensing || (!expectsSensing && hasSucceededMove)));
+
+    const failed = Boolean(
+      !current &&
+        !completed &&
+        (Boolean(latest?.errorCode || latest?.status === 'FAILED') || (!hasSucceededMove && hasFailedMove))
+    );
+
+    const phaseLabel = completed
+      ? 'Đã hoàn thành'
+      : current
+      ? jobStatus === 'SUSPENDED' || jobStatus === 'SUSPENDING'
+        ? 'Tạm dừng tại chặng này'
+        : selected?.stepTypeSnapshot === 'EXECUTE_SENSING'
+        ? 'Đã tới điểm · Đang quan sát'
         : selected?.stepTypeSnapshot === 'MOVE'
+        ? selected.status === 'SUCCEEDED'
+          ? 'Đã tới điểm · Đang hoàn tất'
+          : 'Đang di chuyển tới điểm'
+        : roundSteps.length === 0
         ? 'Đang di chuyển tới điểm'
-        : 'Đang kiểm tra điểm đỗ'
+        : 'Đang chuẩn bị tới điểm'
       : failed
-      ? 'Vướng lộ trình / Cần kiểm tra'
-      : completed
-      ? 'Đã quan sát xong'
-      : 'Chờ lượt ghé';
+      ? 'Không thể tiếp cận / Cần kiểm tra'
+      : jobStatus === 'CANCELLED'
+      ? 'Chưa tới (đã dừng)'
+      : 'Chưa tới';
 
-    const snapshotItem = detail.job.contextJson?.patrol_checkpoint_snapshot?.checkpoints?.[idx];
-    const isGroup = Boolean(point?.endpoint_group_id || snapshotItem?.target_mode === 'ENDPOINT_GROUP');
-
-    const frozenLabel = isGroup
-      ? snapshotItem?.endpoint_group_name
-      : snapshotItem?.endpoint?.endpoint_name || snapshotItem?.endpoint?.endpoint_code;
-
-    const catalogLabel = isGroup
-      ? groups.find((g) => g.endpointGroupId === point?.endpoint_group_id)?.groupName ||
-        'Nhóm điểm phòng'
-      : endpoints.find((e) => e.endpointId === point?.endpoint_id)?.endpointName ||
-        endpoints.find((e) => e.endpointId === point?.endpoint_id)?.endpointCode ||
-        `Điểm #${number}`;
-
-    const concreteEpId = [...technical]
-      .reverse()
-      .find((s) => s.stepTypeSnapshot === 'MOVE' && s.resolvedInputsJson?.endpoint_id)
-      ?.resolvedInputsJson?.endpoint_id as string | undefined;
-
+    const concreteEpIdRaw =
+      succeededMove?.resolvedInputsJson?.endpoint_id ||
+      [...moveSteps].reverse().find((s) => s.resolvedInputsJson?.endpoint_id)?.resolvedInputsJson
+        ?.endpoint_id;
+    const concreteEpId = concreteEpIdRaw ? String(concreteEpIdRaw) : null;
+    const concreteEp = concreteEpId ? endpointsById.get(concreteEpId) : undefined;
     const resolvedEndpointName = concreteEpId
-      ? endpoints.find((e) => e.endpointId === concreteEpId)?.endpointName ||
-        endpoints.find((e) => e.endpointId === concreteEpId)?.endpointCode ||
-        null
+      ? concreteEp?.endpointName || concreteEp?.endpointCode || null
+      : null;
+
+    let label = `Điểm #${number}`;
+    let primaryEpId: string | null = concreteEpId || epId || null;
+    let xM: number | null = null;
+    let yM: number | null = null;
+
+    if (isGroup) {
+      const groupObj = groupId ? groups.find((g) => g.endpointGroupId === groupId) : undefined;
+      const roomObj = groupObj?.roomId ? roomsById.get(groupObj.roomId) : undefined;
+      const orderedMembers = groupId
+        ? groupMembers
+            .filter((m) => m.endpointGroupId === groupId && m.active !== false)
+            .sort((a, b) => (a.sequenceNo ?? 0) - (b.sequenceNo ?? 0))
+        : [];
+      const primaryMemberEp = orderedMembers[0]
+        ? endpointsById.get(orderedMembers[0].endpointId)
+        : epId
+        ? endpointsById.get(epId)
+        : undefined;
+      const primaryRoomObj =
+        !roomObj && primaryMemberEp?.roomId ? roomsById.get(primaryMemberEp.roomId) : roomObj;
+      const firstSnapTarget = Array.isArray(snapshotItem?.targets) ? snapshotItem.targets[0] : null;
+
+      label =
+        snapshotItem?.room_name ||
+        snapshotItem?.endpoint_group_name ||
+        primaryRoomObj?.roomName ||
+        groupObj?.groupName ||
+        primaryMemberEp?.endpointName ||
+        `Điểm #${number}`;
+      primaryEpId = concreteEpId || primaryMemberEp?.endpointId || firstSnapTarget?.endpoint_id || epId || null;
+      xM =
+        finiteCoord(concreteEp?.xM) ??
+        finiteCoord(firstSnapTarget?.x_m) ??
+        finiteCoord(primaryMemberEp?.xM) ??
+        null;
+      yM =
+        finiteCoord(concreteEp?.yM) ??
+        finiteCoord(firstSnapTarget?.y_m) ??
+        finiteCoord(primaryMemberEp?.yM) ??
+        null;
+    } else {
+      const epObj = (epId ? endpointsById.get(epId) : undefined) || concreteEp;
+      const roomObj = epObj?.roomId ? roomsById.get(epObj.roomId) : undefined;
+      label =
+        roomObj?.roomName ||
+        snapshotItem?.endpoint?.room_name ||
+        snapshotItem?.endpoint?.endpoint_name ||
+        snapshotItem?.endpoint?.endpoint_code ||
+        epObj?.endpointName ||
+        epObj?.endpointCode ||
+        resolvedEndpointName ||
+        `Điểm #${number}`;
+      primaryEpId = concreteEpId || epId || null;
+      xM = finiteCoord(epObj?.xM) ?? finiteCoord(snapshotItem?.endpoint?.x_m) ?? null;
+      yM = finiteCoord(epObj?.yM) ?? finiteCoord(snapshotItem?.endpoint?.y_m) ?? null;
+    }
+
+    const startedAt = moveSteps[0]?.startedAt || visited[0]?.startedAt || visited[0]?.selectedAt || null;
+    const endedAt = completed
+      ? sensingStep?.endedAt || succeededMove?.endedAt || latest?.endedAt || detail.job.endedAt || null
       : null;
 
     return {
       index: number,
-      label: frozenLabel || catalogLabel,
+      label,
       isGroup,
       phaseLabel,
       current,
       completed,
       failed,
       resolvedEndpointName,
+      endpointId: primaryEpId,
+      endpointGroupId: groupId || null,
+      xM,
+      yM,
+      startedAt,
+      endedAt,
     };
   });
 }

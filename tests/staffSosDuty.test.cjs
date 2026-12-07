@@ -752,3 +752,11 @@ test('resolveDeliveryAlertServerAction, requireAck:false OPEN delivery feed, and
     false
   );
 });
+
+test('Nút Camera ở màn hình bản đồ chính chỉ hiện với Staff SOS', () => {
+  const mapSrc = readWorkspaceFile('src/screens/main/MapScreen.tsx');
+  assert.match(mapSrc, /evaluateStaffSosDutyAccess\(/);
+  assert.match(mapSrc, /\{canViewRobotCamera && \([\s\S]{0,600}setShowRobotMonitor\(true\)[\s\S]{0,600}>Camera</);
+  assert.match(mapSrc, /visible=\{canViewRobotCamera && showRobotMonitor\}/);
+  assert.equal(mapSrc.includes('Nav2 SLAM'), false);
+});

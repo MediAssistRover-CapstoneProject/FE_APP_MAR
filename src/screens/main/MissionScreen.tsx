@@ -80,7 +80,6 @@ import {
   Trash2,
 } from 'lucide-react-native';
 import { QRScannerModal } from '../../components/scanning/QRScannerModal';
-import { FaceScanModal } from '../../components/scanning/FaceScanModal';
 import { QuantityStepper } from '../../components/common/QuantityStepper';
 import { MobileBottomSheet } from '../../components/common/MobileBottomSheet';
 import {
@@ -109,7 +108,6 @@ import {
   UUID_PATTERN,
   verificationMatches,
   type DeliveryAttempt,
-  type DeliveryFaceAuthContext,
   type DeliveryScanContext,
 } from './deliveryHandoff';
 import { robotDeliveryProof } from './robotDeliveryProof';
@@ -388,7 +386,6 @@ export const MissionScreen: React.FC = () => {
   const [isSendingStepResponse, setIsSendingStepResponse] = useState(false);
   const [respondedStepId, setRespondedStepId] = useState('');
   const [scan, setScan] = useState<DeliveryScanContext | null>(null);
-  const [faceMonitorContext, setFaceMonitorContext] = useState<DeliveryFaceAuthContext | null>(null);
   const [recentQrVerified, setRecentQrVerified] = useState<{
     jobId: string;
     purpose: AuthVerificationPurpose;
@@ -812,7 +809,6 @@ export const MissionScreen: React.FC = () => {
       selectedJobId.current = target;
       handoffActionOffsetYRef.current = 0;
       setScan(null);
-      setFaceMonitorContext(null);
       setRecentQrVerified(null);
       setRecentFaceVerified(null);
       setSnapshot(null);
@@ -1179,7 +1175,6 @@ export const MissionScreen: React.FC = () => {
     stepInFlight.current = false;
     setSnapshot(null);
     setScan(null);
-    setFaceMonitorContext(null);
     setRecentQrVerified(null);
     setRecentFaceVerified(null);
     setAllServerJobs([]);
@@ -1373,10 +1368,11 @@ export const MissionScreen: React.FC = () => {
     appState,
     jobStatus: activeJob?.status,
     stepCode: currentStepCode,
-    isQrModalOpen: Boolean(scan || faceMonitorContext),
+    isQrModalOpen: Boolean(scan),
     hasRecentQrVerified: Boolean(
       (recentQrVerified && activeJob && recentQrVerified.jobId === activeJob.jobId) ||
-      (recentFaceVerified && activeJob && recentFaceVerified.jobId === activeJob.jobId)
+      (recentFaceVerified && activeJob && recentFaceVerified.jobId === activeJob.jobId) ||
+      isFaceStageActive
     ),
     hasPendingResponseButton: Boolean(response),
   });
@@ -1386,7 +1382,6 @@ export const MissionScreen: React.FC = () => {
     appState,
     isModalOpen: Boolean(
       scan ||
-        faceMonitorContext ||
         showPickupRoomModal ||
         showDeliveryRoomModal ||
         showMapSheet
@@ -1463,20 +1458,6 @@ export const MissionScreen: React.FC = () => {
         at: Date.now(),
       });
       void refreshSelectedJob(verifiedScan.jobId).catch(() => {});
-      scrollToHandoffControls();
-    },
-    [refreshSelectedJob, scrollToHandoffControls]
-  );
-
-  const handleFaceVerifiedRedirect = useCallback(
-    (verifiedFace: DeliveryFaceAuthContext) => {
-      setFaceMonitorContext(null);
-      setRecentFaceVerified({
-        jobId: verifiedFace.jobId,
-        purpose: verifiedFace.purpose,
-        at: Date.now(),
-      });
-      void refreshSelectedJob(verifiedFace.jobId).catch(() => {});
       scrollToHandoffControls();
     },
     [refreshSelectedJob, scrollToHandoffControls]
@@ -1978,11 +1959,11 @@ export const MissionScreen: React.FC = () => {
         ...(availableMaps.length > 1 ? [{ label: 'Bản đồ', value: activeMap?.mapName }] : []),
         {
           label: 'Điểm lấy hàng',
-          value: selectedPickupDuty ? selectedPickupDuty.room.roomName + ' (' + selectedPickupDuty.room.roomCode + ')' : null,
+          value: selectedPickupDuty ? selectedPickupDuty.room.roomName : null,
         },
         {
           label: 'Điểm giao hàng',
-          value: deliveryRoom ? deliveryRoom.roomName + ' (' + deliveryRoom.roomCode + ')' : null,
+          value: deliveryRoom ? deliveryRoom.roomName : null,
         },
         { label: 'Người nhận', value: receiver },
       ],
@@ -2902,20 +2883,6 @@ export const MissionScreen: React.FC = () => {
                     </Text>
                   )}
                   <View style={styles.faceRuntimeActions}>
-                    {faceContext && (
-                      <TouchableOpacity
-                        style={[styles.button, styles.quickQrButton, styles.qrButtonActive, styles.faceRuntimePrimary]}
-                        onPress={() => {
-                          setFaceMonitorContext(faceContext);
-                        }}
-                        activeOpacity={0.85}
-                      >
-                        <Camera size={18} color="#FFFFFF" />
-                        <Text style={styles.quickQrButtonText}>
-                          Theo dõi quét khuôn mặt
-                        </Text>
-                      </TouchableOpacity>
-                    )}
                     <TouchableOpacity
                       style={[styles.smallButton, { minHeight: 44, paddingHorizontal: 14 }]}
                       onPress={() => {
@@ -3037,11 +3004,6 @@ export const MissionScreen: React.FC = () => {
                     <Text style={[styles.routeRoomName, senderDutyReason && styles.error]}>
                       {selectedPickupDuty?.room.roomName || senderDutyReason || 'Đang xác định ca trực…'}
                     </Text>
-                    {selectedPickupDuty && (
-                      <Text style={styles.routeEndpointDetail}>
-                        {selectedPickupDuty.room.roomCode} · {selectedPickupDuty.endpoint.endpointName}
-                      </Text>
-                    )}
                   </View>
                   {senderDutyRooms.length > 1 && <ChevronRight size={18} color={Colors.primaryDark} />}
                 </TouchableOpacity>
@@ -3060,9 +3022,8 @@ export const MissionScreen: React.FC = () => {
                   <View style={styles.flex}>
                     <Text style={styles.routeLegLabel}>Điểm giao hàng</Text>
                     <Text style={[styles.routeRoomName, !deliveryRoom && styles.routeEndpointPlaceholder]}>
-                      {deliveryRoom ? `${deliveryRoom.roomName} (${deliveryRoom.roomCode})` : 'Chọn phòng giao hàng'}
+                      {deliveryRoom ? deliveryRoom.roomName : 'Chọn phòng giao hàng'}
                     </Text>
-                    {deliveryEndpoint && <Text style={styles.routeEndpointDetail}>{deliveryEndpoint.endpointName}</Text>}
                   </View>
                   <ChevronRight size={18} color={Colors.primaryDark} />
                 </TouchableOpacity>
@@ -3444,29 +3405,6 @@ export const MissionScreen: React.FC = () => {
           onVerify={raw => verifyDeliveryQr(scan, raw)}
         />
       )}
-      {faceMonitorContext && (
-        <FaceScanModal
-          visible={Boolean(faceMonitorContext)}
-          jobId={faceMonitorContext.jobId}
-          stepId={faceMonitorContext.stepId}
-          purpose={faceMonitorContext.purpose}
-          assignedAccountId={faceMonitorContext.accountId}
-          personName={faceRuntimeState?.expectedPersonName}
-          receiverName={snapshot?.delivery?.recipientName || receiver || 'Nhân viên được phân công'}
-          jobSnapshot={activeJob}
-          deliverySnapshot={snapshot?.delivery}
-          onRefreshJob={async (id) => {
-            await refreshSelectedJob(id);
-          }}
-          onClose={() => {
-            setFaceMonitorContext(null);
-            if (activeJob?.jobId) {
-              void refreshSelectedJob(activeJob.jobId).catch(() => {});
-            }
-          }}
-          onFaceVerified={() => handleFaceVerifiedRedirect(faceMonitorContext)}
-        />
-      )}
 
       {/* Bottom Sheet chọn bản đồ */}
       <MobileBottomSheet
@@ -3543,7 +3481,7 @@ export const MissionScreen: React.FC = () => {
                     <MapPin size={18} color={isSel ? Colors.hero : Colors.textSecondary} />
                     <View style={styles.flex}>
                       <Text style={styles.sheetRadioTitle}>
-                        {duty.room.roomName} ({duty.room.roomCode})
+                        {duty.room.roomName}
                       </Text>
                       <Text style={styles.sheetRadioSub}>
                         Điểm robot đón: {duty.endpoint.endpointName} · Ca: {duty.shift.shiftName || 'Đang trực'}
@@ -3606,7 +3544,7 @@ export const MissionScreen: React.FC = () => {
                             !hasEndpoint && { color: Colors.textMuted },
                           ]}
                         >
-                          {room.roomName} ({room.roomCode})
+                          {room.roomName}
                         </Text>
                         <Text style={styles.sheetRadioSub}>
                           {hasEndpoint
@@ -4699,11 +4637,6 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: Colors.textPrimary,
   },
-  routeEndpointDetail: {
-    fontSize: 12,
-    color: Colors.textSecondary,
-    marginTop: 2,
-  },
   routeEndpointPlaceholder: { color: Colors.primaryDark },
   routeDividerRow: { paddingLeft: 13 },
   routeDottedLine: {
@@ -4882,7 +4815,6 @@ const styles = StyleSheet.create({
     gap: 8,
     marginTop: 4,
   },
-  faceRuntimePrimary: { flexGrow: 1, flexBasis: 178 },
   faceReadinessPanel: {
     backgroundColor: Colors.surfaceMuted,
     borderRadius: 14,

@@ -1427,6 +1427,7 @@ test('Fall review fixes: /location API, MONITOR acceptSession, active-camera con
   assert.equal(callSrc.includes('Xác nhận sự cố'), true);
   assert.equal(callSrc.includes('Báo nhầm'), true);
   assert.equal(callSrc.includes('Xem đường đến SOS'), true);
+  assert.equal(callSrc.includes('styles.locationBanner'), false);
 
   assert.equal(fallSrc.includes('locationSummary'), true);
   assert.equal(fallSrc.includes('Xem vị trí trên bản đồ'), true);

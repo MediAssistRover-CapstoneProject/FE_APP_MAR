@@ -1,4 +1,5 @@
 import { StaffPatrolSelectionError, verifyStaffPatrolAccess, verifyStaffPatrolAttempt } from '../../screens/main/staffPatrolAccess';
+import { usePatrolMaps } from './usePatrolMaps';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -93,6 +94,8 @@ import { StaffRobotRealtimeStream } from '../map/robotPoseStream';
 import { JobRealtimeStream, pickNewerJobDetail } from './jobStateStream';
 import {
   DAILY_CRON_PRESETS,
+  IMMEDIATE_PATROL_POLL_INTERVAL_MS,
+  IMMEDIATE_PATROL_POLL_WINDOW_MS,
   INTERVAL_PRESETS_SEC,
   ONCE_OFFSET_PRESETS_MIN,
   PATROL_PRIORITY_PRESETS,
@@ -100,11 +103,13 @@ import {
   PatrolRunDraft,
   PatrolSubmissionAttempt,
   PatrolTimingMode,
+  PendingImmediatePatrolWatch,
   checkStaffPatrolRetry,
   continuePatrolSubmission,
   evaluatePatrolImmediateReadiness,
   filterPatrolEndpoints,
   filterPatrolRoomPairGroups,
+  findSpawnedPatrolJobForSchedule,
   formatBatteryPolicySummary,
   dailyPatrolCron,
   formatPatrolStart,
@@ -130,6 +135,7 @@ import {
   buildStaffPatrolCheckpointCatalog,
   cancelPatrolMission,
   listOtherMapAdminPatrolWorkflows,
+  selectStaffPatrolMaps,
   PatrolMissionSummary,
   PausedPatrolBatchState,
   pausePatrolMission,
@@ -215,8 +221,8 @@ function formatRobotStatusLabel(robot?: RobotDto | null): {
 }
 
 export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
-  activeMap,
-  availableMaps,
+  activeMap: parentMap,
+  availableMaps: parentMaps,
   onSelectMap,
   allEndpoints,
   rooms,
@@ -241,6 +247,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
   const [subView, setSubView] = useState<PatrolSubView>(initialSubView);
   const [filterTab, setFilterTab] = useState<PatrolFilterTab>('all');
   const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
+  const manuallyCollapsedIdRef = useRef<string | null>(null);
   const [focusedEndpointId, setFocusedEndpointId] = useState<string | null>(null);
   const [pausedBatchesById, setPausedBatchesById] = useState<
     Record<string, PausedPatrolBatchState>
@@ -251,7 +258,6 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
   const [endpointGroups, setEndpointGroups] = useState<EndpointGroupResponse[]>([]);
   const [groupMembers, setGroupMembers] = useState<EndpointGroupMemberResponse[]>([]);
   const [zones, setZones] = useState<ZoneDto[]>([]);
-  const [allServerMaps, setAllServerMaps] = useState<MapResponse[]>([]);
   const [savedRoutes, setSavedRoutes] = useState<PublishedPatrolRoute[]>([]);
   const [adminTemplates, setAdminTemplates] = useState<PatrolTemplateResult[]>([]);
   const [publishedWorkflows, setPublishedWorkflows] = useState<PublishedWorkflowSummaryResponse[]>([]);
@@ -317,6 +323,8 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
   const [submitProgressText, setSubmitProgressText] = useState('');
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [pendingAttempt, setPendingAttempt] = useState<PatrolSubmissionAttempt | null>(null);
+  const [awaitingImmediateWatch, setAwaitingImmediateWatch] =
+    useState<PendingImmediatePatrolWatch | null>(null);
   const [busyScheduleId, setBusyScheduleId] = useState<string | null>(null);
   const [cancellingMissionId, setCancellingMissionId] = useState<string | null>(null);
 
@@ -338,6 +346,13 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
 
   const isActiveScreen = isScreenFocused && appState === 'active';
   const isAdmin = String(currentUser?.role || '').toUpperCase().replace(/^ROLE_/, '') === 'ADMIN';
+  const staffSetup = !isAdmin && subView === 'create';
+  const { maps: allServerMaps, error: mapError, refreshMaps } =
+    usePatrolMaps(patrolScopeKey, isActiveScreen && staffSetup);
+  const staffMaps = useMemo(() => selectStaffPatrolMaps(allServerMaps, parentMap?.mapId),
+    [allServerMaps, parentMap?.mapId]);
+  const availableMaps = staffSetup ? staffMaps.maps : parentMaps;
+  const activeMap = staffSetup ? staffMaps.selected : parentMap;
   const canReturnToCharger = Boolean(token) && canStaffSosRequestChargerReturn({
     user: currentUser,
     staffMe,
@@ -353,6 +368,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
 
   useEffect(() => {
     let active = true;
+    setAwaitingImmediateWatch(null);
     loadPatrolAttempt(patrolScopeKey).then((saved) => {
       if (active) setPendingAttempt(saved);
     });
@@ -378,17 +394,17 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
     setSavedRoutesError('');
     setScheduleListError('');
     try {
-      const [tplRes, groupsRes, membersRes, zonesRes, mapsRes, robotsRes, wfRes, schRes, routeRes] =
+      const [tplRes, groupsRes, membersRes, zonesRes, robotsRes, wfRes, schRes, routeRes] =
         await Promise.allSettled([
           isAdmin ? patrolApi.listAdminPatrolTemplates() : Promise.resolve([] as PatrolTemplateResult[]),
           facilityApi.getAllEndpointGroups(),
           facilityApi.getAllEndpointGroupMembers(),
           facilityApi.getAllZones(),
-          facilityApi.getAllMaps(),
           robotApi.getAllRobots(),
           patrolApi.getPublishedPatrolWorkflows(),
           scheduleApi.getAllSchedules(undefined, false),
           patrolApi.getPublishedPatrolRoutes(isAdmin),
+          refreshMaps(),
           !isAdmin && useAuthStore.getState().fetchMe(),
         ]);
 
@@ -397,7 +413,6 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
       if (groupsRes.status === 'fulfilled') setEndpointGroups(groupsRes.value);
       if (membersRes.status === 'fulfilled') setGroupMembers(membersRes.value);
       if (zonesRes.status === 'fulfilled') setZones(zonesRes.value);
-      if (mapsRes.status === 'fulfilled') setAllServerMaps(mapsRes.value);
       if (robotsRes.status === 'fulfilled') setRobots(robotsRes.value);
       if (schRes.status === 'fulfilled') setAdminSchedules(schRes.value);
       else setScheduleListError('Chưa tải được danh sách lịch. Vui lòng thử lại.');
@@ -440,7 +455,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
     } finally {
       if (request === catalogRequest.current) setIsLoadingFlows(false);
     }
-  }, [isAdmin]);
+  }, [isAdmin, refreshMaps]);
 
   useEffect(() => {
     if (!isActiveScreen) return;
@@ -519,9 +534,9 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
         activeMap,
         publishedWorkflows,
         workflowDetailsById,
-        maps: allServerMaps.length > 0 ? allServerMaps : availableMaps,
+        maps: availableMaps,
       }),
-    [activeMap, publishedWorkflows, workflowDetailsById, allServerMaps, availableMaps]
+    [activeMap, publishedWorkflows, workflowDetailsById, availableMaps]
   );
 
   const physicalRobots = useMemo(
@@ -657,6 +672,9 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
         workflowDetailsById,
         endpoints: allEndpoints,
         rooms,
+        endpointGroups,
+        groupMembers,
+        savedRoutes,
         pausedBatchesById,
       }),
     [
@@ -666,6 +684,9 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
       workflowDetailsById,
       allEndpoints,
       rooms,
+      endpointGroups,
+      groupMembers,
+      savedRoutes,
       pausedBatchesById,
     ]
   );
@@ -692,13 +713,24 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
     ? activeMissions
     : filterTab === 'done' ? endedMissions : patrolMissions;
 
+  const effectiveSelectedMissionId = useMemo(() => {
+    if (selectedMissionId && patrolMissions.some((m) => m.missionId === selectedMissionId)) {
+      return selectedMissionId;
+    }
+    const preferred = activeMissions[0] || filteredMissions[0] || null;
+    if (preferred && manuallyCollapsedIdRef.current !== preferred.missionId) {
+      return preferred.missionId;
+    }
+    return null;
+  }, [selectedMissionId, patrolMissions, activeMissions, filteredMissions]);
+
   const selectedMission: PatrolMissionSummary | null = useMemo(() => {
-    if (selectedMissionId) {
-      const found = patrolMissions.find((m) => m.missionId === selectedMissionId);
+    if (effectiveSelectedMissionId) {
+      const found = patrolMissions.find((m) => m.missionId === effectiveSelectedMissionId);
       if (found) return found;
     }
     return filteredMissions[0] || patrolMissions[0] || null;
-  }, [selectedMissionId, patrolMissions, filteredMissions]);
+  }, [effectiveSelectedMissionId, patrolMissions, filteredMissions]);
 
   const trackedRobot: RobotDto | null = useMemo(() => {
     if (selectedMission?.robotId) {
@@ -713,17 +745,54 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
   }, [selectedMission?.robotId, activeMap?.mapId, robots]);
 
   useEffect(() => {
+    if (!awaitingImmediateWatch) return;
+    const spawned = findSpawnedPatrolJobForSchedule(allJobs, awaitingImmediateWatch);
+    if (!spawned) return;
+    const mId = `job:${spawned.jobId}`;
+    manuallyCollapsedIdRef.current = null;
+    setSelectedMissionId(mId);
+    setSubmitNotice('Lượt tuần tra đã khởi chạy! Đang theo dõi trực tiếp.');
+    setAwaitingImmediateWatch(null);
+    onMissionCreated?.(mId);
+  }, [allJobs, awaitingImmediateWatch, onMissionCreated]);
+
+  useEffect(() => {
     if (!isActiveScreen) return;
+    if (awaitingImmediateWatch) {
+      const remainingMs = awaitingImmediateWatch.expiresAtMs - Date.now();
+      if (remainingMs <= 0) {
+        setAwaitingImmediateWatch(null);
+        return;
+      }
+      const burstTimer = setInterval(() => {
+        void loadPatrolData(true);
+      }, IMMEDIATE_PATROL_POLL_INTERVAL_MS);
+      const expireTimer = setTimeout(() => {
+        setAwaitingImmediateWatch(null);
+      }, remainingMs);
+      return () => {
+        clearInterval(burstTimer);
+        clearTimeout(expireTimer);
+      };
+    }
     // Tiến trình đang chạy đã có JobRealtimeStream (SSE) nên chỉ đồng bộ danh sách thưa nhẹ để giảm tải DB
     const intervalMs = activeCount > 0 ? 10_000 : 25_000;
     const timer = setInterval(() => {
       void loadPatrolData(true);
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [isActiveScreen, activeCount, loadPatrolData]);
+  }, [isActiveScreen, activeCount, awaitingImmediateWatch, loadPatrolData]);
 
   // Stream realtime state for active job
-  const activeJobIdToStream = selectedMission?.activeStop?.jobId || null;
+  const activeJobIdToStream = selectedMission?.jobId || selectedMission?.activeStop?.jobId || null;
+  const shouldPollActivePatrolDetail = Boolean(
+    isActiveScreen &&
+      activeJobIdToStream &&
+      (selectedMission?.overallStatus === 'RUNNING' ||
+        selectedMission?.overallStatus === 'PAUSED' ||
+        selectedMission?.overallStatus === 'QUEUED')
+  );
+
   useEffect(() => {
     if (!isActiveScreen || !activeJobIdToStream) return;
     let cancelled = false;
@@ -771,6 +840,35 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
       stream.dispose();
     };
   }, [isActiveScreen, activeJobIdToStream, loadPatrolData]);
+
+  // Periodic REST sync while active so checkpoint transitions (0/3 -> 3/3) update within 3.5s even if SSE buffers
+  useEffect(() => {
+    if (!shouldPollActivePatrolDetail || !activeJobIdToStream) return;
+    let cancelled = false;
+
+    const timer = setInterval(async () => {
+      try {
+        const detail = await patrolApi.getPatrolJobDetail(activeJobIdToStream);
+        if (cancelled) return;
+        setJobDetailsById((prev) => {
+          const merged = pickNewerJobDetail(prev[activeJobIdToStream], detail);
+          return merged ? { ...prev, [activeJobIdToStream]: merged } : prev;
+        });
+        if (
+          detail.job.status === 'SUCCEEDED' ||
+          detail.job.status === 'CANCELLED' ||
+          detail.job.status === 'FAILED'
+        ) {
+          void loadPatrolData(true);
+        }
+      } catch {}
+    }, 3_500);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [shouldPollActivePatrolDetail, activeJobIdToStream, loadPatrolData]);
 
   // Stream realtime Robot Pose & Snapshot via SSE + HTTP fallback for live map
   useEffect(() => {
@@ -1329,11 +1427,18 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
         if (!isAdmin && attemptToRun.kind !== 'schedule') {
           throw new StaffPatrolSelectionError('Hãy chọn lại tuyến để tạo lượt tuần tra.');
         }
+        let shouldLookupServerCode = Boolean(existingAttempt);
         const outcome = await continuePatrolSubmission(attemptToRun, {
           findJobByKey: patrolApi.findWorkflowJobByIdempotencyKey,
           createJob: patrolApi.createWorkflowJob,
-          getScheduleById: (id) => scheduleApi.getScheduleDetail(id, true),
-          findScheduleByCode: (code) => scheduleApi.findScheduleByCode(code, isAdmin),
+          getScheduleById: (id) => scheduleApi.getScheduleDetail(id, isAdmin),
+          findScheduleByCode: async (code) => {
+            if (!shouldLookupServerCode) {
+              shouldLookupServerCode = true;
+              return null;
+            }
+            return scheduleApi.findScheduleByCode(code, isAdmin);
+          },
           createSchedule: scheduleApi.createSchedule,
           activateSchedule: scheduleApi.activateSchedule,
           checkRetry: isAdmin ? undefined : async (saved) => {
@@ -1347,11 +1452,22 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
         });
 
         setSubmitProgressText('');
-        await Promise.all([loadAdminFlowsAndFacility(), loadPatrolData(true)]);
-        onPatrolListMutated?.();
+        const immediate =
+          outcome.kind === 'schedule' &&
+          attemptToRun.kind === 'schedule' &&
+          Boolean(attemptToRun.runImmediately);
+
+        if (immediate) {
+          void Promise.all([loadAdminFlowsAndFacility(), loadPatrolData(true)]);
+          onPatrolListMutated?.();
+        } else {
+          await Promise.all([loadAdminFlowsAndFacility(), loadPatrolData(true)]);
+          onPatrolListMutated?.();
+        }
 
         if (outcome.kind === 'job') {
           const mId = `job:${outcome.jobId}`;
+          manuallyCollapsedIdRef.current = null;
           setSelectedMissionId(mId);
           setFocusedEndpointId(null);
           setFilterTab('all');
@@ -1364,11 +1480,20 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
           onMissionCreated?.(mId);
         } else {
           setScheduleName('');
-          const immediate = attemptToRun.kind === 'schedule' && attemptToRun.runImmediately;
           if (immediate) {
             setFilterTab('all');
             setSelectedMissionId(null);
             setFocusedEndpointId(null);
+            if (outcome.schedule.status === 'ACTIVE' || outcome.schedule.lastRunAt) {
+              const now = Date.now();
+              setAwaitingImmediateWatch({
+                scheduleId: outcome.schedule.scheduleId,
+                workflowId: outcome.workflowId,
+                robotId: outcome.schedule.robotId || '',
+                submittedAtMs: now,
+                expiresAtMs: now + IMMEDIATE_PATROL_POLL_WINDOW_MS,
+              });
+            }
           }
           setSubView(immediate ? 'monitor' : 'schedules');
           if (immediate) {
@@ -1664,7 +1789,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
     onPatrolListMutated,
   ]);
 
-  const missionDetails = selectedMission?.missionId === selectedMissionId && selectedMission ? (
+  const missionDetails = selectedMission?.missionId === effectiveSelectedMissionId && selectedMission ? (
     <View style={styles.card}>
       <View style={styles.missionDetailHeader}>
         <View style={styles.flex}>
@@ -1687,7 +1812,11 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
             {selectedMission.speedMps ? (
               <Text style={styles.metaSmallPill}>{selectedMission.speedMps} m/s</Text>
             ) : null}
-            {selectedMission.rounds > 1 ? (
+            {selectedMission.continuous ? (
+              <Text style={styles.metaSmallPill}>
+                Vòng {selectedMission.currentRound} · Liên tục
+              </Text>
+            ) : selectedMission.rounds > 1 ? (
               <Text style={styles.metaSmallPill}>
                 Vòng {selectedMission.currentRound}/{selectedMission.rounds}
               </Text>
@@ -1827,6 +1956,8 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
                 <Text style={styles.timelineStopMeta}>
                   {stop.endedAt
                     ? `Hoàn tất lúc ${formatShortTime(stop.endedAt)}`
+                    : stop.status === 'DONE'
+                    ? 'Đã hoàn thành kiểm tra tại điểm'
                     : stop.startedAt
                     ? `Bắt đầu lúc ${formatShortTime(stop.startedAt)}`
                     : selectedMission.rounds > 1
@@ -2314,11 +2445,12 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
 
                 {!!catalogError && <Text style={styles.errorBannerText}>{catalogError}</Text>}
                 {!!savedRoutesError && <Text style={styles.errorBannerText}>{savedRoutesError}</Text>}
+                {!!mapError && <Text style={styles.errorBannerText}>{mapError}</Text>}
                 {adminFlows.length === 0 ? (
                   <View style={styles.emptyBox}>
                     <Workflow size={28} color={Colors.textMuted} />
                     <Text style={styles.emptyTitle}>
-                      {isLoadingFlows ? 'Đang tải tuyến tuần tra…' : (catalogError || savedRoutesError) ? 'Danh sách tuyến chưa tải đầy đủ' : 'Bản đồ này chưa có tuyến đã xuất bản'}
+                      {isLoadingFlows ? 'Đang tải tuyến tuần tra…' : (catalogError || savedRoutesError || mapError) ? 'Danh sách tuyến chưa tải đầy đủ' : activeMap ? 'Bản đồ này chưa có tuyến đã xuất bản' : 'Chưa có bản đồ đang hoạt động'}
                     </Text>
                     {onSelectMap && availableMaps.filter((map) =>
                       map.status === 'ACTIVE' && map.mapId !== activeMap?.mapId && (
@@ -2331,19 +2463,6 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
                         <Text style={styles.choicePillText}>Xem tuyến ở {map.mapName}</Text>
                       </TouchableOpacity>
                     ))}
-                    {otherMapAdminWorkflows.some((wf) => wf.mapStatus !== 'ACTIVE') && (
-                      <Text style={styles.cardHint}>
-                        Có tuyến đã xuất bản gắn với bản đồ khác chưa kích hoạt:{' '}
-                        {Array.from(
-                          new Set(
-                            otherMapAdminWorkflows
-                              .filter((wf) => wf.mapStatus !== 'ACTIVE')
-                              .map((wf) => wf.mapName || wf.workflowName)
-                          )
-                        ).join(', ')}
-                        .
-                      </Text>
-                    )}
                   </View>
                 ) : (
                   <View style={styles.flowListStack}>
@@ -3421,7 +3540,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
             ) : (
               <View style={styles.missionListStack}>
                 {filteredMissions.map((item) => {
-                  const isCurrent = selectedMissionId === item.missionId;
+                  const isCurrent = effectiveSelectedMissionId === item.missionId;
                   const Chevron = isCurrent ? ChevronUp : ChevronDown;
                   return (
                     <View key={item.missionId} style={styles.flowListStack}>
@@ -3433,7 +3552,13 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
                           isCurrent && styles.missionSummaryRowSelected,
                         ]}
                         onPress={() => {
-                          setSelectedMissionId(isCurrent ? null : item.missionId);
+                          if (isCurrent) {
+                            manuallyCollapsedIdRef.current = item.missionId;
+                            setSelectedMissionId(null);
+                          } else {
+                            manuallyCollapsedIdRef.current = null;
+                            setSelectedMissionId(item.missionId);
+                          }
                           setFocusedEndpointId(null);
                         }}
                         activeOpacity={0.82}
@@ -3465,6 +3590,21 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
                               </Text>
                             </View>
                             <View style={styles.rowCenter}>
+                              <Text
+                                style={[
+                                  styles.metaSmallPill,
+                                  {
+                                    backgroundColor:
+                                      item.overallStatus === 'COMPLETED' ? '#D1FAE5' : '#EFF6FF',
+                                    color:
+                                      item.overallStatus === 'COMPLETED' ? '#047857' : '#0369A1',
+                                    fontWeight: '700',
+                                    overflow: 'hidden',
+                                  },
+                                ]}
+                              >
+                                {item.completedStops}/{item.totalStops} điểm
+                              </Text>
                               <Text style={styles.missionTimeText}>
                                 {formatShortTime(item.createdAt)}
                               </Text>

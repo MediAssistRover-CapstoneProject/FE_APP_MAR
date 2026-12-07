@@ -1,4 +1,5 @@
 import { StaffPatrolSelectionError, verifyStaffPatrolAccess, verifyStaffPatrolAttempt } from '../../screens/main/staffPatrolAccess';
+import { usePatrolMaps } from './usePatrolMaps';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -73,6 +74,8 @@ import {
 } from '../../api/types';
 import {
   DAILY_CRON_PRESETS,
+  IMMEDIATE_PATROL_POLL_INTERVAL_MS,
+  IMMEDIATE_PATROL_POLL_WINDOW_MS,
   INTERVAL_PRESETS_SEC,
   ONCE_OFFSET_PRESETS_MIN,
   OPEN_PATROL_JOB_STATUSES,
@@ -81,12 +84,14 @@ import {
   PatrolRunDraft,
   PatrolSubmissionAttempt,
   PatrolTimingMode,
+  PendingImmediatePatrolWatch,
   checkStaffPatrolRetry,
   continuePatrolSubmission,
   evaluatePatrolImmediateReadiness,
   extractPatrolJobCheckpoints,
   filterPatrolEndpoints,
   filterPatrolRoomPairGroups,
+  findSpawnedPatrolJobForSchedule,
   formatBatteryPolicySummary,
   formatPatrolJobStatusVi,
   dailyPatrolCron,
@@ -114,6 +119,7 @@ import {
   buildStaffPatrolCheckpointCatalog,
   isPatrolJob,
   listOtherMapAdminPatrolWorkflows,
+  selectStaffPatrolMaps,
 } from '../../screens/main/staffPatrolMissionHelper';
 import { canStaffSosRequestChargerReturn } from '../../screens/main/staffSosDuty';
 import { JobRealtimeStream, pickNewerJobDetail } from './jobStateStream';
@@ -192,7 +198,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
   onClose,
   initialTab = 'setup',
   activeMap,
-  availableMaps,
+  availableMaps: parentMaps,
   endpoints: propEndpoints,
   rooms: propRooms,
   primaryRobot,
@@ -245,7 +251,8 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
   const [groupMembers, setGroupMembers] = useState<EndpointGroupMemberResponse[]>([]);
   const [schedules, setSchedules] = useState<ScheduleResponse[]>([]);
   const [patrolJobs, setPatrolJobs] = useState<JobResponse[]>([]);
-  const [allServerMaps, setAllServerMaps] = useState<MapResponse[]>([]);
+  const { maps: serverMaps, error: mapError, refreshMaps } =
+    usePatrolMaps(accountScopeKey, visible && !!authToken && !isAdmin && tab === 'setup');
 
   // Selected robot telemetry & battery policy
   const [selectedRobotSnapshot, setSelectedRobotSnapshot] =
@@ -259,7 +266,12 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
 
   // Setup draft state
   const defaultFuture = useMemo(() => new Date(Date.now() + 30 * 60_000), []);
-  const [mapId, setMapId] = useState<string>(activeMap?.mapId || '');
+  const [preferredMapId, setMapId] = useState<string>(activeMap?.mapId || '');
+  const staffMaps = useMemo(() => selectStaffPatrolMaps(serverMaps, preferredMapId),
+    [serverMaps, preferredMapId]);
+  const availableMaps = isAdmin ? parentMaps : staffMaps.maps;
+  const selectedMapObj = isAdmin ? parentMaps.find(m => m.mapId === preferredMapId) || activeMap : staffMaps.selected;
+  const mapId = isAdmin ? preferredMapId : selectedMapObj?.mapId || '';
   const [robotId, setRobotId] = useState<string>(primaryRobot?.robotId || '');
   const [checkpointCount, setCheckpointCount] = useState<number>(3);
   const [checkpoints, setCheckpoints] = useState<PatrolCheckpointDraft[]>(() =>
@@ -281,6 +293,8 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
   const [submitNotice, setSubmitNotice] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [pendingAttempt, setPendingAttempt] = useState<PatrolSubmissionAttempt | null>(null);
+  const [awaitingImmediateWatch, setAwaitingImmediateWatch] =
+    useState<PendingImmediatePatrolWatch | null>(null);
   const submitLockRef = useRef(false);
 
   // Checkpoint picker modal state
@@ -307,6 +321,10 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
   useEffect(() => {
     const justOpened = visible && !wasVisibleRef.current;
     wasVisibleRef.current = visible;
+    if (!visible) {
+      setAwaitingImmediateWatch(null);
+      return;
+    }
     if (visible) {
       setTab(initialTab);
       setShowStaffRouteDetails(false);
@@ -321,12 +339,18 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
   }, [visible, initialTab, isAdmin, activeMap?.mapId]);
 
   useEffect(() => {
-    if (activeMap?.mapId && (!mapId || !availableMaps.some((m) => m.mapId === mapId))) {
+    if (isAdmin && activeMap?.mapId && (!mapId || !parentMaps.some((m) => m.mapId === mapId))) {
       setMapId(activeMap.mapId);
     }
-  }, [activeMap?.mapId, mapId, availableMaps]);
+  }, [isAdmin, activeMap?.mapId, mapId, parentMaps]);
 
   useEffect(() => {
+    setSelectedStaffFlowId('');
+    setShowStaffRouteDetails(false);
+  }, [mapId]);
+
+  useEffect(() => {
+    setAwaitingImmediateWatch(null);
     if (!visible || !accountScopeKey) return;
     let active = true;
     loadPatrolAttempt(accountScopeKey).then((saved) => {
@@ -418,7 +442,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
 
     try {
       const fallbackRobot = primaryRobotRef.current ? [primaryRobotRef.current] : [];
-      const [tplList, wfList, robotList, groupList, memberList, scheduleList, jobList, mapsList, routes] =
+      const [tplList, wfList, robotList, groupList, memberList, scheduleList, jobList, routes] =
         await Promise.all([
           isAdmin ? patrolApi.listAdminPatrolTemplates().catch(() => []) : Promise.resolve([]),
           patrolApi.getPublishedPatrolWorkflows().catch(() => {
@@ -430,11 +454,11 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
           facilityApi.getAllEndpointGroupMembers().catch(() => []),
           scheduleApi.getAllSchedules(undefined, false).catch(() => []),
           dispatchApi.getAllJobs().catch(() => []),
-          facilityApi.getAllMaps().catch(() => []),
           patrolApi.getPublishedPatrolRoutes(isAdmin).catch((err) => {
             if (request === catalogRequest.current) setSavedRoutesError(patrolRouteCatalogError(err));
             return [];
           }),
+          !isAdmin && refreshMaps(),
           !isAdmin && useAuthStore.getState().fetchMe(),
         ]);
 
@@ -446,7 +470,6 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
       setRobots(robotList);
       setGroups(groupList);
       setGroupMembers(memberList);
-      if (mapsList.length > 0) setAllServerMaps(mapsList);
 
       const patrolWfSummaries = wfList.filter(isPatrolWorkflow);
       const patrolWfIds = new Set(patrolWfSummaries.map((w) => w.workflowId));
@@ -502,18 +525,17 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
 
       setMonitoredJobId((prev) => {
         if (prev && filteredJobs.some((j) => j.jobId === prev)) return prev;
-        if (!isAdmin) return null;
         const openJob = filteredJobs.find(
           (j) => OPEN_PATROL_JOB_STATUSES.has(j.status) || isPatrolJobStopPending(j)
         );
-        return openJob?.jobId || filteredJobs[0]?.jobId || null;
+        return isAdmin ? openJob?.jobId || filteredJobs[0]?.jobId || null : openJob?.jobId || null;
       });
     } catch (err: any) {
       if (request === catalogRequest.current) setCatalogError(userMessage(err, 'Không thể đồng bộ dữ liệu tuần tra từ máy chủ.'));
     } finally {
       if (request === catalogRequest.current) setIsLoadingCatalog(false);
     }
-  }, [authToken, isAdmin]);
+  }, [authToken, isAdmin, refreshMaps]);
 
   useEffect(() => {
     if (!visible || !authToken || isAdmin) return;
@@ -552,20 +574,87 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
     return () => clearInterval(timer);
   }, [visible, monitoredRobotId, refreshSelectedRobotStatus]);
 
+  const workflowsRef = useRef(workflows);
+  workflowsRef.current = workflows;
+  const onPatrolStateChangedRef = useRef(onPatrolStateChanged);
+  onPatrolStateChangedRef.current = onPatrolStateChanged;
+  const immediatePollInFlightRef = useRef(false);
+
+  useEffect(() => {
+    if (!awaitingImmediateWatch) return;
+    const spawned = findSpawnedPatrolJobForSchedule(patrolJobs, awaitingImmediateWatch);
+    if (!spawned) return;
+    setMonitoredJobId(spawned.jobId);
+    setSubmitNotice('Lượt tuần tra đã khởi chạy! Đang theo dõi trực tiếp qua SSE.');
+    setAwaitingImmediateWatch(null);
+    onPatrolStateChangedRef.current?.();
+  }, [patrolJobs, awaitingImmediateWatch]);
+
+  useEffect(() => {
+    if (!visible || !authToken || !awaitingImmediateWatch) return;
+    const remainingMs = awaitingImmediateWatch.expiresAtMs - Date.now();
+    if (remainingMs <= 0) {
+      setAwaitingImmediateWatch(null);
+      return;
+    }
+
+    let cancelled = false;
+    const pollJobs = async () => {
+      if (cancelled || immediatePollInFlightRef.current) return;
+      immediatePollInFlightRef.current = true;
+      try {
+        const jobList = await dispatchApi.getAllJobs().catch(() => null);
+        if (cancelled || !Array.isArray(jobList)) return;
+        const patrolWfIds = new Set(
+          workflowsRef.current.filter(isPatrolWorkflow).map((w) => w.workflowId)
+        );
+        const filteredJobs = jobList
+          .filter(
+            (j) =>
+              (j.workflowId && patrolWfIds.has(j.workflowId)) ||
+              Array.isArray(j.inputJson?.checkpoints) ||
+              isPatrolJob(j)
+          )
+          .sort((a, b) => String(b.queuedAt || '').localeCompare(String(a.queuedAt || '')));
+        setPatrolJobs(filteredJobs);
+      } finally {
+        immediatePollInFlightRef.current = false;
+      }
+    };
+
+    const burstTimer = setInterval(() => {
+      void pollJobs();
+    }, IMMEDIATE_PATROL_POLL_INTERVAL_MS);
+    const expireTimer = setTimeout(() => {
+      setAwaitingImmediateWatch(null);
+    }, remainingMs);
+
+    return () => {
+      cancelled = true;
+      clearInterval(burstTimer);
+      clearTimeout(expireTimer);
+    };
+  }, [visible, authToken, awaitingImmediateWatch]);
+
   // Luồng SSE trực tiếp `GET /api/v1/jobs/{jobId}/stream` + REST resync `GET /api/v1/jobs/{jobId}`
-  const fetchMonitoredJobDetail = useCallback(async (targetJobId: string) => {
-    setIsLoadingJobDetail(true);
+  const fetchMonitoredJobDetail = useCallback(async (targetJobId: string, silent = false) => {
+    if (!silent) setIsLoadingJobDetail(true);
     try {
-      const detail = await patrolApi.getPatrolJobDetail(targetJobId, true);
+      const detail = await patrolApi.getPatrolJobDetail(targetJobId, isAdmin);
       if (targetJobId === monitoredJobRef.current) {
         setMonitoredDetail((prev) => pickNewerJobDetail(prev, detail));
+        if (detail?.job?.jobId) {
+          setPatrolJobs((prev) =>
+            prev.map((item) => (item.jobId === detail.job.jobId ? { ...item, ...detail.job } : item))
+          );
+        }
       }
     } catch {
       // Giữ chi tiết gần nhất nếu mạng chập chờn
     } finally {
-      if (targetJobId === monitoredJobRef.current) setIsLoadingJobDetail(false);
+      if (!silent && targetJobId === monitoredJobRef.current) setIsLoadingJobDetail(false);
     }
-  }, []);
+  }, [isAdmin]);
 
   useEffect(() => {
     if (!visible || !monitoredJobId || !authToken) {
@@ -573,7 +662,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
       return;
     }
 
-    void fetchMonitoredJobDetail(monitoredJobId);
+    void fetchMonitoredJobDetail(monitoredJobId, false);
 
     const stream = new JobRealtimeStream({
       jobId: monitoredJobId,
@@ -581,12 +670,19 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
       getToken: () => apiClient.getToken() || authToken,
       onConnectionChange: (connected) => setJobSseConnected(connected),
       onResyncNeeded: () => {
-        void fetchMonitoredJobDetail(monitoredJobId);
+        void fetchMonitoredJobDetail(monitoredJobId, true);
       },
       onUnauthorized: () => apiClient.refreshSession(),
       onJobState: (incoming) => {
         if (monitoredJobId === monitoredJobRef.current) {
           setMonitoredDetail((prev) => pickNewerJobDetail(prev, incoming));
+          if (incoming?.job?.jobId) {
+            setPatrolJobs((prev) =>
+              prev.map((item) =>
+                item.jobId === incoming.job.jobId ? { ...item, ...incoming.job } : item
+              )
+            );
+          }
         }
       },
     });
@@ -597,6 +693,26 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
       setJobSseConnected(false);
     };
   }, [visible, monitoredJobId, authToken, fetchMonitoredJobDetail]);
+
+  const monitoredJobStatus =
+    (monitoredDetail?.job?.jobId === monitoredJobId
+      ? monitoredDetail.job.status
+      : patrolJobs.find((j) => j.jobId === monitoredJobId)?.status) || null;
+  const shouldPollMonitoredDetail = Boolean(
+    visible &&
+      monitoredJobId &&
+      authToken &&
+      monitoredJobStatus &&
+      OPEN_PATROL_JOB_STATUSES.has(monitoredJobStatus)
+  );
+
+  useEffect(() => {
+    if (!shouldPollMonitoredDetail || !monitoredJobId) return;
+    const timer = setInterval(() => {
+      void fetchMonitoredJobDetail(monitoredJobId, true);
+    }, 3_500);
+    return () => clearInterval(timer);
+  }, [shouldPollMonitoredDetail, monitoredJobId, fetchMonitoredJobDetail]);
 
   const eligibleEndpoints = useMemo(
     () => filterPatrolEndpoints(propEndpoints, mapId),
@@ -702,27 +818,22 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
     });
   };
 
-  const selectedMapObj = useMemo(
-    () => availableMaps.find((m) => m.mapId === mapId) || activeMap,
-    [availableMaps, mapId, activeMap]
-  );
-
   const staffCheckpointCatalog = useMemo(
     () =>
       buildStaffPatrolCheckpointCatalog({
-        activeMap: selectedMapObj || activeMap,
+        activeMap: selectedMapObj,
         endpoints: propEndpoints,
         rooms: propRooms,
         endpointGroups: groups,
         groupMembers,
       }),
-    [selectedMapObj, activeMap, propEndpoints, propRooms, groups, groupMembers]
+    [selectedMapObj, propEndpoints, propRooms, groups, groupMembers]
   );
 
   const staffAdminFlows = useMemo(
     () =>
       buildAdminPatrolFlowCatalog({
-        activeMap: selectedMapObj || activeMap,
+        activeMap: selectedMapObj,
         publishedWorkflows: workflows,
         workflowDetailsById,
         schedules: isAdmin ? schedules : [],
@@ -733,7 +844,6 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
       }),
     [
       selectedMapObj,
-      activeMap,
       workflows,
       workflowDetailsById,
       schedules,
@@ -744,25 +854,15 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
     ]
   );
 
-  const allOtherMapStaffWorkflows = useMemo(
+  const otherMapStaffWorkflows = useMemo(
     () =>
       listOtherMapAdminPatrolWorkflows({
-        activeMap: selectedMapObj || activeMap,
+        activeMap: selectedMapObj,
         publishedWorkflows: workflows,
         workflowDetailsById,
-        maps: allServerMaps.length > 0 ? allServerMaps : availableMaps,
+        maps: availableMaps,
       }),
-    [selectedMapObj, activeMap, workflows, workflowDetailsById, allServerMaps, availableMaps]
-  );
-
-  const otherMapStaffWorkflows = useMemo(
-    () => allOtherMapStaffWorkflows.filter((item) => availableMaps.some((map) => map.mapId === item.mapId)),
-    [allOtherMapStaffWorkflows, availableMaps]
-  );
-
-  const inactiveOtherMapStaffWorkflows = useMemo(
-    () => allOtherMapStaffWorkflows.filter((item) => !availableMaps.some((map) => map.mapId === item.mapId)),
-    [allOtherMapStaffWorkflows, availableMaps]
+    [selectedMapObj, workflows, workflowDetailsById, availableMaps]
   );
 
   const selectedStaffFlow: AdminPatrolFlowItem | null = useMemo(
@@ -946,11 +1046,18 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
       if (!isAdmin && attemptToRun.kind !== 'schedule') {
         throw new StaffPatrolSelectionError('Hãy chọn lại tuyến để tạo lượt tuần tra.');
       }
+      let shouldLookupServerCode = Boolean(existingAttempt);
       const outcome = await continuePatrolSubmission(attemptToRun, {
         findJobByKey: patrolApi.findWorkflowJobByIdempotencyKey,
         createJob: patrolApi.createWorkflowJob,
-        getScheduleById: (id) => scheduleApi.getScheduleDetail(id, true),
-        findScheduleByCode: (code) => scheduleApi.findScheduleByCode(code, isAdmin),
+        getScheduleById: (id) => scheduleApi.getScheduleDetail(id, isAdmin),
+        findScheduleByCode: async (code) => {
+          if (!shouldLookupServerCode) {
+            shouldLookupServerCode = true;
+            return null;
+          }
+          return scheduleApi.findScheduleByCode(code, isAdmin);
+        },
         createSchedule: scheduleApi.createSchedule,
         activateSchedule: scheduleApi.activateSchedule,
         checkRetry: isAdmin ? undefined : async (saved) => {
@@ -963,8 +1070,18 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
         },
       });
 
-      await loadAllPatrolData();
-      onPatrolStateChanged?.();
+      const immediate =
+        outcome.kind === 'schedule' &&
+        attemptToRun.kind === 'schedule' &&
+        Boolean(attemptToRun.runImmediately);
+
+      if (immediate) {
+        void loadAllPatrolData();
+        onPatrolStateChanged?.();
+      } else {
+        await loadAllPatrolData();
+        onPatrolStateChanged?.();
+      }
 
       if (outcome.kind === 'job') {
         setMonitoredJobId(outcome.jobId);
@@ -975,20 +1092,31 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
         );
         setTab('live');
       } else {
-        const immediate = attemptToRun.kind === 'schedule' && attemptToRun.runImmediately;
         if (immediate) {
+          if (outcome.schedule.status === 'ACTIVE' || outcome.schedule.lastRunAt) {
+            const now = Date.now();
+            setAwaitingImmediateWatch({
+              scheduleId: outcome.schedule.scheduleId,
+              workflowId: outcome.workflowId,
+              robotId: outcome.schedule.robotId || '',
+              submittedAtMs: now,
+              expiresAtMs: now + IMMEDIATE_PATROL_POLL_WINDOW_MS,
+            });
+          }
           setSubmitNotice(outcome.schedule.lastRunAt
             ? 'Máy chủ đã tạo lượt tuần tra.'
             : outcome.schedule.status === 'ACTIVE'
             ? 'Đã gửi yêu cầu. Robot sẽ chạy khi đủ điều kiện trong 5 phút tới.'
             : 'Yêu cầu chạy ngay đã hết hạn. Hãy gửi lại khi robot sẵn sàng.');
+          setScheduleName('');
+          setTab('live');
         } else {
           setSubmitNotice(outcome.schedule.status === 'ACTIVE'
             ? 'Đã bật lịch tuần tra.'
             : 'Lịch đã kết thúc và không còn lượt chạy.');
+          setScheduleName('');
+          setTab('schedules');
         }
-        setScheduleName('');
-        setTab('schedules');
       }
     } catch (err: any) {
       if (err instanceof StaffPatrolSelectionError) {
@@ -1197,10 +1325,27 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
   const currentMonitoredDetail =
     monitoredDetail?.job?.jobId === monitoredJobId ? monitoredDetail : null;
 
+  const monitoredWorkflowDetail = currentMonitoredDetail?.job?.workflowId
+    ? workflowDetailsById[currentMonitoredDetail.job.workflowId] || null
+    : null;
+
   const monitoredCheckpoints = useMemo(
     () =>
-      extractPatrolJobCheckpoints(currentMonitoredDetail, propEndpoints, groups),
-    [currentMonitoredDetail, propEndpoints, groups]
+      extractPatrolJobCheckpoints(currentMonitoredDetail, propEndpoints, groups, {
+        workflowDetail: monitoredWorkflowDetail,
+        rooms: propRooms,
+        groupMembers,
+        savedRoutes,
+      }),
+    [
+      currentMonitoredDetail,
+      propEndpoints,
+      groups,
+      monitoredWorkflowDetail,
+      propRooms,
+      groupMembers,
+      savedRoutes,
+    ]
   );
 
   const monitoredHolds = useMemo(
@@ -1379,10 +1524,10 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
             onScroll={onScroll}
             scrollEventThrottle={16}
           >
-              {catalogError || (tab === 'setup' && savedRoutesError) ? (
+              {catalogError || (tab === 'setup' && (savedRoutesError || (!isAdmin && mapError))) ? (
                 <View style={styles.errorBanner}>
                   <AlertCircle size={16} color="#B91C1C" />
-                  <Text style={styles.errorBannerText}>{catalogError || savedRoutesError}</Text>
+                  <Text style={styles.errorBannerText}>{catalogError || savedRoutesError || mapError}</Text>
                 </View>
               ) : null}
 
@@ -1780,9 +1925,9 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                           <View style={styles.roleInfoCard}>
                             <Lock size={15} color="#0369A1" />
                             <Text style={styles.roleInfoText}>
-                              {catalogError || savedRoutesError
+                              {isLoadingCatalog ? 'Đang tải tuyến tuần tra…' : catalogError || savedRoutesError || mapError
                                 ? 'Danh sách tuyến chưa tải đầy đủ.'
-                                : 'Bản đồ này chưa có tuyến tuần tra đã xuất bản.'}
+                                : selectedMapObj ? 'Bản đồ này chưa có tuyến tuần tra đã xuất bản.' : 'Chưa có bản đồ đang hoạt động.'}
                             </Text>
                           </View>
                           {availableMaps
@@ -1810,13 +1955,6 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                                 </View>
                               </View>
                             ))}
-                          {inactiveOtherMapStaffWorkflows.length > 0 && (
-                            <Text style={[styles.staffFlowMetaText, { marginTop: 8 }]}>
-                              Có {inactiveOtherMapStaffWorkflows.length} tuyến đã xuất bản gắn với bản đồ khác chưa kích hoạt (
-                              {Array.from(new Set(inactiveOtherMapStaffWorkflows.map((wf) => wf.mapName || wf.workflowName))).join(', ')}
-                              ).
-                            </Text>
-                          )}
                         </>
                       )}
                     </View>
@@ -2487,6 +2625,21 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                               const j = currentMonitoredDetail.job;
                               const p = currentMonitoredDetail.patrol;
                               const statusBadge = formatPatrolJobStatusVi(j);
+                              const completedCpCount =
+                                j.status === 'SUCCEEDED'
+                                  ? monitoredCheckpoints.length
+                                  : monitoredCheckpoints.filter((c) => c.completed).length;
+                              const cpProgressPct =
+                                monitoredCheckpoints.length > 0
+                                  ? j.status === 'SUCCEEDED'
+                                    ? 100
+                                    : Math.min(
+                                        99,
+                                        Math.round(
+                                          (completedCpCount / monitoredCheckpoints.length) * 100
+                                        )
+                                      )
+                                  : 0;
                               const stopPending = isPatrolJobStopPending(j);
                               const canSuspend =
                                 !stopPending &&
@@ -2505,7 +2658,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                               return (
                                 <>
                                   <View style={styles.cardHeaderBetween}>
-                                    <View>
+                                    <View style={{ flex: 1 }}>
                                       <Text style={styles.jobCodeTitle}>
                                         Lượt tuần tra
                                       </Text>
@@ -2517,22 +2670,72 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                                           : `Tạo lúc ${formatDateTimeVi(j.queuedAt)}`}
                                       </Text>
                                     </View>
-                                    <View
-                                      style={[
-                                        styles.statusBadge,
-                                        { backgroundColor: statusBadge.bg },
-                                      ]}
-                                    >
-                                      <Text
+                                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                      {monitoredCheckpoints.length > 0 && (
+                                        <View
+                                          style={[
+                                            styles.statusBadge,
+                                            {
+                                              backgroundColor:
+                                                j.status === 'SUCCEEDED' ? '#DCFCE7' : '#EFF6FF',
+                                            },
+                                          ]}
+                                        >
+                                          <Text
+                                            style={[
+                                              styles.statusBadgeText,
+                                              {
+                                                color:
+                                                  j.status === 'SUCCEEDED' ? '#15803D' : '#0369A1',
+                                              },
+                                            ]}
+                                          >
+                                            {completedCpCount}/{monitoredCheckpoints.length} điểm
+                                          </Text>
+                                        </View>
+                                      )}
+                                      <View
                                         style={[
-                                          styles.statusBadgeText,
-                                          { color: statusBadge.color },
+                                          styles.statusBadge,
+                                          { backgroundColor: statusBadge.bg },
                                         ]}
                                       >
-                                        {statusBadge.label}
-                                      </Text>
+                                        <Text
+                                          style={[
+                                            styles.statusBadgeText,
+                                            { color: statusBadge.color },
+                                          ]}
+                                        >
+                                          {statusBadge.label}
+                                        </Text>
+                                      </View>
                                     </View>
                                   </View>
+
+                                  {monitoredCheckpoints.length > 0 && (
+                                    <View
+                                      style={{
+                                        height: 6,
+                                        borderRadius: 999,
+                                        backgroundColor: '#E2E8F0',
+                                        overflow: 'hidden',
+                                      }}
+                                    >
+                                      <View
+                                        style={{
+                                          height: '100%',
+                                          width: `${Math.max(j.status === 'RUNNING' ? 8 : 0, cpProgressPct)}%`,
+                                          borderRadius: 999,
+                                          backgroundColor:
+                                            j.status === 'SUCCEEDED'
+                                              ? '#16A34A'
+                                              : j.status === 'CANCELLED'
+                                              ? '#94A3B8'
+                                              : '#0284C7',
+                                        }}
+                                      />
+                                    </View>
+                                  )}
 
                                   {!isAdmin &&
                                   !stopPending &&
@@ -2571,7 +2774,9 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                                               cp.failed && { backgroundColor: '#DC2626' },
                                             ]}
                                           >
-                                            <Text style={styles.progressDotText}>{cp.index}</Text>
+                                            <Text style={styles.progressDotText}>
+                                              {cp.completed ? '✓' : cp.index}
+                                            </Text>
                                           </View>
                                           <View style={{ flex: 1 }}>
                                             <Text style={styles.progressLabel} numberOfLines={1}>

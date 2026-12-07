@@ -85,7 +85,10 @@ import {
 } from './deliveryQueueHelper';
 import { MainTabParamList } from '../../types/navigation';
 import { useAuthStore } from '../../store/useAuthStore';
+import { useStaffProfileStore } from '../../store/useStaffProfileStore';
+import { useSosDutyStore } from '../../store/useSosDutyStore';
 import { useSosContextStore } from '../../store/useSosContextStore';
+import { evaluateStaffSosDutyAccess } from './staffSosDuty';
 import {
   LogOut,
   Settings,
@@ -264,6 +267,25 @@ export const MapScreen: React.FC = () => {
   const authToken = useAuthStore((state) => state.token);
   const currentUser = useAuthStore((state) => state.user);
   const currentAccountKey = currentUser?.accountId || currentUser?.username;
+  const staffMe = useStaffProfileStore((state) => state.staffMe);
+  const shifts = useStaffProfileStore((state) => state.shifts);
+  const sosRooms = useSosDutyStore((state) => state.rooms);
+  const canViewRobotCamera = useMemo(
+    () =>
+      evaluateStaffSosDutyAccess({
+        user: currentUser,
+        staffMe: staffMe?.account?.accountId === currentUser?.accountId ? staffMe : null,
+        shifts: staffMe && staffMe.account?.accountId === currentUser?.accountId ? shifts : [],
+        rooms: sosRooms,
+      }).isSosDuty,
+    [currentUser, staffMe, shifts, sosRooms]
+  );
+
+  useEffect(() => {
+    if (!canViewRobotCamera && showRobotMonitor) {
+      setShowRobotMonitor(false);
+    }
+  }, [canViewRobotCamera, showRobotMonitor]);
   const currentServerUrl = apiClient.getBaseUrl();
 
   // Trạng thái tuyến đi bộ hỗ trợ SOS (từ phòng trực SOS -> vị trí SOS đã ghi nhận)
@@ -1452,7 +1474,7 @@ export const MapScreen: React.FC = () => {
                 : 'Đang trực ban'}
             </Text>
             <Text style={styles.heroMetaText} numberOfLines={1}>
-              {activeFloor?.floorName || 'Tầng 1'} · {selectedRoom?.name || 'Khu vực trực'} · Nav2 SLAM
+              {activeFloor?.floorName || 'Tầng 1'} · {selectedRoom?.name || 'Khu vực trực'}
             </Text>
           </View>
 
@@ -1509,17 +1531,19 @@ export const MapScreen: React.FC = () => {
               <Text style={styles.heroActionLabel}>Tuần tra</Text>
             </TouchableOpacity>
 
-            {/* 3. Camera & Đàm thoại */}
-            <TouchableOpacity
-              style={styles.heroActionCol}
-              onPress={() => setShowRobotMonitor(true)}
-              activeOpacity={0.8}
-            >
-              <View style={styles.heroActionBtn}>
-                <Video size={20} color="#FFFFFF" strokeWidth={2} />
-              </View>
-              <Text style={styles.heroActionLabel}>Camera</Text>
-            </TouchableOpacity>
+            {/* 3. Camera & Đàm thoại (chỉ hiện với Staff trực SOS / Admin) */}
+            {canViewRobotCamera && (
+              <TouchableOpacity
+                style={styles.heroActionCol}
+                onPress={() => setShowRobotMonitor(true)}
+                activeOpacity={0.8}
+              >
+                <View style={styles.heroActionBtn}>
+                  <Video size={20} color="#FFFFFF" strokeWidth={2} />
+                </View>
+                <Text style={styles.heroActionLabel}>Camera</Text>
+              </TouchableOpacity>
+            )}
 
             {/* 4. Dừng khẩn */}
             <TouchableOpacity
@@ -1557,7 +1581,7 @@ export const MapScreen: React.FC = () => {
             <View style={{ flex: 1 }}>
               <Text style={styles.mapCardTitle}>Sơ đồ bệnh viện</Text>
               <Text style={styles.mapCardSubtitle} numberOfLines={1}>
-                {activeMap ? `${activeMap.mapName} · ${activeMapRooms.length} phòng` : 'Bản đồ Nav2 SLAM'}
+                {activeMap ? `${activeMap.mapName} · ${activeMapRooms.length} phòng` : 'Bản đồ bệnh viện'}
               </Text>
             </View>
 
@@ -2257,14 +2281,14 @@ export const MapScreen: React.FC = () => {
 
             {/* Thông số vị trí đích */}
             <View style={styles.dispatchMetaBox}>
-              <Text style={styles.dispatchMetaTitle}>ĐIỂM ĐÍCH TRÊN BẢN ĐỒ NAV2</Text>
+              <Text style={styles.dispatchMetaTitle}>ĐIỂM ĐÍCH TRÊN BẢN ĐỒ</Text>
               <Text style={styles.dispatchMetaText}>
-                Bản đồ: {activeMap?.mapName || 'Hospital F1 - Gazebo Nav2 V2'}
+                Bản đồ: {activeMap?.mapName || 'Bản đồ bệnh viện'}
               </Text>
               <Text style={[styles.dispatchMetaText, { color: Colors.textMuted, fontSize: 11, marginTop: 2 }]}>
                 {dispatchMode === 'ESCORT'
                   ? 'Robot sẽ di chuyển tốc độ an toàn (0.2 m/s) và hướng dẫn bệnh nhân tới phòng.'
-                  : 'Robot sẽ tự tìm đường tối ưu theo thuật toán Nav2 SLAM để tới phòng.'}
+                  : 'Robot sẽ tự tìm đường tối ưu để tới phòng.'}
               </Text>
             </View>
 
@@ -2400,7 +2424,7 @@ export const MapScreen: React.FC = () => {
           MODAL 7: MÀN HÌNH CẢM ỨNG GẮN TRÊN ROBOT (ROBOT INTERFACE KIOSK)
       ======================================================== */}
       <BackendRobotMonitorModal
-        visible={showRobotMonitor}
+        visible={canViewRobotCamera && showRobotMonitor}
         onClose={() => setShowRobotMonitor(false)}
         robot={robotData}
         battery={robotBattery}

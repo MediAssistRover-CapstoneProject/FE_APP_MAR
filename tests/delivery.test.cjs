@@ -27,6 +27,12 @@ const step = () => ({ jobStepId: stepId, stepCodeSnapshot: 'AUTH_SENDER', stepTy
 const job = () => ({ jobId, status: 'RUNNING', selectedJobStepId: stepId, schemaVersion: 3, beOrchestrated: true, serviceRequestId: requestId, inputJson: { expected_sender_account_id: actor }, steps: [step()] });
 const context = { jobId, stepId, purpose: 'DELIVERY_SENDER', accountId: actor };
 
+test('receiver guidance shows the saved job timeout and supports older snapshots', () => {
+  const receiver = { ...step(), stepCodeSnapshot: 'AUTH_RECEIVER' };
+  assert.match(h.receiverTimeoutGuidance({ ...receiver, timeoutSecSnapshot: 90 }), /trong 90 giây/);
+  assert.match(h.receiverTimeoutGuidance(receiver), /trước khi hết thời gian xác thực/);
+});
+
 test('current QR step maps backend rejection reasons without treating an unanswered scan as invalid', () => {
   assert.equal(h.qrStepFeedback(step()), null);
   assert.match(h.qrStepFeedback({ ...step(), errorDetailsJson: { message: 'Staff phone QR expired' } }), /hết hạn/);

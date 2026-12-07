@@ -87,6 +87,13 @@ function allJobSteps(job?: JobResponse | null): JobStepResponse[] {
   return job.tasks?.flatMap(task => task.steps || []) || [];
 }
 
+export function receiverTimeoutGuidance(step?: JobStepResponse): string {
+  const timeout = step?.timeoutSecSnapshot;
+  const retryWindow = typeof timeout === 'number' && Number.isInteger(timeout) && timeout > 0
+    ? `trong ${timeout} giây` : 'trước khi hết thời gian xác thực';
+  return `Người nhận có thể thử lại ${retryWindow}. Nếu hết hạn, robot giữ ngăn hàng khóa và chuyển sang quy trình thu hồi tại SOS.`;
+}
+
 export function resolveAuthenticationMethod(mode?: string | null): DeliveryAuthenticationMethod {
   const normalized = String(mode || '').trim().toUpperCase();
   if (normalized === 'FACE' || normalized === 'FACE_VERIFICATION') {
@@ -894,7 +901,7 @@ export function evaluateFaceAuthRuntimeState(input: {
         reasonCode,
         title: 'Phiên quét khuôn mặt đã hết hạn',
         message:
-          (failureDetail || 'Quá thời hạn xác thực khuôn mặt (tối đa 120 giây).') +
+          (failureDetail || 'Quá thời hạn xác thực khuôn mặt.') +
           ' Ngăn hàng vẫn khóa và không tự chuyển sang QR.',
         canRetryRefresh: true,
       };
@@ -981,7 +988,7 @@ export function evaluateFaceAuthRuntimeState(input: {
         reasonCode,
         title: 'Cửa sổ quét khuôn mặt đã hết hạn',
         message:
-          'Cửa sổ 120 giây đã kết thúc và đang chờ máy chủ chốt trạng thái bước. Ngăn hàng vẫn khóa và không tự chuyển sang QR.',
+          'Thời gian xác thực đã hết. Đang chờ máy chủ cập nhật trạng thái bước. Ngăn hàng vẫn khóa và không tự chuyển sang QR.',
         canRetryRefresh: true,
       };
     }

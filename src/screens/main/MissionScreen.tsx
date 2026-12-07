@@ -104,6 +104,7 @@ import {
   jobAuthenticationMethod,
   loadPairFaceReadiness,
   prepareDeliveryAttempt,
+  receiverTimeoutGuidance,
   resolveAuthenticationMethod,
   scanContext,
   selectedRunningStep,
@@ -2674,7 +2675,7 @@ export const MissionScreen: React.FC = () => {
             <View style={styles.stepProgressCard}>
               {!!qrStepFeedback(currentStep) && <Text accessibilityRole="alert" style={styles.error}>{qrStepFeedback(currentStep)}</Text>}
               {currentStepCode === 'AUTH_RECEIVER' && activeJob.steps?.some(s => s.stepCodeSnapshot === 'PREPARE_SOS') && (
-                <Text style={styles.small}>Người nhận có thể thử lại trong 120 giây. Nếu hết hạn, robot giữ ngăn hàng khóa và chuyển sang quy trình thu hồi tại SOS.</Text>
+                <Text style={styles.small}>{receiverTimeoutGuidance(currentStep)}</Text>
               )}
               <View style={styles.stepProgressHeader}>
                 <View style={styles.stepProgressIcon}>

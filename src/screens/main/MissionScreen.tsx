@@ -19,7 +19,6 @@ import {
 import { Alert } from '../../components/common/AppAlert';
 import { RouteProp, useIsFocused, useNavigation, useRoute } from '@react-navigation/native';
 import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MainTabParamList } from '../../types/navigation';
 import { Colors, Spacing, BorderRadius, Typography, Shadows } from '../../constants/theme';
 import { StaffHeader } from '../../components/common/StaffHeader';
@@ -49,10 +48,14 @@ import { apiClient } from '../../api/client';
 import { userMessage } from '../../api/userMessage';
 import { StaffOnDutyPicker } from '../../components/staff/StaffOnDutyPicker';
 import { DeliveryCancelAction } from '../../components/delivery/DeliveryCancelAction';
+import { DeliveryListFilter, DeliveryOrderInfo, DeliveryOverview, DeliveryTrackingRow, QrArrivalNotice } from '../../components/delivery/DeliveryTrackingViews';
+import { robotApi } from '../../api/modules/robot.api';
+import { DeliveryMilestones } from '../../components/delivery/DeliveryMilestones';
 import { DeliverySosHandoverCard } from '../../components/delivery/DeliverySosHandoverCard';
 import { hasSosHandover } from './deliverySosHandover';
 
 import {
+  Search,
   ScanLine,
   ArrowLeft,
   ArrowRight,
@@ -60,12 +63,14 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Ellipsis,
   ClipboardList,
   FileText,
   Plus,
   SlidersHorizontal,
   Check,
   MapPin,
+  Map as MapIcon,
   CheckCircle2,
   X,
   RefreshCw,
@@ -186,10 +191,15 @@ type PriorityLevel = 'high' | 'normal' | 'low';
 type MissionSection = 'tracking' | 'create' | 'patrol' | 'detail';
 const CREATE_STEPS = ['route', 'auth', 'items', 'review'] as const;
 type CreateStep = (typeof CREATE_STEPS)[number];
+const CREATE_STEP_TITLES: Record<CreateStep, string> = {
+  route: 'Lộ trình và người nhận',
+  auth: 'Xác thực giao nhận',
+  items: 'Thông tin hàng',
+  review: 'Kiểm tra trước khi gửi',
+};
 
 const MISSION_TABS = [
   { id: 'tracking', label: 'Theo dõi', icon: ClipboardList },
-  { id: 'create', label: 'Giao nhận', icon: Plus },
   { id: 'patrol', label: 'Tuần tra', icon: Compass },
 ] as const;
 
@@ -250,10 +260,10 @@ export const MissionScreen: React.FC = () => {
   const route = useRoute<RouteProp<MainTabParamList, 'Explore'>>();
   const navigation = useNavigation<BottomTabNavigationProp<MainTabParamList>>();
   const isFocused = useIsFocused();
-  const insets = useSafeAreaInsets();
   const [section, setSection] = useState<MissionSection>('tracking');
   const [patrolSubView, setPatrolSubView] = useState<'monitor' | 'create'>('monitor');
   const [patrolViewNonce, setPatrolViewNonce] = useState(0);
+  const [patrolRefreshSignal, setPatrolRefreshSignal] = useState(0);
   const [createStep, setCreateStep] = useState<CreateStep>('route');
   const [submitIssue, setSubmitIssue] = useState('');
   const createStepIndex = CREATE_STEPS.indexOf(createStep);
@@ -354,6 +364,7 @@ export const MissionScreen: React.FC = () => {
   const [roomDutyWarning, setRoomDutyWarning] = useState<string | null>(null);
   const [isResolvingRoomDuty, setIsResolvingRoomDuty] = useState(false);
   const [showDeliveryRoomModal, setShowDeliveryRoomModal] = useState(false);
+  const [deliveryRoomQuery, setDeliveryRoomQuery] = useState('');
   const [isLoadingFacility, setIsLoadingFacility] = useState(false);
 
   const [receiver, setReceiver] = useState('');
@@ -370,6 +381,11 @@ export const MissionScreen: React.FC = () => {
   const [senderDeliveries, setSenderDeliveries] = useState<DeliveryResponse[]>([]);
   const [deliveriesMap, setDeliveriesMap] = useState<Record<string, DeliveryResponse>>({});
   const [trackingFilter, setTrackingFilter] = useState<'all' | 'active' | 'history'>('all');
+  const [historyExpanded, setHistoryExpanded] = useState(false);
+  const [detailMenuOpen, setDetailMenuOpen] = useState(false);
+  const [orderInfoExpanded, setOrderInfoExpanded] = useState(false);
+  const [noticesExpanded, setNoticesExpanded] = useState(false);
+  const [robotNames, setRobotNames] = useState<Record<string, string>>({});
   const [selectedHistoryMonth, setSelectedHistoryMonth] = useState<string>('ALL');
   const [collapsedHistoryMonths, setCollapsedHistoryMonths] = useState<Record<string, boolean>>({});
   const [collapsedHistoryDays, setCollapsedHistoryDays] = useState<Record<string, boolean>>({});
@@ -422,6 +438,8 @@ export const MissionScreen: React.FC = () => {
   const handoffScrollRef = useRef<React.ElementRef<typeof ScrollView> | null>(null);
   const handoffCardYRef = useRef<number>(0);
   const handoffActionOffsetYRef = useRef<number>(0);
+  const orderInfoY = useRef(0);
+  const scrollToExpandedInfo = useRef(false);
   const deliveriesMapRef = useRef<Record<string, DeliveryResponse>>({});
   const recentJobsRef = useRef<JobResponse[]>([]);
   const snapshotRef = useRef<JobSnapshot | null>(null);
@@ -441,6 +459,15 @@ export const MissionScreen: React.FC = () => {
   }, [snapshot]);
 
   const activeJob = snapshot?.job || null;
+  useEffect(() => {
+    setDetailMenuOpen(false);
+    setOrderInfoExpanded(false);
+    scrollToExpandedInfo.current = false;
+  }, [scope, section, isFocused, activeJob?.jobId]);
+
+  const scrollToOrderInfo = () => {
+    handoffScrollRef.current?.scrollTo({ y: Math.max(0, handoffCardYRef.current + orderInfoY.current - 8), animated: true });
+  };
 
   const scrollToHandoffControls = useCallback(() => {
     setTimeout(() => {
@@ -458,6 +485,13 @@ export const MissionScreen: React.FC = () => {
         && availableEndpoints.some((e) => e.mapId === activeMap.mapId && e.active !== false && e.roomId === r.roomId);
     });
   }, [activeMap, rooms, availableEndpoints]);
+
+  const roomQuery = deliveryRoomQuery.trim().toLocaleLowerCase('vi');
+  const visibleDeliveryRooms = roomQuery
+    ? availableDeliveryRooms.filter(room =>
+        [room.roomName, room.roomCode].some(value => value?.toLocaleLowerCase('vi').includes(roomQuery))
+      )
+    : availableDeliveryRooms;
 
   // Phân giải ca trực đang hiệu lực của người gửi trên bản đồ hiện tại
   const resolveSenderDutyRooms = useCallback(
@@ -727,6 +761,17 @@ export const MissionScreen: React.FC = () => {
     [allEndpoints, rooms, resolveSenderDutyRooms]
   );
 
+  useEffect(() => {
+    let current = true;
+    setRobotNames({});
+    void robotApi.getAllRobots().then(robots => {
+      if (current) setRobotNames(Object.fromEntries(
+        robots.map(robot => [robot.robotId, robot.robotCode || robot.robotName])
+      ));
+    }).catch(() => { /* The delivery list also works without robot labels. */ });
+    return () => { current = false; };
+  }, [scope]);
+
   // Load danh mục Map & Endpoints từ Backend
   useEffect(() => {
     let mounted = true;
@@ -855,7 +900,7 @@ export const MissionScreen: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (Platform.OS !== 'android' || !isFocused || section === 'tracking') return;
+    if (Platform.OS !== 'android' || !isFocused || section === 'tracking' || section === 'patrol') return;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
       if (submitCheckInFlight.current || submitInFlight.current) return true;
       if (section === 'create' && !pendingDeliveryLabel && createStepIndex > 0) {
@@ -897,8 +942,8 @@ export const MissionScreen: React.FC = () => {
   );
 
   const getJobDisplayInfo = useCallback(
-    (job: JobResponse) => {
-      const d = job.serviceRequestId ? deliveriesMap[job.serviceRequestId] : undefined;
+    (job: JobResponse, currentDelivery?: DeliveryResponse) => {
+      const d = currentDelivery || (job.serviceRequestId ? deliveriesMap[job.serviceRequestId] : undefined);
       const input = (job.inputJson || {}) as Record<string, any>;
       const authMethod = jobAuthenticationMethod(job, d);
       const authMethodLabel = authMethod === 'FACE_VERIFICATION' ? 'Gửi QR · Nhận khuôn mặt' : 'Mã QR';
@@ -956,7 +1001,8 @@ export const MissionScreen: React.FC = () => {
       const priorityBadge = formatPriorityVi(job.priority);
 
       return {
-        title,
+        title: userMessage(title, 'Nhiệm vụ giao hàng'),
+        robotName: job.robotId ? robotNames[job.robotId] : undefined,
         route,
         fromText,
         toText,
@@ -973,7 +1019,7 @@ export const MissionScreen: React.FC = () => {
         authMethodLabel,
       };
     },
-    [deliveriesMap, rooms, allEndpoints, organizedFeed.queuePositions]
+    [deliveriesMap, rooms, allEndpoints, organizedFeed.queuePositions, robotNames]
   );
 
   const loadRecentJobsAndDetail = useCallback(
@@ -1201,6 +1247,8 @@ export const MissionScreen: React.FC = () => {
     setSubmissionBanner(null);
     setCancellingRequestId(null);
     setTrackingFilter('all');
+    setHistoryExpanded(false);
+    setNoticesExpanded(false);
     setSelectedHistoryMonth('ALL');
     setCollapsedHistoryMonths({});
     setCollapsedHistoryDays({});
@@ -1959,9 +2007,18 @@ export const MissionScreen: React.FC = () => {
   const listContentOffset = useMemo(() => section === 'tracking'
     ? { x: 0, y: trackingScrollOffset.current }
     : undefined, [section]);
-  const activeJobInfo = activeJob ? getJobDisplayInfo(activeJob) : null;
+  const activeJobInfo = activeJob ? getJobDisplayInfo(activeJob, snapshot?.delivery) : null;
+  const qrActor = !isSosHandover && qrContext
+    ? qrContext.purpose === 'DELIVERY_RECEIVER' ? 'receiver' : 'sender'
+    : undefined;
+  // The timeline already describes an autonomous move. Only the selected step can authorize handoff actions.
+  const displayedStep = currentStep || (!activeJob?.selectedJobStepId
+    ? activeJob?.steps?.find(step => step.status === 'RUNNING' || step.status === 'IN_PROGRESS')
+    : undefined);
+  const showTransitTimeline = activeJob?.status === 'RUNNING' && !activeJob.cancelRequestedAt &&
+    !activeJob.failureReason && !!displayedStep &&
+    (displayedStep.stepCodeSnapshot === 'MOVE_RECEIVER' || displayedStep.stepCodeSnapshot === 'MOVE_SENDER');
   const activeAuthOption = AUTH_MODE_OPTIONS.find(({ id }) => id === authMode) ?? AUTH_MODE_OPTIONS[0];
-  const dockClearance = Platform.OS === 'ios' ? Math.max(insets.bottom - 4, 12) + 76 : 92;
   const showCreateFooter = section === 'create' && !isKeyboardVisible;
   const showHandoffFooter = section === 'detail' && Boolean(qrContext || response);
   const isFinalCreateStep = createStep === 'review' || hasMatchingPendingAttempt;
@@ -2018,47 +2075,57 @@ export const MissionScreen: React.FC = () => {
 
   return (
     <KeyboardAvoidingView style={styles.root} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-      <StaffHeader />
-      {section === 'detail' ? (
-        <View style={[styles.shell, styles.detailTopBar]}>
+      <StaffHeader
+        compactTitle={section === 'create' || section === 'detail'}
+        title={section === 'create' ? 'Tạo giao hàng' : section === 'detail' ? 'Chi tiết giao nhận' : 'Nhiệm vụ'}
+        onBack={section === 'create' || section === 'detail' ? () => {
+          if (!submitCheckInFlight.current && !submitInFlight.current) showTracking();
+        } : undefined}
+        rightAction={section !== 'create' ? (
           <TouchableOpacity
-            style={styles.iconButton}
-            onPress={showTracking}
+            style={styles.headerRefresh}
+            onPress={() => {
+              if (section === 'patrol') setPatrolRefreshSignal(value => value + 1);
+              else if (section === 'tracking') refreshTracking();
+              else setDetailMenuOpen(true);
+            }}
             accessibilityRole="button"
-            accessibilityLabel="Quay về danh sách nhiệm vụ"
+            accessibilityLabel={section === 'detail' ? 'Tùy chọn giao nhận' : section === 'patrol' ? 'Làm mới tuần tra' : 'Làm mới trạng thái nhiệm vụ'}
+            accessibilityState={section === 'detail' ? { expanded: detailMenuOpen } : undefined}
             activeOpacity={0.75}
           >
-            <ArrowLeft size={22} color={Colors.heroSurface} />
+            {section === 'detail' ? <Ellipsis size={22} color={Colors.textPrimary} /> : <RefreshCw size={19} color={Colors.textSecondary} />}
           </TouchableOpacity>
-          <Text style={styles.detailHeading} accessibilityRole="header">Chi tiết giao nhận</Text>
-          <TouchableOpacity
-            style={styles.iconButton}
-            onPress={() => { if (selectedJobId.current) void followJob(selectedJobId.current); }}
-            accessibilityRole="button"
-            accessibilityLabel="Làm mới trạng thái nhiệm vụ"
-            activeOpacity={0.75}
-          >
-            <RefreshCw size={18} color={Colors.heroSurface} />
-          </TouchableOpacity>
-        </View>
-      ) : (
+        ) : undefined}
+      />
+      {section === 'detail' && <MobileBottomSheet visible={detailMenuOpen}
+        onClose={() => setDetailMenuOpen(false)} title="Tùy chọn giao nhận">
+        <TouchableOpacity style={styles.detailMenuItem} accessibilityRole="button"
+          disabled={!selectedJobId.current} accessibilityState={{ disabled: !selectedJobId.current }}
+          onPress={() => {
+            setDetailMenuOpen(false);
+            if (selectedJobId.current) void followJob(selectedJobId.current);
+          }}>
+          <RefreshCw size={19} color={Colors.primaryDark} />
+          <Text style={styles.detailMenuText}>Làm mới trạng thái</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.detailMenuItem} accessibilityRole="button"
+          disabled={!activeJob} accessibilityState={{ disabled: !activeJob }}
+          onPress={() => {
+            setDetailMenuOpen(false);
+            if (orderInfoExpanded) scrollToOrderInfo();
+            else {
+              scrollToExpandedInfo.current = true;
+              setOrderInfoExpanded(true);
+            }
+          }}>
+          <FileText size={19} color={Colors.primaryDark} />
+          <Text style={[styles.detailMenuText, !activeJob && styles.disabled]}>Xem thông tin đơn</Text>
+        </TouchableOpacity>
+      </MobileBottomSheet>}
+      {(section === 'tracking' || section === 'patrol') && (
         <View style={styles.missionHeader}>
           <View style={styles.shell}>
-            {(section === 'tracking' || section === 'patrol') && <View style={styles.missionTitleRow}>
-              <View style={styles.flex}>
-                <Text style={styles.title} accessibilityRole="header">Nhiệm vụ</Text>
-                <Text style={styles.missionSubtitle}>
-                  {section === 'patrol' ? 'Tuần tra & giám sát bản đồ robot' : 'Giao nhận & tuần tra bằng robot'}
-                </Text>
-              </View>
-              <View style={styles.missionIcon}>
-                {section === 'patrol' ? (
-                  <Compass size={24} color={Colors.primaryDark} strokeWidth={1.8} />
-                ) : (
-                  <Truck size={24} color={Colors.primaryDark} strokeWidth={1.8} />
-                )}
-              </View>
-            </View>}
             <View style={styles.missionTabs}>
               {MISSION_TABS.map(({ id, label, icon: Icon }) => {
                 const selected = section === id;
@@ -2067,15 +2134,17 @@ export const MissionScreen: React.FC = () => {
                     key={id}
                     style={[styles.missionTab, selected && styles.missionTabSelected]}
                     accessibilityRole="tab"
+                    accessibilityLabel={label}
+                    accessibilityHint={id === 'patrol' && activePatrolMissionsCount ? `${activePatrolMissionsCount} nhiệm vụ tuần tra đang hoạt động` : undefined}
                     accessibilityState={{ selected }}
                     onPress={() => {
+                      if (selected) return;
                       if (id === 'tracking') showTracking();
-                      else if (id === 'patrol') openPatrolSection('monitor');
-                      else setSection('create');
+                      else openPatrolSection('monitor');
                     }}
                     activeOpacity={0.8}
                   >
-                    <Icon size={16} color={selected ? Colors.primaryDark : Colors.textMuted} />
+                    {section === 'patrol' && <Icon size={16} color={selected ? Colors.primaryDark : Colors.textMuted} />}
                     <Text
                       style={[styles.missionTabLabel, selected && styles.missionTabLabelSelected]}
                       numberOfLines={1}
@@ -2090,10 +2159,63 @@ export const MissionScreen: React.FC = () => {
                   </TouchableOpacity>
                 );
               })}
+              {section === 'tracking' && (
+                <TouchableOpacity
+                  style={styles.createOrderButton}
+                  accessibilityRole="button"
+                  accessibilityLabel="Tạo đơn"
+                  onPress={() => setSection('create')}
+                  activeOpacity={0.82}
+                >
+                  <Plus size={16} color={Colors.textInverse} />
+                  <Text style={styles.createOrderLabel}>Tạo đơn</Text>
+                </TouchableOpacity>
+              )}
             </View>
           </View>
         </View>
       )}
+      {section === 'create' && !hasMatchingPendingAttempt && (
+        <View style={styles.wizardStrip}>
+          <View
+            style={[styles.shell, styles.wizardProgress]}
+            accessibilityRole="progressbar"
+            accessibilityValue={{ min: 1, max: CREATE_STEPS.length, now: createStepIndex + 1 }}
+          >
+            <View style={styles.row}>
+              <Text style={[styles.wizardProgressTitle, styles.flex]} accessibilityRole="header">{CREATE_STEP_TITLES[createStep]}</Text>
+              <Text style={styles.wizardProgressLabel}>Bước {createStepIndex + 1}/{CREATE_STEPS.length}</Text>
+            </View>
+            <View style={styles.wizardProgressTrack}>
+              {CREATE_STEPS.map((step, index) => (
+                <View key={step} style={[
+                  styles.wizardProgressSegment,
+                  index < createStepIndex && styles.wizardProgressCompleted,
+                  index === createStepIndex && styles.wizardProgressActive,
+                ]} />
+              ))}
+            </View>
+          </View>
+        </View>
+      )}
+      {section === 'patrol' ? (
+        <StaffPatrolWorkspace
+          key={`patrol-${patrolViewNonce}`}
+          activeMap={activeMap}
+          availableMaps={availableMaps}
+          onSelectMap={handleSelectMap}
+          allEndpoints={allEndpoints}
+          rooms={rooms}
+          allJobs={allServerJobs}
+          isScreenFocused={isFocused}
+          initialSubView={patrolSubView}
+          onExit={showTracking}
+          refreshSignal={patrolRefreshSignal}
+          onRefreshParentJobs={handleRefreshPatrolParentJobs}
+          onOpenFullMap={handleOpenFullMapFromPatrol}
+          onPatrolListMutated={syncQuickPatrolState}
+        />
+      ) : (
       <ScrollView
         key={section === 'create' ? hasMatchingPendingAttempt ? 'create-pending' : createStep : section}
         ref={section === 'detail' ? handoffScrollRef : undefined}
@@ -2103,9 +2225,7 @@ export const MissionScreen: React.FC = () => {
           trackingScrollOffset.current = Math.max(0, event.nativeEvent.contentOffset.y);
         } : undefined}
         scrollEventThrottle={32}
-        contentContainerStyle={[styles.shell, styles.content, {
-          paddingBottom: showCreateFooter || showHandoffFooter || isKeyboardVisible ? 20 : dockClearance + 20,
-        }]}
+        contentContainerStyle={[styles.shell, styles.content]}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
@@ -2172,120 +2292,29 @@ export const MissionScreen: React.FC = () => {
               </View>
             </View>
           )}
-          <View style={styles.queueDashboardCard}>
-            <View style={styles.queueDashboardTop}>
-              <View style={styles.flex}>
-                <Text style={styles.queueDashboardEyebrow}>ĐIỀU PHỐI HÀNG ĐỢI ROBOT</Text>
-                <Text style={styles.queueDashboardTitle}>Theo dõi giao nhận</Text>
-              </View>
-              <TouchableOpacity
-                style={styles.queueDashboardAddBtn}
-                onPress={() => {
-                  setCreateStep('route');
-                  setSection('create');
-                }}
-                accessibilityRole="button"
-                activeOpacity={0.85}
-              >
-                <Plus size={16} color="#FFFFFF" />
-                <Text style={styles.queueDashboardAddText}>Tạo đơn</Text>
-              </TouchableOpacity>
-            </View>
-            <View style={styles.queueKpiRow}>
-              <View style={styles.queueKpiBox}>
-                <View style={styles.queueKpiLabelRow}>
-                  <View style={[styles.queueKpiDot, { backgroundColor: '#38BDF8' }]} />
-                  <Text style={styles.queueKpiLabel}>Đang chạy</Text>
-                </View>
-                <Text style={styles.queueKpiValue}>{organizedFeed.summary.runningCount}</Text>
-              </View>
-              <View style={styles.queueKpiBox}>
-                <View style={styles.queueKpiLabelRow}>
-                  <View style={[styles.queueKpiDot, { backgroundColor: '#FBBF24' }]} />
-                  <Text style={styles.queueKpiLabel}>Hàng đợi</Text>
-                </View>
-                <Text style={styles.queueKpiValue}>{organizedFeed.summary.queuedCount}</Text>
-              </View>
-              <View style={styles.queueKpiBox}>
-                <View style={styles.queueKpiLabelRow}>
-                  <View style={[styles.queueKpiDot, { backgroundColor: '#34D399' }]} />
-                  <Text style={styles.queueKpiLabel}>Hoàn tất</Text>
-                </View>
-                <Text style={styles.queueKpiValue}>{organizedFeed.summary.completedCount}</Text>
-              </View>
-            </View>
-          </View>
-
-          {/* Thẻ nhanh Tuần tra khu vực — gắn liền trạng thái & bản đồ robot */}
-          <View style={styles.patrolQuickCard}>
-            <TouchableOpacity
-              style={styles.patrolQuickMain}
-              onPress={() =>
-                openPatrolSection(quickPatrolSummaries.length > 0 ? 'monitor' : 'create')
-              }
-              activeOpacity={0.85}
-            >
-              <View style={styles.patrolQuickIconBox}>
-                <Compass size={20} color="#0284C7" />
-              </View>
-              <View style={styles.flex}>
-                <View style={styles.patrolQuickHeaderRow}>
-                  <Text style={styles.patrolQuickTitle}>Nhiệm vụ tuần tra</Text>
-                  {quickPatrolSummaries[0] && (
-                    <View
-                      style={[
-                        styles.patrolQuickStatusPill,
-                        { backgroundColor: quickPatrolSummaries[0].statusBg },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.patrolQuickStatusText,
-                          { color: quickPatrolSummaries[0].statusColor },
-                        ]}
-                      >
-                        {quickPatrolSummaries[0].statusLabel}
-                      </Text>
-                    </View>
-                  )}
-                </View>
-              <Text style={styles.patrolQuickDesc} numberOfLines={1}>
-                  {quickPatrolSummaries[0]
-                    ? `${userMessage(quickPatrolSummaries[0].statusDetail, 'Đang cập nhật tiến độ')} · Xem vị trí trên bản đồ`
-                    : 'Chọn tuyến đã xuất bản để chạy ngay hoặc đặt lịch'}
-                </Text>
-              </View>
-            </TouchableOpacity>
-
-            <View style={styles.patrolQuickActionsRow}>
-              <TouchableOpacity
-                style={styles.patrolQuickSecondaryBtn}
-                onPress={() => openPatrolSection('monitor')}
-                activeOpacity={0.82}
-              >
-                <MapPin size={14} color={Colors.primaryDark} />
-                <Text style={styles.patrolQuickSecondaryText}>Tiến độ & Bản đồ</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.patrolQuickPrimaryBtn}
-                onPress={() => openPatrolSection('create')}
-                activeOpacity={0.85}
-              >
-                <Plus size={14} color="#FFFFFF" />
-                <Text style={styles.patrolQuickPrimaryText}>Chạy hoặc đặt lịch</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
           {deliveryNotifications.length > 0 && (
             <View style={styles.deliveryNoticeSection}>
-              <View style={styles.deliveryNoticeHeader}>
+              <TouchableOpacity style={styles.deliveryNoticeHeader} accessibilityRole="button"
+                accessibilityState={deliveryNotifications.length > 1 ? { expanded: noticesExpanded } : undefined}
+                onPress={() => {
+                  if (deliveryNotifications.length === 1) openJob(deliveryNotifications[0].jobId);
+                  else setNoticesExpanded(value => !value);
+                }}>
                 <Bell size={17} color={Colors.primaryDark} />
-                <Text style={styles.deliveryNoticeHeaderText} accessibilityRole="header">
-                  Bạn có đơn giao hàng cần theo dõi
-                </Text>
-                <Text style={styles.noticeCount}>{deliveryNotifications.length}</Text>
-              </View>
-              {deliveryNotifications.map((notif, index) => (
+                <View style={styles.flex}>
+                  <Text style={styles.deliveryNoticeHeaderText}>
+                    {deliveryNotifications.length === 1 ? deliveryNotifications[0].title : 'Bạn có đơn giao hàng cần theo dõi'}
+                  </Text>
+                  {deliveryNotifications.length === 1 && (
+                    <Text style={styles.deliveryNoticeMsg} numberOfLines={2}>{deliveryNotifications[0].message}</Text>
+                  )}
+                </View>
+                {deliveryNotifications.length === 1 ? <ChevronRight size={16} color={Colors.primaryDark} /> : <>
+                  <Text style={styles.noticeCount}>{deliveryNotifications.length}</Text>
+                  {noticesExpanded ? <ChevronUp size={16} color={Colors.primaryDark} /> : <ChevronDown size={16} color={Colors.primaryDark} />}
+                </>}
+              </TouchableOpacity>
+              {noticesExpanded && deliveryNotifications.length > 1 && deliveryNotifications.map((notif, index) => (
                 <TouchableOpacity
                   key={notif.alertId}
                   style={[styles.deliveryNoticeCard, index > 0 && styles.rowDivider]}
@@ -2309,58 +2338,17 @@ export const MissionScreen: React.FC = () => {
           <View style={styles.deliveryJobList}>
             <View style={styles.row}>
               <View style={styles.flex}>
-                <Text style={styles.heading} accessibilityRole="header">Danh sách giao nhận</Text>
-                {organizedFeed.summary.queuedCount > 0 && (
-                  <Text style={styles.queueHintSubtext}>
-                    Tự động cập nhật hàng đợi khi robot hoàn tất đơn trước
-                  </Text>
-                )}
+                <Text style={styles.heading} accessibilityRole="header">Đơn giao nhận</Text>
               </View>
-              <TouchableOpacity
-                style={styles.iconButton}
-                disabled={isLoadingJobs}
-                onPress={refreshTracking}
-                accessibilityRole="button"
-                accessibilityLabel="Làm mới danh sách nhiệm vụ"
-                accessibilityState={{ disabled: isLoadingJobs, busy: isLoadingJobs }}
-                activeOpacity={0.75}
-              >
-                {isLoadingJobs
-                  ? <ActivityIndicator size="small" color={Colors.actionSurface} />
-                  : <RefreshCw size={18} color={Colors.heroSurface} />}
-              </TouchableOpacity>
-            </View>
-            <View style={styles.filterPillsRow}>
-              {[
-                {
-                  id: 'all' as const,
-                  label: `Tất cả (${organizedFeed.activeJobs.length + organizedFeed.unlinkedQueuedRequests.length + organizedFeed.historyJobs.length})`,
-                },
-                {
-                  id: 'active' as const,
-                  label: `Đang xử lý (${organizedFeed.activeJobs.length + organizedFeed.unlinkedQueuedRequests.length})`,
-                },
-                {
-                  id: 'history' as const,
-                  label: `Lịch sử (${organizedFeed.historyJobs.length})`,
-                },
-              ].map((tab) => {
-                const isSelected = trackingFilter === tab.id;
-                return (
-                  <TouchableOpacity
-                    key={tab.id}
-                    style={[styles.filterPill, isSelected && styles.filterPillActive]}
-                    onPress={() => setTrackingFilter(tab.id)}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: isSelected }}
-                    activeOpacity={0.8}
-                  >
-                    <Text style={[styles.filterPillText, isSelected && styles.filterPillTextActive]}>
-                      {tab.label}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
+              <DeliveryListFilter
+                value={trackingFilter}
+                active={organizedFeed.activeJobs.length + organizedFeed.unlinkedQueuedRequests.length}
+                history={organizedFeed.historyJobs.length}
+                onChange={(value) => {
+                  setTrackingFilter(value);
+                  if (value === 'history') setHistoryExpanded(true);
+                }}
+              />
             </View>
             {!!jobsError && <Text accessibilityRole="alert" style={styles.error}>{jobsError}</Text>}
             {organizedFeed.activeJobs.length === 0 &&
@@ -2392,73 +2380,13 @@ export const MissionScreen: React.FC = () => {
             {(trackingFilter === 'all' || trackingFilter === 'active') &&
               (organizedFeed.activeJobs.length > 0 || organizedFeed.unlinkedQueuedRequests.length > 0) && (
               <View style={styles.pipelineSectionGroup}>
-                <Text style={styles.pipelineSectionLabel}>ĐANG VẬN HÀNH & HÀNG ĐỢI</Text>
                 <View style={styles.jobListSurface}>
                   {organizedFeed.activeJobs.map((job, index) => {
                     const effectiveJob = activeJob?.jobId === job.jobId ? activeJob : job;
-                    const info = getJobDisplayInfo(effectiveJob);
-                    const MethodIcon = info.authMethod === 'FACE_VERIFICATION' ? Camera : QrCode;
-                    const isQueuedJob = effectiveJob.status === 'QUEUED';
-                    const isCancelling = Boolean(effectiveJob.cancelRequestedAt);
                     return (
-                      <TouchableOpacity
-                        key={job.jobId}
-                        style={[styles.jobItemCard, index > 0 && styles.rowDivider]}
-                        onPress={() => openJob(job.jobId)}
-                        accessibilityRole="button"
-                        activeOpacity={0.75}
-                      >
-                        <View
-                          style={[
-                            styles.jobItemIconBox,
-                            isQueuedJob
-                              ? styles.jobItemIconBoxQueued
-                              : styles.jobItemIconBoxRunning,
-                          ]}
-                        >
-                          {isQueuedJob ? (
-                            <Clock size={19} color="#B45309" strokeWidth={1.9} />
-                          ) : (
-                            <Truck size={19} color="#0369A1" strokeWidth={1.9} />
-                          )}
-                        </View>
-                        <View style={styles.jobItemBody}>
-                          <View style={styles.jobTitleTopRow}>
-                            <Text style={[styles.jobItemTitle, styles.flex]} numberOfLines={2}>
-                              {userMessage(info.title, 'Nhiệm vụ giao hàng')}
-                            </Text>
-                            <View style={[styles.priorityMiniBadge, { backgroundColor: info.priorityBg }]}>
-                              <Text style={[styles.priorityMiniText, { color: info.priorityColor }]}>
-                                {info.priorityLabel}
-                              </Text>
-                            </View>
-                          </View>
-                          <Text style={styles.jobItemRouteText} numberOfLines={2}>
-                            {info.route}
-                            {info.recipientName ? ` · Nhận: ${info.recipientName}` : ''}
-                          </Text>
-                          <Text style={styles.pipelineHintText} numberOfLines={1}>
-                            {isCancelling
-                              ? 'Đang gửi yêu cầu hủy tới hệ thống...'
-                              : isQueuedJob
-                                ? 'Chờ robot hoàn tất đơn trước để tự xuất phát'
-                                : 'Đang điều phối quy trình giao nhận'}
-                          </Text>
-                          <View style={styles.jobMeta}>
-                            <View style={[styles.jobItemStatusBadge, { backgroundColor: info.statusBg }]}>
-                              <View style={[styles.jobStatusDot, { backgroundColor: info.statusColor }]} />
-                              <Text style={[styles.jobItemStatusText, { color: info.statusColor }]}>{info.statusLabel}</Text>
-                            </View>
-                            <View style={styles.jobMethod}>
-                              <MethodIcon size={13} color={Colors.textSecondary} />
-                              <Text style={styles.jobMethodText}>
-                                {info.authMethod === 'FACE_VERIFICATION' ? 'QR + khuôn mặt' : 'Mã QR'}
-                              </Text>
-                            </View>
-                          </View>
-                        </View>
-                        <ChevronRight size={17} color={Colors.textMuted} />
-                      </TouchableOpacity>
+                      <DeliveryTrackingRow key={job.jobId} info={getJobDisplayInfo(effectiveJob)}
+                        queued={effectiveJob.status === 'QUEUED'} divider={index > 0}
+                        onPress={() => openJob(job.jobId)} />
                     );
                   })}
                   {organizedFeed.unlinkedQueuedRequests.map((req, reqIdx) => {
@@ -2501,7 +2429,7 @@ export const MissionScreen: React.FC = () => {
                             {req.recipientName ? ` · Nhận: ${req.recipientName}` : ''}
                           </Text>
                           <Text style={styles.pipelineHintText} numberOfLines={2}>
-                            Đang chờ hệ thống khởi tạo Job & phân công robot
+                            Đang chờ phân công robot
                           </Text>
                           <View style={styles.unlinkedReqFooterRow}>
                             <View style={[styles.jobItemStatusBadge, { backgroundColor: reqBadge.bg }]}>
@@ -2549,15 +2477,18 @@ export const MissionScreen: React.FC = () => {
                 </TouchableOpacity>
               </View>
             )}
-            {(trackingFilter === 'all' || trackingFilter === 'history') && organizedFeed.historyJobs.length > 0 && (
+            {(trackingFilter === 'all' || trackingFilter === 'history') &&
+              (organizedFeed.historyJobs.length > 0 || organizedFeed.activeJobs.length > 0 || organizedFeed.unlinkedQueuedRequests.length > 0) && (
               <View style={styles.pipelineSectionGroup}>
-                <View style={styles.historySectionHeaderRow}>
-                  <Text style={styles.pipelineSectionLabel}>LỊCH SỬ THEO THÁNG & NGÀY</Text>
-                  <Text style={styles.historyHeaderMeta}>
-                    {historyTimeline.monthGroups.length} tháng · {organizedFeed.historyJobs.length} đợt
-                  </Text>
-                </View>
-
+                <TouchableOpacity style={styles.historyDisclosure} onPress={() => setHistoryExpanded(v => !v)}
+                  accessibilityRole="button" accessibilityState={{ expanded: historyExpanded }}>
+                  <Calendar size={19} color={Colors.textPrimary} />
+                  <Text style={[styles.historyDisclosureTitle, styles.flex]}>Lịch sử giao nhận</Text>
+                  <Text style={styles.historyDisclosureMeta}>{organizedFeed.historyJobs.length} đơn</Text>
+                  {historyExpanded ? <ChevronUp size={16} color={Colors.textSecondary} /> : <ChevronDown size={16} color={Colors.textSecondary} />}
+                </TouchableOpacity>
+                {historyExpanded && <>
+                {!organizedFeed.historyJobs.length && <Text style={styles.muted}>Chưa có đơn giao nhận trong lịch sử.</Text>}
                 {historyTimeline.availableMonths.length > 1 && (
                   <ScrollView
                     horizontal
@@ -2609,10 +2540,8 @@ export const MissionScreen: React.FC = () => {
                 )}
 
                 <View style={styles.historyMonthsStack}>
-                  {(() => {
-                    let visibleDayOrdinal = 0;
-                    return historyTimeline.visibleMonthGroups.map((monthGroup) => {
-                      const isMonthCollapsed = Boolean(collapsedHistoryMonths[monthGroup.monthKey]);
+                  {historyTimeline.visibleMonthGroups.map((monthGroup, monthIndex) => {
+                      const isMonthCollapsed = collapsedHistoryMonths[monthGroup.monthKey] ?? monthIndex > 0;
                       const MonthChevron = isMonthCollapsed ? ChevronDown : ChevronUp;
                       return (
                         <View key={monthGroup.monthKey} style={styles.historyMonthBlock}>
@@ -2669,11 +2598,8 @@ export const MissionScreen: React.FC = () => {
 
                           {!isMonthCollapsed && (
                             <View style={styles.historyDaysStack}>
-                              {monthGroup.days.map((dayGroup) => {
-                                const dayOrderIdx = visibleDayOrdinal;
-                                visibleDayOrdinal += 1;
-                                const isDayCollapsed =
-                                  collapsedHistoryDays[dayGroup.dateKey] ?? dayOrderIdx >= 4;
+                              {monthGroup.days.map((dayGroup, dayIndex) => {
+                                const isDayCollapsed = collapsedHistoryDays[dayGroup.dateKey] ?? dayIndex > 0;
                                 const DayChevron = isDayCollapsed ? ChevronDown : ChevronUp;
                                 const daySummaryParts = [
                                   dayGroup.isToday || dayGroup.isYesterday ? dayGroup.shortDateLabel : '',
@@ -2764,7 +2690,7 @@ export const MissionScreen: React.FC = () => {
                                             ? '#FEF2F2'
                                             : st === 'RECOVERY_REQUIRED'
                                             ? '#FFF7ED'
-                                            : '#EDF5FA';
+                                            : Colors.primaryLight;
 
                                         return (
                                           <TouchableOpacity
@@ -2852,9 +2778,9 @@ export const MissionScreen: React.FC = () => {
                           )}
                         </View>
                       );
-                    });
-                  })()}
+                  })}
                 </View>
+                </>}
               </View>
             )}
           </View>
@@ -2915,52 +2841,17 @@ export const MissionScreen: React.FC = () => {
           )}
           {!!jobError && <Text accessibilityRole="alert" style={styles.error}>{jobError}</Text>}
           {activeJob && activeJobInfo ? <>
-            <View style={styles.jobDetailOverview}>
-              <View style={styles.jobDetailStatusRow}>
-                <View style={styles.detailBadgesRow}>
-                  <View style={[styles.priorityMiniBadge, { backgroundColor: activeJobInfo.priorityBg }]}>
-                    <Text style={[styles.priorityMiniText, { color: activeJobInfo.priorityColor }]}>
-                      {activeJobInfo.priorityLabel}
-                    </Text>
-                  </View>
-                  <View style={[styles.jobItemStatusBadge, { backgroundColor: activeJobInfo.statusBg }]}>
-                    <View style={[styles.jobStatusDot, { backgroundColor: activeJobInfo.statusColor }]} />
-                    <Text style={[styles.jobItemStatusText, { color: activeJobInfo.statusColor }]}>{activeJobInfo.statusLabel}</Text>
-                  </View>
-                </View>
-              </View>
-              <Text style={styles.detailTitle} accessibilityRole="header">
-                {userMessage(activeJobInfo.title, 'Nhiệm vụ giao hàng')}
-              </Text>
-              <View style={styles.detailRoute}>
-                <View style={styles.detailRouteRow}>
-                  <Text style={styles.detailRouteMarker}>A</Text>
-                  <View style={styles.flex}>
-                    <Text style={styles.detailRouteLabel}>Điểm lấy hàng</Text>
-                    <Text style={styles.detailRouteName}>{activeJobInfo.fromText}</Text>
-                  </View>
-                </View>
-                <View style={styles.detailRouteRow}>
-                  <Text style={styles.detailRouteMarker}>B</Text>
-                  <View style={styles.flex}>
-                    <Text style={styles.detailRouteLabel}>Điểm giao hàng</Text>
-                    <Text style={styles.detailRouteName}>{activeJobInfo.toText}</Text>
-                  </View>
-                </View>
-              </View>
-              <View style={styles.jobMethod}>
-                {isFaceJob ? <Camera size={14} color="#BDD3E2" /> : <QrCode size={14} color="#BDD3E2" />}
-                <Text style={styles.detailCode}>{activeJobInfo.authMethodLabel}</Text>
-              </View>
-            </View>
+            <DeliveryOverview info={activeJobInfo} code={activeJob.jobCode} qrActor={qrActor} />
             {isSosHandover ? (
               isFocused && appState === 'active' && <DeliverySosHandoverCard key={scope + activeJob.jobId} jobId={activeJob.jobId} />
             ) : <>
-            <View style={styles.stepProgressCard}>
-              {!!qrStepFeedback(currentStep) && <Text accessibilityRole="alert" style={styles.error}>{qrStepFeedback(currentStep)}</Text>}
+            {qrActor && <QrArrivalNotice actor={qrActor} robot={activeJobInfo.robotName}
+              location={qrActor === 'receiver' ? activeJobInfo.toText : activeJobInfo.fromText} />}
+            {!!qrStepFeedback(currentStep) && <Text accessibilityRole="alert" style={styles.error}>{qrStepFeedback(currentStep)}</Text>}
               {currentStepCode === 'AUTH_RECEIVER' && activeJob.steps?.some(s => s.stepCodeSnapshot === 'PREPARE_SOS') && (
                 <Text style={styles.small}>{receiverTimeoutGuidance(currentStep)}</Text>
               )}
+            {!qrActor && !showTransitTimeline && <View style={styles.stepProgressCard}>
               <View style={styles.stepProgressHeader}>
                 <View style={styles.stepProgressIcon}>
                   {activeJob.status === 'QUEUED' || activeJob.status === 'SUSPENDED' || activeJob.status === 'SUSPENDING' ? (
@@ -3004,7 +2895,7 @@ export const MissionScreen: React.FC = () => {
                     ? 'Robot đã nhận nhiệm vụ'
                     : activeJobInfo.queuePosition
                     ? `Đơn đang ở vị trí ${activeJobInfo.statusLabel}`
-                    : 'Chờ điều phối robot'}
+                    : activeJob.status === 'RUNNING' ? 'Đang cập nhật bước giao nhận' : 'Chờ điều phối robot'}
                 </Text>
               </View>
               <Text style={styles.stepProgressDesc}>
@@ -3098,7 +2989,9 @@ export const MissionScreen: React.FC = () => {
                   </Text>
                 </View>
               )}
-              {snapshot?.delivery?.expectedReceiverAccountId &&
+              {runningStep && !myTurn && <Text style={styles.muted}>Đang chờ nhân viên được phân công thực hiện bước này.</Text>}
+            </View>}
+            {snapshot?.delivery?.expectedReceiverAccountId &&
                 senderAccountId &&
                 snapshot.delivery.expectedReceiverAccountId.toLowerCase() === senderAccountId &&
                 ['QUEUED', 'ACCEPTED', 'RUNNING'].includes(activeJob.status) &&
@@ -3110,8 +3003,6 @@ export const MissionScreen: React.FC = () => {
                     </Text>
                   </View>
                 )}
-              {runningStep && !myTurn && <Text style={styles.muted}>Đang chờ nhân viên được phân công thực hiện bước này.</Text>}
-            </View>
 
             <View
               onLayout={(event) => {
@@ -3212,13 +3103,29 @@ export const MissionScreen: React.FC = () => {
               </View>}
             </View>
             </>}
-            <DeliveryCancelAction
-              key={`${scope}:${activeJob.jobId}`}
-              snapshot={{ job: activeJob, delivery: snapshot?.delivery }}
-              accountId={user?.accountId || ''}
-              refresh={refreshSelectedJob}
-              unavailable={!!jobError || isSendingStepResponse}
-            />
+            {!qrActor && <DeliveryMilestones job={activeJob} method={activeJobMethod}
+              robotName={activeJobInfo.robotName} destination={activeJobInfo.toText} />}
+            <DeliveryOrderInfo key={activeJob.jobId} info={activeJobInfo} delivery={snapshot?.delivery}
+              expanded={orderInfoExpanded} onToggle={() => setOrderInfoExpanded(open => !open)}
+              onLayout={(event) => {
+                orderInfoY.current = event.nativeEvent.layout.y;
+                if (orderInfoExpanded && scrollToExpandedInfo.current) {
+                  scrollToExpandedInfo.current = false;
+                  scrollToOrderInfo();
+                }
+              }}>
+              {qrActor && <DeliveryMilestones job={activeJob} method={activeJobMethod} />}
+              {!activeJob.cancelRequestedAt && !['RECOVERY_REQUIRED', 'CANCELLED'].includes(activeJob.status) && (
+                <DeliveryCancelAction snapshot={{ job: activeJob, delivery: snapshot?.delivery }}
+                  accountId={user?.accountId || ''} refresh={refreshSelectedJob}
+                  unavailable={!!jobError || isSendingStepResponse} />
+              )}
+            </DeliveryOrderInfo>
+            {(activeJob.cancelRequestedAt || ['RECOVERY_REQUIRED', 'CANCELLED'].includes(activeJob.status)) && (
+              <DeliveryCancelAction key={`${scope}:${activeJob.jobId}`} snapshot={{ job: activeJob, delivery: snapshot?.delivery }}
+                accountId={user?.accountId || ''} refresh={refreshSelectedJob}
+                unavailable={!!jobError || isSendingStepResponse} />
+            )}
           </> : !jobError && (
             <View style={styles.emptyJobsBox}>
               <ActivityIndicator color={Colors.actionSurface} />
@@ -3246,46 +3153,23 @@ export const MissionScreen: React.FC = () => {
             </View>
         ) : (
         <View style={styles.createTaskContainer}>
-          <View
-            style={styles.wizardProgress}
-            accessibilityRole="progressbar"
-            accessibilityValue={{ min: 1, max: CREATE_STEPS.length, now: createStepIndex + 1 }}
-          >
-            <Text style={styles.wizardProgressLabel}>Bước {createStepIndex + 1}/{CREATE_STEPS.length}</Text>
-            <View style={styles.wizardProgressTrack}>
-              {CREATE_STEPS.map((step, index) => (
-                <View key={step} style={[
-                  styles.wizardProgressSegment,
-                  index < createStepIndex && styles.wizardProgressCompleted,
-                  index === createStepIndex && styles.wizardProgressActive,
-                ]} />
-              ))}
-            </View>
-          </View>
-
-          {createStep === 'route' && <View style={styles.groupCard}>
-            <View style={styles.groupHeaderRow}>
-              <View style={styles.groupIcon}><MapPin size={20} color={Colors.primaryDark} /></View>
-              <Text style={[styles.groupTitle, styles.flex]} accessibilityRole="header">Lộ trình và người nhận</Text>
-            </View>
-            <View style={styles.mapSelectorRow}>
-              <Text style={styles.fieldLabel}>Bản đồ</Text>
-              {availableMaps.length > 1 ? (
-                <TouchableOpacity
-                  style={styles.mapSelectBtn}
-                  onPress={() => setShowMapSheet(true)}
-                  accessibilityRole="button"
-                  activeOpacity={0.8}
-                >
-                  <Text style={styles.mapSelectBtnText}>{activeMap?.mapName || 'Chọn bản đồ'}</Text>
-                  <ChevronDown size={15} color={Colors.primaryDark} />
-                </TouchableOpacity>
-              ) : (
-                <Text style={styles.mapReadOnlyText}>
+          {createStep === 'route' && <View style={styles.routeForm}>
+            <TouchableOpacity
+              style={styles.mapFormRow}
+              disabled={availableMaps.length <= 1 || isSubmitting}
+              accessibilityRole={availableMaps.length > 1 ? 'button' : undefined}
+              onPress={() => setShowMapSheet(true)}
+              activeOpacity={0.75}
+            >
+              <MapIcon size={20} color={Colors.textSecondary} />
+              <View style={styles.flex}>
+                <Text style={styles.routeLegLabel}>Bản đồ</Text>
+                <Text style={styles.routeRoomName}>
                   {activeMap?.mapName || (isLoadingFacility ? 'Đang tải…' : 'Chưa có bản đồ hoạt động')}
                 </Text>
-              )}
-            </View>
+              </View>
+              {availableMaps.length > 1 && <ChevronRight size={18} color={Colors.textSecondary} />}
+            </TouchableOpacity>
             <View style={styles.routeCard}>
               <View style={styles.routeLeg}>
                 <View style={styles.routeMarkerA}><Text style={styles.routeMarkerLetter}>A</Text></View>
@@ -3297,7 +3181,7 @@ export const MissionScreen: React.FC = () => {
                   activeOpacity={0.75}
                 >
                   <View style={styles.flex}>
-                    <Text style={styles.routeLegLabel}>Điểm lấy hàng · Phòng trực của bạn</Text>
+                    <Text style={styles.routeLegLabel}>Điểm lấy hàng</Text>
                     <Text style={[styles.routeRoomName, senderDutyReason && styles.error]}>
                       {selectedPickupDuty?.room.roomName || senderDutyReason || 'Đang xác định ca trực…'}
                     </Text>
@@ -3307,10 +3191,13 @@ export const MissionScreen: React.FC = () => {
               </View>
               <View style={styles.routeDividerRow}><View style={styles.routeDottedLine} /></View>
               <View style={styles.routeLeg}>
-                <View style={styles.routeMarkerB}><Text style={styles.routeMarkerLetter}>B</Text></View>
+                <View style={styles.routeMarkerB}><Text style={[styles.routeMarkerLetter, styles.routeMarkerLetterB]}>B</Text></View>
                 <TouchableOpacity
                   style={[styles.flex, styles.routeSelectBox]}
-                  onPress={() => setShowDeliveryRoomModal(true)}
+                  onPress={() => {
+                    setDeliveryRoomQuery('');
+                    setShowDeliveryRoomModal(true);
+                  }}
                   disabled={!activeMap || isLoadingFacility}
                   accessibilityRole="button"
                   accessibilityState={{ disabled: !activeMap || isLoadingFacility }}
@@ -3326,7 +3213,6 @@ export const MissionScreen: React.FC = () => {
                 </TouchableOpacity>
               </View>
             </View>
-            <Text style={styles.fieldLabel}>Nhân viên nhận hàng</Text>
             <StaffOnDutyPicker
               mapId={activeMap?.mapId}
               roomId={deliveryRoom?.roomId}
@@ -3349,10 +3235,6 @@ export const MissionScreen: React.FC = () => {
           </View>}
 
           {createStep === 'auth' && <View style={styles.groupCard}>
-            <View style={styles.groupHeaderRow}>
-              <View style={styles.groupIcon}><ShieldCheck size={20} color={Colors.primaryDark} /></View>
-              <Text style={[styles.groupTitle, styles.flex]} accessibilityRole="header">Xác thực giao nhận</Text>
-            </View>
             {AUTH_MODE_OPTIONS.map((option) => {
               const selected = authMode === option.id;
               const Icon = option.icon;
@@ -3439,10 +3321,6 @@ export const MissionScreen: React.FC = () => {
 
           {createStep === 'items' && <>
             <View style={styles.groupCard}>
-              <View style={styles.groupHeaderRow}>
-                <View style={styles.groupIcon}><Package size={20} color={Colors.primaryDark} /></View>
-                <Text style={[styles.groupTitle, styles.flex]} accessibilityRole="header">Hàng cần vận chuyển</Text>
-              </View>
               <Text style={styles.fieldLabel}>Loại hàng</Text>
               <View style={styles.itemTypeGrid}>
                 {DELIVERY_ITEM_TYPES.map((task) => {
@@ -3556,7 +3434,6 @@ export const MissionScreen: React.FC = () => {
           </>}
 
           {createStep === 'review' && <>
-            <Text style={styles.heading} accessibilityRole="header">Kiểm tra trước khi gửi</Text>
             {reviewSections.map(({ step, title, icon: Icon, fields }) => (
               <View key={step} style={styles.groupCard}>
                 <View style={styles.groupHeaderRow}>
@@ -3584,25 +3461,9 @@ export const MissionScreen: React.FC = () => {
         </View>
         ))}
 
-        {section === 'patrol' && (
-          <StaffPatrolWorkspace
-            key={`patrol-${patrolViewNonce}`}
-            activeMap={activeMap}
-            availableMaps={availableMaps}
-            onSelectMap={handleSelectMap}
-            allEndpoints={allEndpoints}
-            rooms={rooms}
-            allJobs={allServerJobs}
-            isScreenFocused={isFocused && section === 'patrol'}
-            initialSubView={patrolSubView}
-            onRefreshParentJobs={handleRefreshPatrolParentJobs}
-            onOpenFullMap={handleOpenFullMapFromPatrol}
-            onPatrolListMutated={syncQuickPatrolState}
-          />
-        )}
-      </ScrollView>
+      </ScrollView>)}
       {showCreateFooter && (
-        <View style={[styles.actionFooter, { paddingBottom: dockClearance }]}>
+        <View style={styles.actionFooter}>
           <View style={[styles.shell, styles.actionFooterContent]}>
             {!!formFeedback && (
               <View style={styles.formFeedbackRow}>
@@ -3640,17 +3501,17 @@ export const MissionScreen: React.FC = () => {
                 accessibilityState={{ disabled: !canContinueCreate, busy: isSubmitting }}
               >
                 {isSubmitting && <ActivityIndicator color={Colors.textInverse} size="small" />}
-                <Text style={styles.submitButtonText}>
+                <Text style={[styles.submitButtonText, !canContinueCreate && styles.submitTextDisabled]}>
                   {isSubmitting ? 'Đang gửi…' : isFinalCreateStep ? submitLabel : 'Tiếp tục'}
                 </Text>
-                {!isFinalCreateStep && <ArrowRight size={18} color={Colors.textInverse} />}
+                {!isFinalCreateStep && <ArrowRight size={18} color={canContinueCreate ? Colors.textInverse : Colors.textSecondary} />}
               </TouchableOpacity>
             </View>
           </View>
         </View>
       )}
       {showHandoffFooter && (
-        <View style={[styles.actionFooter, { paddingBottom: dockClearance }]}>
+        <View style={styles.actionFooter}>
           <View style={[styles.shell, styles.actionFooterContent]}>
             {qrContext && (
               <TouchableOpacity
@@ -3674,8 +3535,8 @@ export const MissionScreen: React.FC = () => {
               >
                 {isSendingStepResponse
                   ? <ActivityIndicator color={Colors.textInverse} size="small" />
-                  : <PackageCheck size={20} color={Colors.textInverse} />}
-                <Text style={styles.submitButtonText}>
+                  : <PackageCheck size={20} color={canRespond ? Colors.textInverse : Colors.textSecondary} />}
+                <Text style={[styles.submitButtonText, (!canRespond || isSendingStepResponse) && styles.submitTextDisabled]}>
                   {respondedStepId === runningStep?.jobStepId ? 'Đã gửi, chờ cập nhật' : responseLabel}
                 </Text>
               </TouchableOpacity>
@@ -3691,6 +3552,9 @@ export const MissionScreen: React.FC = () => {
           stepId={scan.stepId}
           assignedAccountId={scan.accountId}
           jobSnapshot={activeJob}
+          itemName={activeJobInfo?.title}
+          robotName={activeJobInfo?.robotName}
+          handoffLocation={scan.purpose === 'DELIVERY_SENDER' ? activeJobInfo?.fromText : activeJobInfo?.toText}
           initialTab="show_qr"
           onClose={() => {
             setScan(null);
@@ -3809,10 +3673,22 @@ export const MissionScreen: React.FC = () => {
             scrollEventThrottle={16}
           >
             <View style={styles.sheetContent}>
-              {availableDeliveryRooms.length === 0 ? (
-                <Text style={styles.emptyJobsText}>Không có phòng nào trên bản đồ này.</Text>
+              <View style={styles.roomSearch}>
+                <Search size={17} color={Colors.textSecondary} />
+                <TextInput
+                  style={[styles.flex, styles.roomSearchInput]}
+                  value={deliveryRoomQuery}
+                  onChangeText={setDeliveryRoomQuery}
+                  placeholder="Tên hoặc mã phòng"
+                  placeholderTextColor={Colors.textMuted}
+                  accessibilityLabel="Tìm phòng giao hàng"
+                  returnKeyType="search"
+                />
+              </View>
+              {visibleDeliveryRooms.length === 0 ? (
+                <Text style={styles.emptyJobsText}>{roomQuery ? 'Không tìm thấy phòng phù hợp.' : 'Không có phòng nào trên bản đồ này.'}</Text>
               ) : (
-                availableDeliveryRooms.map((room) => {
+                visibleDeliveryRooms.map((room) => {
                   const ep = availableEndpoints.find(
                     (e) => e.roomId === room.roomId && e.active !== false
                   );
@@ -3863,7 +3739,7 @@ export const MissionScreen: React.FC = () => {
 };
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: '#F1F5F8' },
+  root: { flex: 1, backgroundColor: Colors.surface },
   shell: {
     width: '100%',
     maxWidth: 680,
@@ -3872,98 +3748,35 @@ const styles = StyleSheet.create({
   content: {
     paddingHorizontal: 16,
     paddingTop: 12,
-    gap: 14,
-  },
-  missionHeader: {
-    backgroundColor: Colors.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: '#DCE6ED',
-  },
-  missionTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 20,
-    paddingTop: 16,
-    paddingBottom: 12,
+    paddingBottom: 20,
     gap: 12,
   },
-  missionSubtitle: {
-    fontSize: 14,
-    lineHeight: 20,
-    color: '#526478',
-    marginTop: 2,
+  missionHeader: {
+    backgroundColor: Colors.surface, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: Colors.border,
   },
-  missionIcon: {
-    width: 46,
-    height: 46,
-    borderRadius: 15,
-    backgroundColor: '#EAF4FA',
-    borderWidth: 1,
-    borderColor: '#DCECF5',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  missionTabs: {
-    flexDirection: 'row',
-    gap: 6,
-    paddingHorizontal: 12,
-  },
+  missionTabs: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, gap: 8 },
   missionTab: {
-    flex: 1,
-    minWidth: 0,
-    flexDirection: 'row',
-    gap: 5,
-    paddingHorizontal: 4,
-    paddingVertical: 10,
-    minHeight: 48,
-    borderBottomWidth: 3,
-    borderBottomColor: 'transparent',
-    alignItems: 'center',
-    justifyContent: 'center',
+    flex: 1, minWidth: 0, minHeight: 52, flexDirection: 'row', gap: 5,
+    alignItems: 'center', justifyContent: 'center', borderBottomWidth: 2, borderBottomColor: 'transparent',
   },
-  missionTabSelected: {
-    borderBottomColor: Colors.actionSurface,
+  missionTabSelected: { borderBottomColor: Colors.actionSurface },
+  missionTabLabel: { flexShrink: 1, fontSize: 14, fontWeight: '600', color: Colors.textSecondary },
+  missionTabLabelSelected: { color: Colors.primaryDark, fontWeight: '700' },
+  createOrderButton: {
+    flexDirection: 'row', gap: 4, alignItems: 'center', justifyContent: 'center', minHeight: 44,
+    paddingHorizontal: 12, backgroundColor: Colors.actionSurface, borderRadius: 10, marginLeft: 4,
   },
-  missionTabLabel: {
-    flexShrink: 1,
-    textAlign: 'center',
-    fontSize: 13.5,
-    lineHeight: 19,
-    fontWeight: '700',
-    color: '#526478',
-  },
-  missionTabLabelSelected: { color: Colors.primaryDark },
-  detailTopBar: {
-    paddingHorizontal: 16,
-    paddingTop: 10,
-    flexDirection: 'row',
-    gap: 8,
-    alignItems: 'center',
-  },
-  detailHeading: {
-    flex: 1,
-    textAlign: 'center',
-    fontSize: 18,
-    lineHeight: 24,
-    color: Colors.heroSurface,
-    fontWeight: '700',
-  },
+  createOrderLabel: { fontSize: 14, fontWeight: '700', color: Colors.textInverse },
+  headerRefresh: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   iconButton: {
     width: 44,
     height: 44,
     borderRadius: 13,
     backgroundColor: Colors.surface,
     borderWidth: 1,
-    borderColor: '#DDE6EC',
+    borderColor: Colors.border,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  title: {
-    fontSize: 30,
-    lineHeight: 37,
-    fontWeight: '800',
-    color: '#132D41',
-    letterSpacing: -0.8,
   },
   heading: {
     fontSize: 18,
@@ -4196,8 +4009,8 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   authBannerNoAuth: {
-    backgroundColor: '#F0F9FF',
-    borderColor: '#BAE6FD',
+    backgroundColor: Colors.surfaceMuted,
+    borderColor: Colors.border,
   },
   authBannerQr: {
     backgroundColor: Colors.successSurface,
@@ -4275,75 +4088,12 @@ const styles = StyleSheet.create({
 
   // Tiến trình trạng thái Job & Bước hiện tại
   detailBody: { gap: 12 },
-  jobDetailOverview: {
-    gap: 12,
-    padding: 18,
-    borderRadius: 18,
-    backgroundColor: Colors.heroSurface,
-  },
-  jobDetailStatusRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  detailCode: {
-    flexShrink: 1,
-    fontSize: 12,
-    lineHeight: 17,
-    fontWeight: '600',
-    color: '#D1E1EA',
-  },
-  detailTitle: {
-    fontSize: 22,
-    lineHeight: 28,
-    color: Colors.textInverse,
-    fontWeight: '800',
-    letterSpacing: -0.3,
-  },
-  detailRoute: {
-    gap: 10,
-    paddingVertical: 12,
-    borderTopWidth: 1,
-    borderBottomWidth: 1,
-    borderColor: '#416279',
-  },
-  detailRouteRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 9,
-  },
-  detailRouteMarker: {
-    minWidth: 26,
-    paddingVertical: 3,
-    paddingHorizontal: 5,
-    overflow: 'hidden',
-    borderRadius: 7,
-    backgroundColor: '#215370',
-    color: Colors.textInverse,
-    fontSize: 13,
-    lineHeight: 20,
-    fontWeight: '700',
-    textAlign: 'center',
-  },
-  detailRouteLabel: {
-    color: '#BDCFDB',
-    fontSize: 12,
-    lineHeight: 16,
-  },
-  detailRouteName: {
-    color: Colors.textInverse,
-    fontSize: 14,
-    lineHeight: 21,
-    fontWeight: '600',
-  },
   stepProgressCard: {
     backgroundColor: Colors.surface,
     borderRadius: 16,
     padding: 15,
     borderWidth: 1,
-    borderColor: '#DCE6ED',
+    borderColor: Colors.border,
     gap: 10,
   },
   stepProgressHeader: {
@@ -4482,25 +4232,25 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.surface,
     borderRadius: 16,
     borderWidth: 1,
-    borderColor: '#DCE6ED',
+    borderColor: Colors.border,
     overflow: 'hidden',
   },
   deliveryNoticeHeader: {
+    minHeight: 44,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
     paddingHorizontal: 13,
     paddingVertical: 10,
-    backgroundColor: '#EAF4FA',
+    backgroundColor: Colors.primaryLight,
     borderBottomWidth: 1,
-    borderBottomColor: '#DCE6ED',
+    borderBottomColor: Colors.border,
   },
   deliveryNoticeHeaderText: {
     fontSize: 13,
     lineHeight: 18,
     fontWeight: '700',
     color: Colors.primaryDark,
-    flex: 1,
   },
   noticeCount: {
     color: Colors.primaryDark,
@@ -4539,7 +4289,12 @@ const styles = StyleSheet.create({
     lineHeight: 17,
     color: Colors.textSecondary,
   },
-  deliveryJobList: { gap: 10 },
+  deliveryJobList: { gap: 12 },
+  detailMenuItem: { minHeight: 50, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 4 },
+  detailMenuText: { color: Colors.textPrimary, fontSize: 16, fontWeight: '600' },
+  historyDisclosure: { flexDirection: 'row', gap: 10, alignItems: 'center', paddingHorizontal: 14, paddingVertical: 12, minHeight: 52, backgroundColor: Colors.surface, borderColor: Colors.border, borderWidth: 1, borderRadius: 12 },
+  historyDisclosureTitle: { color: Colors.textPrimary, fontSize: 16, fontWeight: '700' },
+  historyDisclosureMeta: { color: Colors.textSecondary, fontSize: 14 },
   emptyJobsBox: {
     padding: 22,
     alignItems: 'center',
@@ -4547,14 +4302,14 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.surface,
     borderRadius: 18,
     borderWidth: 1,
-    borderColor: '#DDE6EC',
+    borderColor: Colors.border,
     gap: 10,
   },
   emptyJobsIcon: {
     width: 52,
     height: 52,
     borderRadius: 18,
-    backgroundColor: '#EAF4FA',
+    backgroundColor: Colors.primaryLight,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -4578,7 +4333,7 @@ const styles = StyleSheet.create({
     minHeight: 44,
     paddingHorizontal: 12,
     borderRadius: 11,
-    backgroundColor: '#EAF4FA',
+    backgroundColor: Colors.primaryLight,
   },
   emptyJobsActionText: {
     fontSize: 14,
@@ -4588,7 +4343,7 @@ const styles = StyleSheet.create({
   jobListSurface: {
     backgroundColor: Colors.surface,
     borderWidth: 1,
-    borderColor: '#DCE6ED',
+    borderColor: Colors.border,
     borderRadius: 16,
     overflow: 'hidden',
   },
@@ -4605,7 +4360,7 @@ const styles = StyleSheet.create({
     width: 36,
     height: 36,
     borderRadius: 11,
-    backgroundColor: '#EDF5FA',
+    backgroundColor: Colors.primaryLight,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -4613,7 +4368,7 @@ const styles = StyleSheet.create({
     fontSize: 15,
     lineHeight: 21,
     fontWeight: '700',
-    color: '#132D41',
+    color: Colors.textPrimary,
   },
   jobItemStatusBadge: {
     flexDirection: 'row',
@@ -4638,7 +4393,7 @@ const styles = StyleSheet.create({
   jobItemRouteText: {
     fontSize: 13,
     lineHeight: 18,
-    color: '#526478',
+    color: Colors.textSecondary,
   },
   jobMeta: {
     flexDirection: 'row',
@@ -4657,39 +4412,34 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     fontSize: 11,
     lineHeight: 16,
-    color: '#526478',
+    color: Colors.textSecondary,
   },
   createTaskContainer: { gap: 12 },
   wizardProgress: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 14,
-    paddingHorizontal: 2,
-    paddingVertical: 6,
+    paddingHorizontal: 18, paddingTop: 18, paddingBottom: 10, gap: 12,
   },
+  wizardStrip: { backgroundColor: Colors.surface },
+  wizardProgressTitle: { color: Colors.textPrimary, fontSize: 19, lineHeight: 25, fontWeight: '700' },
   wizardProgressLabel: {
-    color: Colors.heroSurface,
-    fontSize: 13,
-    lineHeight: 19,
-    fontWeight: '700',
+    color: Colors.textSecondary, fontSize: 12, fontWeight: '600',
   },
-  wizardProgressTrack: { flex: 1, flexDirection: 'row', gap: 5 },
+  wizardProgressTrack: { flexDirection: 'row', gap: 4 },
   wizardProgressSegment: {
     flex: 1,
     height: 4,
     borderRadius: 2,
     backgroundColor: '#D9E5ED',
   },
-  wizardProgressCompleted: { backgroundColor: '#6AACC8' },
+  wizardProgressCompleted: { backgroundColor: '#8CCACE' },
   wizardProgressActive: { backgroundColor: Colors.actionSurface },
   wizardActions: { flexDirection: 'row', gap: 8 },
   wizardBackButton: {
-    minHeight: 54,
+    minHeight: 46,
     paddingHorizontal: 10,
     borderRadius: 12,
     borderWidth: 1,
-    borderColor: '#D5E3ED',
-    backgroundColor: '#F5F9FC',
+    borderColor: Colors.border,
+    backgroundColor: Colors.surfaceMuted,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -4719,7 +4469,7 @@ const styles = StyleSheet.create({
   },
   reviewLabel: {
     flex: 1,
-    color: '#526478',
+    color: Colors.textSecondary,
     fontSize: 13,
     lineHeight: 19,
   },
@@ -4732,12 +4482,8 @@ const styles = StyleSheet.create({
     lineHeight: 20,
   },
   groupCard: {
-    backgroundColor: Colors.surface,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: '#DCE6ED',
-    padding: 14,
-    gap: 11,
+    backgroundColor: Colors.surface, paddingVertical: 10, gap: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: Colors.border,
   },
   groupHeaderRow: {
     flexDirection: 'row',
@@ -4749,7 +4495,7 @@ const styles = StyleSheet.create({
     width: 34,
     height: 34,
     borderRadius: 9,
-    backgroundColor: '#EDF5FA',
+    backgroundColor: Colors.primaryLight,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -4757,7 +4503,7 @@ const styles = StyleSheet.create({
     fontSize: 17,
     lineHeight: 23,
     fontWeight: '700',
-    color: '#132D41',
+    color: Colors.textPrimary,
   },
   guideToggleBtn: {
     minHeight: 44,
@@ -4809,10 +4555,10 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     backgroundColor: '#F8FAFC',
     borderWidth: 1,
-    borderColor: '#DCE6ED',
+    borderColor: Colors.border,
   },
   itemTypeSelected: {
-    backgroundColor: '#EAF4FA',
+    backgroundColor: Colors.primaryLight,
     borderColor: Colors.actionSurface,
   },
   itemTypeLabel: {
@@ -4839,7 +4585,7 @@ const styles = StyleSheet.create({
   inputContainer: {
     backgroundColor: '#F8FAFC',
     borderWidth: 1,
-    borderColor: '#DCE6ED',
+    borderColor: Colors.border,
     borderRadius: 11,
     paddingHorizontal: 12,
     minHeight: 48,
@@ -4850,81 +4596,44 @@ const styles = StyleSheet.create({
     color: Colors.textPrimary,
     padding: 0,
   },
-  mapSelectorRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  mapSelectBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: Colors.surfaceMuted,
-    paddingHorizontal: 12,
-    minHeight: 44,
-    flexShrink: 1,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: Colors.border,
-  },
-  mapSelectBtnText: {
-    fontSize: 13,
-    fontWeight: '700',
-    flexShrink: 1,
-    color: Colors.primaryDark,
-  },
-  mapReadOnlyText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: Colors.textSecondary,
-    flexShrink: 1,
-    textAlign: 'right',
+  routeForm: { gap: 2 },
+  mapFormRow: {
+    minHeight: 72, flexDirection: 'row', alignItems: 'center', gap: 15, paddingHorizontal: 3,
+    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: Colors.border,
   },
   routeCard: {
-    backgroundColor: '#F6F9FB',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#E2EAF0',
-    padding: 10,
-    gap: 4,
+    paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: Colors.border,
   },
+  roomSearch: {
+    flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 46,
+    paddingHorizontal: 12, borderRadius: 10, borderWidth: 1, borderColor: Colors.inputBorder,
+  },
+  roomSearchInput: { color: Colors.textPrimary, fontSize: 15, minHeight: 44 },
   routeLeg: {
     flexDirection: 'row',
     alignItems: 'flex-start',
     gap: 12,
   },
   routeMarkerA: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: Colors.actionSurface,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginTop: 2,
+    width: 28, height: 28, borderRadius: 14, marginTop: 14, backgroundColor: Colors.primaryLight,
+    alignItems: 'center', justifyContent: 'center',
   },
   routeMarkerB: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: Colors.tealDark,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginTop: 2,
+    width: 28, height: 28, borderRadius: 14, marginTop: 14, backgroundColor: '#E4EDF9',
+    alignItems: 'center', justifyContent: 'center',
   },
   routeMarkerLetter: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: '#FFFFFF',
+    color: Colors.primaryDark, fontSize: 13, fontWeight: '700',
   },
+  routeMarkerLetterB: { color: '#2B6399' },
   routeLegLabel: {
     fontSize: 12,
     fontWeight: '600',
-    color: '#526478',
+    color: Colors.textSecondary,
     marginBottom: 3,
   },
   routeSelectBox: {
-    minHeight: 44,
+    minHeight: 56,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
@@ -4935,11 +4644,9 @@ const styles = StyleSheet.create({
     color: Colors.textPrimary,
   },
   routeEndpointPlaceholder: { color: Colors.primaryDark },
-  routeDividerRow: { paddingLeft: 13 },
+  routeDividerRow: { paddingLeft: 13, height: 0, overflow: 'visible' },
   routeDottedLine: {
-    width: 2,
-    height: 12,
-    backgroundColor: '#B7CDD9',
+    width: 1, height: 28, marginTop: -14, backgroundColor: '#B7CDD9',
   },
   smallHelper: {
     fontSize: 12,
@@ -4990,7 +4697,7 @@ const styles = StyleSheet.create({
   actionFooter: {
     backgroundColor: Colors.surface,
     borderTopWidth: 1,
-    borderTopColor: '#DDE6EC',
+    borderTopColor: Colors.border,
   },
   actionFooterContent: {
     paddingHorizontal: 16,
@@ -5018,12 +4725,13 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
     backgroundColor: Colors.actionSurface,
-    minHeight: 54,
+    minHeight: 46,
     borderRadius: 14,
     paddingHorizontal: 12,
     paddingVertical: 10,
   },
-  submitButtonDisabled: { backgroundColor: '#58768B' },
+  submitButtonDisabled: { backgroundColor: '#E5EDF0' },
+  submitTextDisabled: { color: Colors.textSecondary },
   submitButtonText: {
     flexShrink: 1,
     textAlign: 'center',
@@ -5047,7 +4755,7 @@ const styles = StyleSheet.create({
     minHeight: 64,
   },
   sheetRadioItemSelected: {
-    backgroundColor: '#EAF4FA',
+    backgroundColor: Colors.primaryLight,
     borderColor: Colors.actionSurface,
   },
   sheetRadioIconCircle: {
@@ -5068,7 +4776,7 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   faceRuntimeCard: {
-    backgroundColor: '#F0F9FF',
+    backgroundColor: Colors.surfaceMuted,
     borderWidth: 1.5,
     borderColor: '#7DD3FC',
     borderRadius: 14,
@@ -5173,7 +4881,7 @@ const styles = StyleSheet.create({
   submissionBannerTitle: {
     fontSize: 14,
     fontWeight: '800',
-    color: '#132D41',
+    color: Colors.textPrimary,
     lineHeight: 19,
   },
   submissionBannerDesc: {
@@ -5214,7 +4922,7 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     backgroundColor: '#FFFFFF',
     borderWidth: 1,
-    borderColor: '#DCE6ED',
+    borderColor: Colors.border,
     justifyContent: 'center',
   },
   submissionSecondaryBtnText: {
@@ -5222,119 +4930,8 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
   },
-  queueDashboardCard: {
-    backgroundColor: Colors.heroSurface,
-    borderRadius: 18,
-    padding: 16,
-    gap: 14,
-  },
-  queueDashboardTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  queueDashboardEyebrow: {
-    fontSize: 10,
-    fontWeight: '700',
-    letterSpacing: 0.7,
-    color: '#8BBBD4',
-  },
-  queueDashboardTitle: {
-    fontSize: 18,
-    fontWeight: '800',
-    color: Colors.textInverse,
-    marginTop: 2,
-  },
-  queueDashboardAddBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    minHeight: 40,
-    paddingHorizontal: 14,
-    borderRadius: 12,
-    backgroundColor: Colors.actionSurface,
-  },
-  queueDashboardAddText: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  queueKpiRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  queueKpiBox: {
-    flex: 1,
-    backgroundColor: '#1B3D57',
-    borderRadius: 12,
-    paddingVertical: 10,
-    paddingHorizontal: 10,
-    gap: 4,
-  },
-  queueKpiLabelRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
-  queueKpiDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
-  },
-  queueKpiLabel: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: '#C7DCE8',
-  },
-  queueKpiValue: {
-    fontSize: 20,
-    fontWeight: '800',
-    color: '#FFFFFF',
-    fontVariant: ['tabular-nums'],
-  },
-  queueHintSubtext: {
-    fontSize: 12,
-    color: '#526478',
-    marginTop: 2,
-  },
-  filterPillsRow: {
-    flexDirection: 'row',
-    gap: 8,
-    flexWrap: 'wrap',
-  },
-  filterPill: {
-    minHeight: 38,
-    paddingHorizontal: 13,
-    borderRadius: 999,
-    backgroundColor: Colors.surface,
-    borderWidth: 1,
-    borderColor: '#DCE6ED',
-    justifyContent: 'center',
-  },
-  filterPillActive: {
-    backgroundColor: Colors.actionSurface,
-    borderColor: Colors.actionSurface,
-  },
-  filterPillText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#526478',
-  },
-  filterPillTextActive: {
-    color: '#FFFFFF',
-  },
   pipelineSectionGroup: {
     gap: 8,
-  },
-  pipelineSectionLabel: {
-    fontSize: 11,
-    fontWeight: '800',
-    letterSpacing: 0.6,
-    color: '#526478',
-    paddingHorizontal: 2,
-  },
-  jobItemIconBoxRunning: {
-    backgroundColor: '#E0F2FE',
   },
   jobItemIconBoxQueued: {
     backgroundColor: '#FEF3C7',
@@ -5382,11 +4979,6 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#B42318',
   },
-  detailBadgesRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
   queuedTimelineBox: {
     marginTop: 4,
     paddingTop: 12,
@@ -5419,7 +5011,7 @@ const styles = StyleSheet.create({
   queuedStepConnector: {
     flex: 1,
     height: 2,
-    backgroundColor: '#DCE6ED',
+    backgroundColor: Colors.border,
     marginBottom: 16,
     marginHorizontal: 4,
   },
@@ -5448,7 +5040,7 @@ const styles = StyleSheet.create({
     gap: 6,
     minHeight: 44,
     borderRadius: 12,
-    backgroundColor: '#EAF4FA',
+    backgroundColor: Colors.primaryLight,
     borderWidth: 1,
     borderColor: '#CBE3F2',
   },
@@ -5463,7 +5055,7 @@ const styles = StyleSheet.create({
     gap: 8,
     backgroundColor: '#E0F2FE',
     borderWidth: 1,
-    borderColor: '#BAE6FD',
+    borderColor: Colors.border,
     borderRadius: 12,
     paddingHorizontal: 11,
     paddingVertical: 9,
@@ -5489,101 +5081,6 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: '#FFFFFF',
   },
-  patrolQuickCard: {
-    backgroundColor: Colors.surface,
-    borderRadius: BorderRadius.card,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: '#BAE6FD',
-    gap: 10,
-    ...Shadows.card,
-  },
-  patrolQuickMain: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 11,
-  },
-  patrolQuickIconBox: {
-    width: 40,
-    height: 40,
-    borderRadius: 12,
-    backgroundColor: '#E0F2FE',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  patrolQuickHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  patrolQuickTitle: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: Colors.textPrimary,
-  },
-  patrolQuickStatusPill: {
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 999,
-  },
-  patrolQuickStatusText: {
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  patrolQuickDesc: {
-    fontSize: 12.5,
-    color: Colors.textSecondary,
-    marginTop: 2,
-  },
-  patrolQuickActionsRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  patrolQuickSecondaryBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 5,
-    paddingVertical: 9,
-    borderRadius: 11,
-    backgroundColor: '#F0F9FF',
-    borderWidth: 1,
-    borderColor: '#BAE6FD',
-  },
-  patrolQuickSecondaryText: {
-    fontSize: 12.5,
-    fontWeight: '700',
-    color: Colors.primaryDark,
-  },
-  patrolQuickPrimaryBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 5,
-    paddingVertical: 9,
-    borderRadius: 11,
-    backgroundColor: Colors.heroSurface,
-  },
-  patrolQuickPrimaryText: {
-    fontSize: 12.5,
-    fontWeight: '700',
-    color: '#FFFFFF',
-  },
-  historySectionHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    paddingHorizontal: 2,
-  },
-  historyHeaderMeta: {
-    fontSize: 11.5,
-    fontWeight: '600',
-    color: '#64748B',
-    fontVariant: ['tabular-nums'],
-  },
   monthFilterRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -5596,7 +5093,7 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     backgroundColor: Colors.surface,
     borderWidth: 1,
-    borderColor: '#D5E3ED',
+    borderColor: Colors.border,
     justifyContent: 'center',
   },
   monthFilterChipActive: {
@@ -5654,7 +5151,7 @@ const styles = StyleSheet.create({
   historyMonthSub: {
     fontSize: 11.5,
     fontWeight: '600',
-    color: '#526478',
+    color: Colors.textSecondary,
     marginTop: 1,
   },
   historyMonthHeaderRight: {
@@ -5744,7 +5241,7 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
   },
   historyDayCalWeekdayToday: {
-    color: '#BAE6FD',
+    color: Colors.border,
   },
   historyDayCalNumber: {
     fontSize: 15,
@@ -5759,12 +5256,12 @@ const styles = StyleSheet.create({
   historyDayTitle: {
     fontSize: 14,
     fontWeight: '700',
-    color: '#132D41',
+    color: Colors.textPrimary,
   },
   historyDaySub: {
     fontSize: 11.5,
     fontWeight: '500',
-    color: '#526478',
+    color: Colors.textSecondary,
     marginTop: 1,
   },
   historyDayHeaderRight: {
@@ -5813,7 +5310,7 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 19,
     fontWeight: '700',
-    color: '#132D41',
+    color: Colors.textPrimary,
   },
   historyEntryTimeWrap: {
     flexDirection: 'row',

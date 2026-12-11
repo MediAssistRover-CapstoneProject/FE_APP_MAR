@@ -8,7 +8,7 @@ import {
   TextStyle,
   StyleProp,
 } from 'react-native';
-import { Colors, Spacing, BorderRadius, Typography, Shadows } from '../../constants/theme';
+import { Colors, Spacing, BorderRadius, Typography } from '../../constants/theme';
 
 interface ButtonProps {
   title: string;
@@ -102,10 +102,9 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.actionSurface,
     gap: Spacing.sm,
     minHeight: 52,
-    ...Shadows.button,
   },
   sm: {
-    minHeight: 40,
+    minHeight: 44,
     paddingVertical: Spacing.xs + 2,
     paddingHorizontal: Spacing.md,
     borderRadius: BorderRadius.md,
@@ -114,7 +113,7 @@ const styles = StyleSheet.create({
     minHeight: 52,
     paddingVertical: Spacing.sm + 4,
     paddingHorizontal: Spacing.lg,
-    borderRadius: BorderRadius.lg,
+    borderRadius: BorderRadius.md,
   },
   lg: {
     minHeight: 56,
@@ -152,6 +151,7 @@ const styles = StyleSheet.create({
   },
   baseText: {
     ...Typography.field,
+    flexShrink: 1,
     color: Colors.textInverse,
     fontWeight: '600',
     textAlign: 'center',

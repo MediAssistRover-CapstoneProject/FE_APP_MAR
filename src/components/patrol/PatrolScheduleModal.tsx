@@ -1404,27 +1404,26 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
             </View>
             <View style={styles.heroTopRow}>
               <View style={{ flex: 1, paddingRight: 8 }}>
-                <Text style={styles.heroEyebrow} numberOfLines={1}>
-                  ĐIỀU PHỐI TỰ ĐỘNG · PATROL & CHARGER
-                </Text>
                 <Text style={styles.heroTitle} numberOfLines={1}>
-                  Tuần tra & Lịch trình Robot
+                  Lịch tuần tra robot
                 </Text>
               </View>
               <View style={styles.heroHeaderBtns}>
                 <TouchableOpacity
                   style={styles.headerIconBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel="Làm mới lịch tuần tra"
                   onPress={() => void loadAllPatrolData()}
                   disabled={isLoadingCatalog}
                 >
                   {isLoadingCatalog ? (
-                    <ActivityIndicator size="small" color="#FFFFFF" />
+                    <ActivityIndicator size="small" color={Colors.primaryDark} />
                   ) : (
-                    <RefreshCw size={17} color="#FFFFFF" />
+                    <RefreshCw size={17} color={Colors.primaryDark} />
                   )}
                 </TouchableOpacity>
-                <TouchableOpacity style={styles.headerIconBtn} onPress={requestDismiss}>
-                  <X size={19} color="#FFFFFF" />
+                <TouchableOpacity style={styles.headerIconBtn} onPress={requestDismiss} accessibilityRole="button" accessibilityLabel="Đóng lịch tuần tra">
+                  <X size={19} color={Colors.primaryDark} />
                 </TouchableOpacity>
               </View>
             </View>
@@ -1432,7 +1431,6 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
             <View style={styles.heroPillsRow}>
               <View style={styles.heroInfoPill}>
                 <Text style={styles.heroInfoPillText}>
-                  🤖{' '}
                   {userMessage(
                     selectedRobot?.robotName && selectedRobot.robotName !== 'string'
                       ? selectedRobot.robotName
@@ -1442,7 +1440,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                 </Text>
               </View>
               <View style={styles.heroInfoPill}>
-                <Text style={styles.heroInfoPillText}>🔋 {batteryDisplay.badgeText}</Text>
+                <Text style={styles.heroInfoPillText}>Pin {batteryDisplay.badgeText}</Text>
               </View>
               <View
                 style={[
@@ -1451,7 +1449,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
                 ]}
               >
                 <Text style={styles.heroInfoPillText}>
-                  {isAdmin ? 'ADMIN · Toàn quyền' : 'STAFF · Chạy & Đặt lịch'}
+                  {isAdmin ? 'Quản trị viên' : 'Nhân viên trực'}
                 </Text>
               </View>
             </View>
@@ -1461,13 +1459,15 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
           <View {...headerPanHandlers} style={styles.tabBar}>
             <TouchableOpacity
               style={[styles.tabItem, tab === 'setup' && styles.tabItemActive]}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: tab === 'setup' }}
               onPress={() => setTab('setup')}
               activeOpacity={0.8}
             >
               {isAdmin ? (
-                <Plus size={14} color={tab === 'setup' ? '#FFFFFF' : Colors.textSecondary} />
+                <Plus size={14} color={tab === 'setup' ? Colors.primaryDark : Colors.textSecondary} />
               ) : (
-                <Workflow size={14} color={tab === 'setup' ? '#FFFFFF' : Colors.textSecondary} />
+                <Workflow size={14} color={tab === 'setup' ? Colors.primaryDark : Colors.textSecondary} />
               )}
               <Text
                 style={[styles.tabText, tab === 'setup' && styles.tabTextActive]}
@@ -1479,12 +1479,14 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
 
             <TouchableOpacity
               style={[styles.tabItem, tab === 'schedules' && styles.tabItemActive]}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: tab === 'schedules' }}
               onPress={() => setTab('schedules')}
               activeOpacity={0.8}
             >
               <Clock
                 size={14}
-                color={tab === 'schedules' ? '#FFFFFF' : Colors.textSecondary}
+                color={tab === 'schedules' ? Colors.primaryDark : Colors.textSecondary}
               />
               <Text
                 style={[styles.tabText, tab === 'schedules' && styles.tabTextActive]}
@@ -1496,12 +1498,14 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
 
             <TouchableOpacity
               style={[styles.tabItem, tab === 'live' && styles.tabItemActive]}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: tab === 'live' }}
               onPress={() => setTab('live')}
               activeOpacity={0.8}
             >
               <ClipboardList
                 size={14}
-                color={tab === 'live' ? '#FFFFFF' : Colors.textSecondary}
+                color={tab === 'live' ? Colors.primaryDark : Colors.textSecondary}
               />
               <Text
                 style={[styles.tabText, tab === 'live' && styles.tabTextActive]}
@@ -3076,7 +3080,7 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   heroHeader: {
-    backgroundColor: Colors.heroSurface,
+    backgroundColor: Colors.surface, borderBottomWidth: 1, borderBottomColor: Colors.border,
     paddingHorizontal: 18,
     paddingTop: 10,
     paddingBottom: 14,
@@ -3089,23 +3093,17 @@ const styles = StyleSheet.create({
     width: 40,
     height: 4.5,
     borderRadius: 999,
-    backgroundColor: 'rgba(255, 255, 255, 0.35)',
+    backgroundColor: '#B7CBD5',
   },
   heroTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  heroEyebrow: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: '#7DD3FC',
-    letterSpacing: 0.7,
-  },
   heroTitle: {
     fontSize: 20,
     fontWeight: '700',
-    color: '#FFFFFF',
+    color: Colors.textPrimary,
     marginTop: 2,
   },
   heroHeaderBtns: {
@@ -3114,10 +3112,10 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   headerIconBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: 'rgba(255,255,255,0.14)',
+    width: 42,
+    height: 42,
+    borderRadius: 11,
+    backgroundColor: Colors.surfaceMuted,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -3128,25 +3126,25 @@ const styles = StyleSheet.create({
     marginTop: 10,
   },
   heroInfoPill: {
-    backgroundColor: Colors.darkRaised,
+    backgroundColor: Colors.primaryLight,
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 999,
   },
   heroRoleAdminPill: {
-    backgroundColor: '#15803D',
+    backgroundColor: Colors.emeraldLight,
   },
   heroRoleStaffPill: {
-    backgroundColor: 'rgba(255,255,255,0.18)',
+    backgroundColor: Colors.surfaceMuted,
   },
   heroInfoPillText: {
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: '600',
-    color: '#FFFFFF',
+    color: Colors.textPrimary,
   },
   tabBar: {
     flexDirection: 'row',
-    backgroundColor: '#FFFFFF',
+    backgroundColor: '#EAF0F3',
     marginHorizontal: 14,
     marginTop: 12,
     marginBottom: 4,
@@ -3165,7 +3163,7 @@ const styles = StyleSheet.create({
     borderRadius: 10,
   },
   tabItemActive: {
-    backgroundColor: Colors.heroSurface,
+    backgroundColor: Colors.surface,
   },
   tabText: {
     fontSize: 12,
@@ -3173,7 +3171,7 @@ const styles = StyleSheet.create({
     color: Colors.textSecondary,
   },
   tabTextActive: {
-    color: '#FFFFFF',
+    color: Colors.primaryDark,
   },
   bodyScroll: {
     flex: 1,

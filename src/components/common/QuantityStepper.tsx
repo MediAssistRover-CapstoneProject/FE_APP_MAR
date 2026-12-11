@@ -17,7 +17,7 @@ import {
   Platform,
 } from 'react-native';
 import { Minus, Plus } from 'lucide-react-native';
-import { Colors, BorderRadius, Shadows } from '../../constants/theme';
+import { Colors, BorderRadius } from '../../constants/theme';
 import {
   MIN_QUANTITY,
   MAX_QUANTITY,
@@ -219,17 +219,17 @@ const styles = StyleSheet.create({
   },
   unitBadge: {
     alignSelf: 'flex-start',
-    backgroundColor: '#F4F4F5',
+    backgroundColor: Colors.surfaceMuted,
     paddingHorizontal: 8,
     paddingVertical: 2,
     borderRadius: BorderRadius.full,
     borderWidth: 1,
-    borderColor: '#E4E4E7',
+    borderColor: Colors.border,
   },
   unitText: {
     fontSize: 12,
     fontWeight: '600',
-    color: '#71717A',
+    color: Colors.textSecondary,
   },
   stepperGroup: {
     flexDirection: 'row',
@@ -242,45 +242,43 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     alignItems: 'center',
     justifyContent: 'center',
-    ...Shadows.sm,
   },
   minusBtn: {
-    backgroundColor: '#F4F4F5',
+    backgroundColor: Colors.surfaceMuted,
     borderWidth: 1,
-    borderColor: '#E4E4E7',
+    borderColor: Colors.border,
   },
   plusBtn: {
     backgroundColor: Colors.actionSurface,
   },
   btnDisabled: {
-    opacity: 0.35,
-    backgroundColor: '#F4F4F5',
-    borderColor: '#E4E4E7',
+    opacity: 0.65,
+    backgroundColor: Colors.surfaceMuted,
+    borderColor: Colors.border,
   },
   inputWrapper: {
-    minWidth: 64,
-    maxWidth: 100,
+    minWidth: 58,
+    maxWidth: 105,
     height: 48,
-    backgroundColor: '#FFFFFF',
+    backgroundColor: Colors.surface,
     borderWidth: 1,
-    borderColor: '#E4E4E7',
+    borderColor: Colors.border,
     borderRadius: 12,
     justifyContent: 'center',
     alignItems: 'center',
     paddingHorizontal: 8,
-    ...Shadows.sm,
   },
   inputWrapperFocused: {
-    borderColor: Colors.hero,
+    borderColor: Colors.primary,
     borderWidth: 1.5,
   },
   inputWrapperError: {
-    borderColor: '#DC2626',
+    borderColor: Colors.danger,
     borderWidth: 1.5,
-    backgroundColor: '#FEF2F2',
+    backgroundColor: Colors.dangerSurface,
   },
   inputDisabled: {
-    backgroundColor: '#F4F4F5',
+    backgroundColor: Colors.surfaceMuted,
     opacity: 0.6,
   },
   numberInput: {
@@ -298,6 +296,6 @@ const styles = StyleSheet.create({
   errorText: {
     fontSize: 12,
     fontWeight: '600',
-    color: '#DC2626',
+    color: Colors.danger,
   },
 });

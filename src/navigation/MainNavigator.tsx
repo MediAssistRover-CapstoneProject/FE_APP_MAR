@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, Platform } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import {
   createBottomTabNavigator,
   BottomTabBarProps,
@@ -17,10 +17,10 @@ import { useStaffProfileStore } from '../store/useStaffProfileStore';
 import { useSosDutyStore } from '../store/useSosDutyStore';
 import { useNotificationBellStore } from '../store/useNotificationBellStore';
 import { evaluateStaffSosDutyAccess } from '../screens/main/staffSosDuty';
-import { Colors, Shadows, BorderRadius, Spacing } from '../constants/theme';
+import { Colors, BorderRadius } from '../constants/theme';
 import {
   Map as MapIcon,
-  Plus,
+  ClipboardList,
   Bell,
   CalendarClock,
   AlertOctagon,
@@ -28,114 +28,70 @@ import {
 
 const Tab = createBottomTabNavigator<MainTabParamList>();
 
-// Custom Dock Navigation theo ngôn ngữ thiết kế viên thuốc đen nổi
-function ModernPillTabBar({ state, descriptors, navigation }: BottomTabBarProps) {
+const tabIcons = {
+  Home: MapIcon,
+  Explore: ClipboardList,
+  Favorites: Bell,
+  Shifts: CalendarClock,
+  Errors: AlertOctagon,
+};
+
+function StaffTabBar({ state, descriptors, navigation }: BottomTabBarProps) {
   const insets = useSafeAreaInsets();
   const unseenBellCount = useNotificationBellStore((s) => s.unseenBellCount);
-  // Tính toán khoảng cách đáy: nếu có safeArea (iPhone có home indicator) thì cách đáy vừa đủ, tránh bị đè
-  const bottomMargin = Platform.OS === 'ios' ? Math.max(insets.bottom - 4, 12) : 16;
 
   return (
-    <View style={[styles.dockContainer, { bottom: bottomMargin }]}>
-      <View style={styles.dockSurface}>
-        {state.routes.map((route, index) => {
-          const { options } = descriptors[route.key];
-          const isFocused = state.index === index;
+    <View style={[styles.dock, { paddingBottom: Math.max(insets.bottom, 7) }]}>
+      {state.routes.map((route, index) => {
+        const { options } = descriptors[route.key];
+        const selected = state.index === index;
+        const label = typeof options.tabBarLabel === 'string'
+          ? options.tabBarLabel
+          : options.title ?? route.name;
+        const Icon = tabIcons[route.name as keyof MainTabParamList];
+        const showBadge = route.name === 'Favorites' && !selected && unseenBellCount > 0;
 
-          const label =
-            options.tabBarLabel !== undefined
-              ? options.tabBarLabel
-              : options.title !== undefined
-              ? options.title
-              : route.name;
+        const onPress = () => {
+          if (route.name === 'Favorites') {
+            useNotificationBellStore.getState().markBellOpened();
+          }
+          const event = navigation.emit({
+            type: 'tabPress', target: route.key, canPreventDefault: true,
+          });
+          if (!selected && !event.defaultPrevented) {
+            navigation.navigate(route.name, route.params);
+          }
+        };
 
-          const labelString = typeof label === 'string' ? label : route.name;
-
-          const onPress = () => {
-            if (route.name === 'Favorites') {
-              useNotificationBellStore.getState().markBellOpened();
-            }
-            const event = navigation.emit({
-              type: 'tabPress',
-              target: route.key,
-              canPreventDefault: true,
-            });
-
-            if (!isFocused && !event.defaultPrevented) {
-              navigation.navigate(route.name, route.params);
-            }
-          };
-
-          const onLongPress = () => {
-            navigation.emit({
-              type: 'tabLongPress',
-              target: route.key,
-            });
-          };
-
-          const renderIcon = () => {
-            const size = 20;
-            const iconColor = isFocused ? Colors.hero : '#8E8E93';
-
-            switch (route.name) {
-              case 'Home':
-                return <MapIcon size={size} color={iconColor} strokeWidth={isFocused ? 2.3 : 1.8} />;
-              case 'Explore':
-                return <Plus size={size} color={iconColor} strokeWidth={isFocused ? 2.5 : 1.8} />;
-              case 'Favorites':
-                return <Bell size={size} color={iconColor} strokeWidth={isFocused ? 2.3 : 1.8} />;
-              case 'Shifts':
-                return <CalendarClock size={size} color={iconColor} strokeWidth={isFocused ? 2.3 : 1.8} />;
-              case 'Errors':
-                return <AlertOctagon size={size} color={iconColor} strokeWidth={isFocused ? 2.3 : 1.8} />;
-              default:
-                return null;
-            }
-          };
-
-          return (
-            <TouchableOpacity
-              key={route.key}
-              accessibilityRole="tab"
-              accessibilityState={{ selected: isFocused }}
-              accessibilityLabel={options.tabBarAccessibilityLabel || labelString}
-              testID={options.tabBarButtonTestID}
-              onPress={onPress}
-              onLongPress={onLongPress}
-              style={styles.tabButton}
-              activeOpacity={0.8}
-            >
-              <View
-                style={[
-                  styles.iconCircle,
-                  isFocused ? styles.iconCircleActive : styles.iconCircleInactive,
-                ]}
-              >
-                {renderIcon()}
-                {route.name === 'Favorites' && !isFocused && unseenBellCount > 0 && (
-                  <View
-                    style={styles.bellRedBadge}
-                    accessibilityLabel={`${unseenBellCount} thông báo mới`}
-                  >
-                    <Text style={styles.bellRedBadgeText} numberOfLines={1}>
-                      {unseenBellCount > 99 ? '99+' : String(unseenBellCount)}
-                    </Text>
-                  </View>
-                )}
-              </View>
-              <Text
-                style={[
-                  styles.tabLabel,
-                  isFocused ? styles.tabLabelActive : styles.tabLabelInactive,
-                ]}
-                numberOfLines={1}
-              >
-                {labelString}
-              </Text>
-            </TouchableOpacity>
-          );
-        })}
-      </View>
+        return (
+          <TouchableOpacity
+            key={route.key}
+            accessibilityRole="tab"
+            accessibilityState={{ selected }}
+            accessibilityLabel={options.tabBarAccessibilityLabel ?? label}
+            accessibilityHint={showBadge ? `${unseenBellCount} thông báo mới` : undefined}
+            testID={options.tabBarButtonTestID}
+            onPress={onPress}
+            onLongPress={() => navigation.emit({ type: 'tabLongPress', target: route.key })}
+            activeOpacity={0.75}
+            style={[styles.tab, selected && styles.selectedTab]}
+          >
+            <View>
+              <Icon
+                size={19}
+                strokeWidth={selected ? 2.3 : 1.8}
+                color={selected ? Colors.primary : Colors.textSecondary}
+              />
+              {showBadge && (
+                <View style={styles.bellRedBadge}>
+                  <Text style={styles.badgeText}>{unseenBellCount > 99 ? '99+' : unseenBellCount}</Text>
+                </View>
+              )}
+            </View>
+            <Text style={[styles.label, selected && styles.selectedLabel]}>{label}</Text>
+          </TouchableOpacity>
+        );
+      })}
     </View>
   );
 }
@@ -169,126 +125,90 @@ export function MainNavigator() {
       <Tab.Navigator
         key={user?.accountId}
         detachInactiveScreens={false}
-        tabBar={(props) => <ModernPillTabBar {...props} />}
+        tabBar={(props) => <StaffTabBar {...props} />}
         screenOptions={{
           headerShown: false,
         }}
       >
-      <Tab.Screen
-        name="Home"
-        component={MapScreen}
-        options={{
-          tabBarLabel: 'Bản đồ',
-        }}
-      />
-      <Tab.Screen
-        name="Explore"
-        component={MissionScreen}
-        options={{
-          tabBarLabel: 'Nhiệm vụ',
-        }}
-      />
-      <Tab.Screen
-        name="Favorites"
-        component={AlertScreen}
-        options={{
-          tabBarLabel: sosDuty.isSosDuty ? 'Cảnh báo' : 'Thông báo',
-          // Luôn mount AlertScreen ngay khi vào MainTabs (tab Bản đồ) để watchdog SOS chạy tức thì khi là Staff SOS
-          lazy: false,
-        }}
-      />
-      <Tab.Screen
-        name="Shifts"
-        component={ShiftScreen}
-        options={{
-          tabBarLabel: 'Ca trực',
-        }}
-      />
-      <Tab.Screen
-        name="Errors"
-        component={IncidentScreen}
-        options={{
-          tabBarLabel: 'Sự cố',
-        }}
-      />
-    </Tab.Navigator>
+        <Tab.Screen
+          name="Home"
+          component={MapScreen}
+          options={{
+            tabBarLabel: 'Bản đồ',
+          }}
+        />
+        <Tab.Screen
+          name="Explore"
+          component={MissionScreen}
+          options={{
+            tabBarLabel: 'Nhiệm vụ',
+          }}
+        />
+        <Tab.Screen
+          name="Favorites"
+          component={AlertScreen}
+          options={{
+            tabBarLabel: sosDuty.isSosDuty ? 'Cảnh báo' : 'Thông báo',
+            // Luôn mount AlertScreen ngay khi vào MainTabs (tab Bản đồ) để watchdog SOS chạy tức thì khi là Staff SOS
+            lazy: false,
+          }}
+        />
+        <Tab.Screen
+          name="Shifts"
+          component={ShiftScreen}
+          options={{
+            tabBarLabel: 'Ca trực',
+          }}
+        />
+        <Tab.Screen
+          name="Errors"
+          component={IncidentScreen}
+          options={{
+            tabBarLabel: 'Sự cố',
+          }}
+        />
+      </Tab.Navigator>
     </>
   );
 }
 
 const styles = StyleSheet.create({
-  dockContainer: {
-    position: 'absolute',
-    left: 16,
-    right: 16,
-    alignItems: 'center',
-    zIndex: 999,
-  },
-  dockSurface: {
+  dock: {
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: Colors.navigationDock,
-    borderRadius: 36,
-    paddingVertical: 8,
+    backgroundColor: Colors.surface,
+    borderTopWidth: 1,
+    borderColor: Colors.border,
+    paddingTop: 5,
     paddingHorizontal: 8,
-    width: '100%',
-    maxWidth: 500,
-    ...Shadows.dock,
+    gap: 2,
   },
-  tabButton: {
+  tab: {
     flex: 1,
-    alignItems: 'center',
+    minWidth: 0,
+    minHeight: 51,
+    paddingHorizontal: 1,
+    paddingVertical: 5,
+    gap: 4,
+    borderRadius: BorderRadius.md,
     justifyContent: 'center',
-    minHeight: 48,
-    paddingVertical: 2,
-  },
-  iconCircle: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
     alignItems: 'center',
-    justifyContent: 'center',
   },
-  iconCircleActive: {
-    backgroundColor: '#FFFFFF',
-    ...Shadows.button,
-  },
-  iconCircleInactive: {
-    backgroundColor: 'transparent',
-  },
+  selectedTab: { backgroundColor: Colors.primaryLight },
+  label: { textAlign: 'center', fontSize: 11, lineHeight: 15, color: Colors.textSecondary },
+  selectedLabel: { color: Colors.primaryDark, fontWeight: '700' },
   bellRedBadge: {
     position: 'absolute',
-    top: -3,
-    right: -6,
-    minWidth: 18,
-    height: 18,
+    top: -5,
+    left: 13,
     borderRadius: 9,
-    paddingHorizontal: 4,
-    backgroundColor: '#E41E3F',
-    borderWidth: 1.5,
-    borderColor: Colors.navigationDock,
-    alignItems: 'center',
+    minWidth: 15,
+    minHeight: 15,
+    paddingHorizontal: 3,
+    borderWidth: 1,
+    borderColor: Colors.surface,
+    backgroundColor: Colors.danger,
     justifyContent: 'center',
+    alignItems: 'center',
   },
-  bellRedBadgeText: {
-    color: '#FFFFFF',
-    fontSize: 10,
-    fontWeight: '800',
-    lineHeight: 12,
-    includeFontPadding: false,
-  },
-  tabLabel: {
-    fontSize: 11,
-    marginTop: 2,
-    textAlign: 'center',
-  },
-  tabLabelActive: {
-    color: '#FFFFFF',
-    fontWeight: '600',
-  },
-  tabLabelInactive: {
-    color: '#8E8E93',
-    fontWeight: '500',
-  },
+  badgeText: { color: Colors.textInverse, fontSize: 9, fontWeight: '700', lineHeight: 12 },
 });

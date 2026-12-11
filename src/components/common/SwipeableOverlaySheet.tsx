@@ -557,6 +557,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
   },
   kbBottomWrapper: {
+    flex: 1,
     width: '100%',
     justifyContent: 'flex-end',
   },
@@ -580,8 +581,8 @@ const styles = StyleSheet.create({
     paddingBottom: 8,
   },
   dragHandlePill: {
-    width: 44,
-    height: 5,
+    width: 32,
+    height: 4,
     borderRadius: 999,
   },
 });

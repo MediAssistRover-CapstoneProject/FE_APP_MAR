@@ -8,9 +8,11 @@ import {
   StyleSheet,
   Text,
   TouchableOpacity,
+  useWindowDimensions,
   Vibration,
   View,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { StaffQrMatrix } from './StaffQrMatrix';
 import WebView from 'react-native-webview';
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
@@ -20,10 +22,9 @@ import {
   Check,
   QrCode,
   RefreshCw,
-  Smartphone,
   AlertCircle,
   Clock,
-  ArrowLeft,
+  X,
   ArrowRight,
 } from 'lucide-react-native';
 import { BorderRadius, Colors, Spacing, Typography } from '../../constants/theme';
@@ -43,6 +44,9 @@ interface QRScannerModalProps {
   purpose: AuthVerificationPurpose;
   stepId?: string;
   assignedAccountId?: string;
+  itemName?: string;
+  handoffLocation?: string;
+  robotName?: string;
   jobSnapshot?: JobResponse | null;
   onClose: () => void;
   onQrVerified?: () => void;
@@ -60,6 +64,9 @@ export const QRScannerModal = ({
   purpose,
   stepId,
   assignedAccountId,
+  itemName,
+  handoffLocation,
+  robotName,
   jobSnapshot,
   onClose,
   onQrVerified,
@@ -67,6 +74,9 @@ export const QRScannerModal = ({
   initialTab = 'show_qr',
 }: QRScannerModalProps) => {
   const [activeTab, setActiveTab] = useState<ModalTab>(initialTab);
+  const { width, height } = useWindowDimensions();
+  const displaySize = Math.max(1, Math.min(360, width - 2 * Spacing.lg, Math.round(height * 0.43)));
+  const handoffCaption = [itemName, handoffLocation].filter(Boolean).join(' · ');
 
   // ===== TAB 1: HIỆN MÃ QR TRÊN ĐIỆN THOẠI ĐỂ ROBOT QUÉT =====
   const [qrLoading, setQrLoading] = useState(false);
@@ -97,7 +107,7 @@ export const QRScannerModal = ({
   const tickScaleAnim = useRef(new Animated.Value(0.45)).current;
 
   const isPickupPhase = purpose === 'DELIVERY_SENDER';
-  const phaseLabel = isPickupPhase ? 'Nhận hàng tại Điểm A' : 'Giao hàng tại Điểm B';
+  const phaseLabel = isPickupPhase ? 'Điểm A · Người gửi' : 'Điểm B · Người nhận';
 
   const clearRedirectTimer = useCallback(() => {
     if (redirectTimerRef.current) {
@@ -247,10 +257,7 @@ export const QRScannerModal = ({
       setQrError('');
       setIsWaitingForRobot(false);
       const expiresAtMs = Date.parse(res.expiresAt);
-      if (Number.isFinite(expiresAtMs)) {
-        const diff = Math.max(0, Math.floor((expiresAtMs - Date.now()) / 1000));
-        setSecondsRemaining(diff);
-      }
+      setSecondsRemaining(Number.isFinite(expiresAtMs) ? Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000)) : null);
     } catch (err: any) {
       if (!mounted.current) return;
       const rawMsg = String(err?.message || '');
@@ -312,18 +319,16 @@ export const QRScannerModal = ({
 
   // Bộ đếm ngược thời gian hết hạn của mã QR
   useEffect(() => {
-    if (secondsRemaining === null || secondsRemaining <= 0) return;
+    if (!qrData) return;
+    const expiresAt = Date.parse(qrData.expiresAt);
+    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return;
     const timer = setInterval(() => {
-      setSecondsRemaining((prev) => {
-        if (prev === null || prev <= 1) {
-          clearInterval(timer);
-          return 0;
-        }
-        return prev - 1;
-      });
+      const seconds = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+      setSecondsRemaining(seconds);
+      if (seconds === 0) clearInterval(timer);
     }, 1000);
     return () => clearInterval(timer);
-  }, [secondsRemaining]);
+  }, [qrData]);
 
   // Nếu parent jobSnapshot đã nhận ra bước AUTH_SENDER / AUTH_RECEIVER hoàn tất -> kích hoạt tick xanh + tiếng tin ngay
   useEffect(() => {
@@ -393,8 +398,8 @@ export const QRScannerModal = ({
     ? 'Quét QR nhận hàng thành công!'
     : 'Quét QR giao hàng thành công!';
   const successDesc = isPickupPhase
-    ? 'Ngăn tủ Robot đã mở khóa Servo. Đang chuyển ra chỗ xác nhận bỏ hàng vào thùng và đóng servo...'
-    : 'Ngăn tủ Robot đã mở khóa Servo. Đang chuyển ra chỗ xác nhận giao / lấy hàng và đóng servo...';
+    ? 'Đặt vật phẩm vào ngăn hàng, sau đó xác nhận trên màn hình giao nhận.'
+    : 'Lấy vật phẩm ra khỏi ngăn hàng, sau đó xác nhận trên màn hình giao nhận.';
 
   return (
     <Modal
@@ -402,7 +407,7 @@ export const QRScannerModal = ({
       animationType="slide"
       onRequestClose={isQrVerified ? handleVerifiedRedirect : onClose}
     >
-      <View style={styles.container}>
+      <SafeAreaView style={styles.container} edges={['top', 'right', 'bottom', 'left']}>
         {/* WebView ẩn dự phòng phát tiếng "ting" nếu thiết bị chưa dùng được native audio */}
         {Platform.OS !== 'web' && (
           <View pointerEvents="none" style={styles.hiddenAudioBox}>
@@ -432,27 +437,21 @@ export const QRScannerModal = ({
           </View>
         )}
 
-        {/* Header với nút Quay Lại bên trái (không bị nút bánh răng Expo che) */}
         <View style={styles.header}>
+          <Text accessibilityRole="header" style={styles.title}>{isPickupPhase ? 'Xác thực người gửi' : 'Xác thực người nhận'}</Text>
           <TouchableOpacity
             accessibilityRole="button"
-            accessibilityLabel="Quay lại"
+            accessibilityLabel="Đóng xác thực"
             onPress={isQrVerified ? handleVerifiedRedirect : onClose}
-            style={styles.backButton}
+            style={styles.closeButton}
             activeOpacity={0.7}
           >
-            <ArrowLeft size={20} color={Colors.textPrimary} />
-            <Text style={styles.backButtonText}>Quay lại</Text>
+            <X size={22} color={Colors.textPrimary} />
           </TouchableOpacity>
-
-          <View style={styles.headerText}>
-            <Text style={styles.title}>Xác thực mã QR với Robot</Text>
-            <Text style={styles.subtitle}>{phaseLabel}</Text>
-          </View>
         </View>
 
         {isQrVerified ? (
-          <View style={styles.verifiedScreenWrapper}>
+          <ScrollView contentContainerStyle={styles.verifiedScreenWrapper}>
             <View style={styles.verifiedCard}>
               <Animated.View
                 style={[
@@ -467,7 +466,7 @@ export const QRScannerModal = ({
 
               <View style={styles.verifiedPhasePill}>
                 <Text style={styles.verifiedPhasePillText}>
-                  {isPickupPhase ? 'CHẶNG NHẬN / BỎ HÀNG (ĐIỂM A)' : 'CHẶNG GIAO / LẤY HÀNG (ĐIỂM B)'}
+                  {phaseLabel}
                 </Text>
               </View>
 
@@ -477,64 +476,61 @@ export const QRScannerModal = ({
               <View style={styles.redirectProgressPill}>
                 <ActivityIndicator size="small" color="#15803D" />
                 <Text style={styles.redirectProgressText}>
-                  Đang tự động chuyển tới nút xác nhận & đóng servo...
+                  Đang mở chi tiết giao nhận…
                 </Text>
               </View>
 
               <TouchableOpacity
                 style={styles.verifiedContinueButton}
+                accessibilityRole="button"
                 onPress={handleVerifiedRedirect}
                 activeOpacity={0.85}
               >
                 <Text style={styles.verifiedContinueButtonText}>
-                  Tiếp tục ngay (Xác nhận & Đóng Servo)
+                  Tiếp tục giao nhận
                 </Text>
                 <ArrowRight size={18} color="#FFFFFF" />
               </TouchableOpacity>
             </View>
-          </View>
+          </ScrollView>
         ) : (
           <>
             {/* Thanh chuyển Tab */}
             <View style={styles.tabBar}>
               <TouchableOpacity
                 style={[styles.tabButton, activeTab === 'show_qr' && styles.tabButtonActive]}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: activeTab === 'show_qr' }}
                 onPress={() => setActiveTab('show_qr')}
                 activeOpacity={0.8}
               >
-                <QrCode size={18} color={activeTab === 'show_qr' ? Colors.primary : Colors.textSecondary} />
+                <QrCode size={18} color={activeTab === 'show_qr' ? Colors.textInverse : Colors.textSecondary} />
                 <Text style={[styles.tabButtonText, activeTab === 'show_qr' && styles.tabButtonTextActive]}>
-                  Robot quét mã QR của bạn
+                  Hiện mã QR
                 </Text>
               </TouchableOpacity>
 
               <TouchableOpacity
                 style={[styles.tabButton, activeTab === 'scan_camera' && styles.tabButtonActive]}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: activeTab === 'scan_camera' }}
                 onPress={() => setActiveTab('scan_camera')}
                 activeOpacity={0.8}
               >
-                <ScanLine size={18} color={activeTab === 'scan_camera' ? Colors.primary : Colors.textSecondary} />
+                <ScanLine size={18} color={activeTab === 'scan_camera' ? Colors.textInverse : Colors.textSecondary} />
                 <Text style={[styles.tabButtonText, activeTab === 'scan_camera' && styles.tabButtonTextActive]}>
-                  Quét mã từ robot
+                  Quét mã robot
                 </Text>
               </TouchableOpacity>
             </View>
 
-            <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            <ScrollView contentContainerStyle={[styles.scrollContent, height < 660 && styles.compactScroll]} showsVerticalScrollIndicator={false}>
               {/* ==================================================== */}
               {/* TAB 1: HIỆN MÃ QR TRÊN ĐIỆN THOẠI ĐỂ ROBOT QUÉT (CHÍNH) */}
               {/* ==================================================== */}
               {activeTab === 'show_qr' && (
                 <View style={styles.qrDisplayCard}>
-                  <View style={styles.instructionBanner}>
-                    <Smartphone size={20} color={Colors.primary} />
-                    <View style={styles.flex}>
-                      <Text style={styles.instructionTitle}>Đưa màn hình trước Camera của Robot</Text>
-                      <Text style={styles.instructionDesc}>
-                        Camera của Robot sẽ quét mã QR hiển thị dưới đây để tự động mở khóa Servo ngăn tủ chứa hàng.
-                      </Text>
-                    </View>
-                  </View>
+                  <Text accessibilityRole="header" style={styles.instructionTitle}>Mã QR của bạn</Text>
 
                   {qrLoading ? (
                     <View style={styles.qrLoadingBox}>
@@ -573,33 +569,31 @@ export const QRScannerModal = ({
                   ) : qrData && qrMatrixSize > 0 ? (
                     <View style={styles.qrVisualContainer}>
                       {!!scanFeedback && <Text accessibilityRole="alert" style={styles.error}>{scanFeedback}</Text>}
-                      {/* Khung vẽ ma trận SVG QR chính xác từ Server */}
-                      <View style={styles.svgQrWrapper}>
-                        <StaffQrMatrix rows={qrData.rows} />
-                      </View>
-
-                      {/* Đồng hồ đếm ngược */}
-                      {secondsRemaining !== null && (
-                        <View style={[styles.timerBadge, secondsRemaining === 0 && styles.timerBadgeExpired]}>
-                          {secondsRemaining > 0 ? (
-                            <Text style={styles.timerText}>
-                              Mã có hiệu lực trong: <Text style={styles.timerBold}>{secondsRemaining}s</Text>
-                            </Text>
-                          ) : (
-                            <Text style={styles.timerExpiredText}>Mã QR đã hết hạn</Text>
-                          )}
+                      {secondsRemaining !== 0 ? (
+                        <>
+                          <View accessible accessibilityLabel="Mã QR xác thực giao nhận" style={styles.svgQrWrapper}>
+                            <StaffQrMatrix rows={qrData.rows} size={displaySize} />
+                          </View>
+                          <Text style={styles.scanInstruction}>
+                            {robotName ? `Đưa mã trước camera của ${robotName}.` : 'Đưa mã trước camera robot.'}
+                          </Text>
+                        </>
+                      ) : (
+                        <View accessibilityRole="alert" style={styles.expiredBox}>
+                          <Clock size={28} color={Colors.warning} />
+                          <Text style={styles.scanInstruction}>Mã QR đã hết hạn</Text>
                         </View>
                       )}
-
-                      {/* Nút làm mới mã QR */}
-                      <TouchableOpacity style={styles.refreshButton} onPress={() => fetchStaffPhoneQr(false)} activeOpacity={0.8}>
-                        <RefreshCw size={16} color={Colors.primary} />
-                        <Text style={styles.refreshButtonText}>Làm mới mã QR</Text>
-                      </TouchableOpacity>
-
-                      <Text style={styles.qrNote}>
-                        Sau khi Robot quét thành công, màn hình sẽ báo tick xanh và tự chuyển về chỗ xác nhận đặt/lấy hàng & đóng Servo.
-                      </Text>
+                      {!!handoffCaption && <Text style={styles.handoffCaption}>{handoffCaption}</Text>}
+                      <View style={styles.qrTools}>
+                        {secondsRemaining !== null && secondsRemaining > 0 && (
+                          <Text style={styles.timerText}>Còn {Math.floor(secondsRemaining / 60)}:{String(secondsRemaining % 60).padStart(2, '0')}</Text>
+                        )}
+                        <TouchableOpacity accessibilityRole="button" style={styles.refreshButton} onPress={() => fetchStaffPhoneQr(false)} activeOpacity={0.8}>
+                          <RefreshCw size={15} color={Colors.primary} />
+                          <Text style={styles.refreshButtonText}>Làm mới mã QR</Text>
+                        </TouchableOpacity>
+                      </View>
                     </View>
                   ) : null}
                 </View>
@@ -671,162 +665,49 @@ export const QRScannerModal = ({
             <View style={styles.footer}>
               <TouchableOpacity
                 style={styles.footerBackButton}
+                accessibilityRole="button"
                 onPress={onClose}
                 activeOpacity={0.8}
               >
-                <ArrowLeft size={18} color="#FFFFFF" />
-                <Text style={styles.footerBackButtonText}>QUAY LẠI MÀN HÌNH NHIỆM VỤ</Text>
+                <Text style={styles.footerBackButtonText}>Về chi tiết giao nhận</Text>
               </TouchableOpacity>
             </View>
           </>
         )}
-      </View>
+      </SafeAreaView>
     </Modal>
   );
 };
 
 const styles = StyleSheet.create({
-  container: { flex: 1, padding: Spacing.lg, backgroundColor: Colors.background },
-  header: { flexDirection: 'row', alignItems: 'center', paddingTop: Spacing.md, marginBottom: Spacing.md },
-  headerText: { flex: 1 },
-  title: { ...Typography.h2, fontSize: 18, color: Colors.textPrimary },
-  subtitle: { marginTop: 3, fontSize: 13, color: Colors.textSecondary },
-  close: { padding: Spacing.sm },
-  flex: { flex: 1 },
-  scrollContent: { paddingBottom: 32 },
-
-  // Tab bar
+  container: { flex: 1, backgroundColor: Colors.surface, paddingHorizontal: Spacing.lg },
+  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 64, gap: 12 },
+  title: { flex: 1, ...Typography.h2, fontSize: 22, color: Colors.textPrimary },
+  closeButton: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
+  scrollContent: { flexGrow: 1, justifyContent: 'center', paddingVertical: 20 },
+  compactScroll: { paddingVertical: 6 },
   tabBar: {
-    flexDirection: 'row',
-    backgroundColor: '#F1F5F9',
-    borderRadius: BorderRadius.md,
-    padding: 4,
-    marginBottom: Spacing.md,
-    gap: 6,
+    width: '100%', maxWidth: 450, alignSelf: 'center', flexDirection: 'row',
+    backgroundColor: Colors.surfaceMuted, borderRadius: 14, padding: 4, gap: 4,
   },
   tabButton: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: 10,
-    borderRadius: BorderRadius.sm,
+    flex: 1, minHeight: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+    gap: 6, paddingHorizontal: 4, paddingVertical: 8, borderRadius: 10,
   },
-  tabButtonActive: {
-    backgroundColor: '#FFFFFF',
-    shadowColor: '#000',
-    shadowOpacity: 0.06,
-    shadowRadius: 4,
-    elevation: 2,
-  },
-  tabButtonText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: Colors.textSecondary,
-  },
-  tabButtonTextActive: {
-    color: Colors.primary,
-    fontWeight: '700',
-  },
-
-  // QR Display Tab
-  qrDisplayCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-    padding: Spacing.md,
-    gap: Spacing.md,
-    alignItems: 'center',
-  },
-  instructionBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    padding: 12,
-    borderRadius: BorderRadius.md,
-    backgroundColor: '#E6F4F0',
-    borderWidth: 1,
-    borderColor: '#A7F3D0',
-    width: '100%',
-  },
-  instructionTitle: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#065F46',
-  },
-  instructionDesc: {
-    fontSize: 12,
-    lineHeight: 17,
-    color: '#047857',
-    marginTop: 2,
-  },
-  qrVisualContainer: {
-    alignItems: 'center',
-    gap: 12,
-    width: '100%',
-    paddingVertical: 8,
-  },
-  svgQrWrapper: {
-    padding: 14,
-    backgroundColor: '#FFFFFF',
-    borderRadius: 16,
-    borderWidth: 2,
-    borderColor: Colors.primary,
-    shadowColor: '#000',
-    shadowOpacity: 0.08,
-    shadowRadius: 8,
-    elevation: 4,
-  },
-  timerBadge: {
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-    borderRadius: 20,
-    backgroundColor: '#F0F9FF',
-    borderWidth: 1,
-    borderColor: '#BAE6FD',
-  },
-  timerBadgeExpired: {
-    backgroundColor: '#FEF2F2',
-    borderColor: '#FECACA',
-  },
-  timerText: {
-    fontSize: 13,
-    color: '#0369A1',
-  },
-  timerBold: {
-    fontWeight: '800',
-    color: Colors.primary,
-  },
-  timerExpiredText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#DC2626',
-  },
-  refreshButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: BorderRadius.md,
-    backgroundColor: '#F0F9FF',
-    borderWidth: 1,
-    borderColor: Colors.primary,
-  },
-  refreshButtonText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: Colors.primary,
-  },
-  qrNote: {
-    fontSize: 12,
-    color: Colors.textMuted,
-    textAlign: 'center',
-    lineHeight: 18,
-    paddingHorizontal: 12,
-  },
+  tabButtonActive: { backgroundColor: Colors.primary },
+  tabButtonText: { fontSize: 14, fontWeight: '600', color: Colors.textSecondary, flexShrink: 1 },
+  tabButtonTextActive: { color: Colors.textInverse, fontWeight: '700' },
+  qrDisplayCard: { alignItems: 'center', gap: 18, width: '100%', maxWidth: 500, alignSelf: 'center' },
+  instructionTitle: { ...Typography.h2, fontSize: 26, color: Colors.textPrimary, textAlign: 'center' },
+  qrVisualContainer: { alignItems: 'center', width: '100%' },
+  svgQrWrapper: { backgroundColor: '#FFFFFF' },
+  scanInstruction: { ...Typography.body, fontSize: 17, fontWeight: '600', textAlign: 'center', color: Colors.textPrimary, marginTop: 12 },
+  handoffCaption: { ...Typography.body, color: Colors.textSecondary, textAlign: 'center', marginTop: 6 },
+  expiredBox: { alignItems: 'center', padding: 24, borderRadius: 16, backgroundColor: Colors.warningSurface },
+  qrTools: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: 16, marginTop: 10 },
+  timerText: { fontSize: 13, color: Colors.textSecondary, fontVariant: ['tabular-nums'] },
+  refreshButton: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, minHeight: 44, paddingHorizontal: 4 },
+  refreshButtonText: { fontSize: 13, fontWeight: '600', color: Colors.primary },
   qrLoadingBox: {
     paddingVertical: 48,
     alignItems: 'center',
@@ -930,45 +811,12 @@ const styles = StyleSheet.create({
   buttonText: { color: '#FFFFFF', fontWeight: '700' },
   error: { color: '#B91C1C', textAlign: 'center' },
 
-  // Nút Quay Lại & Header
-  backButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingVertical: 8,
-    paddingHorizontal: 10,
-    backgroundColor: '#F1F5F9',
-    borderRadius: BorderRadius.md,
-    marginRight: 10,
-  },
-  backButtonText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: Colors.textPrimary,
-  },
-
-  // Footer Quay lại đáy màn hình
-  footer: {
-    paddingTop: 10,
-    borderTopWidth: 1,
-    borderTopColor: '#E2E8F0',
-    backgroundColor: Colors.background,
-  },
+  footer: { paddingVertical: 12, backgroundColor: Colors.surface },
   footerBackButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    backgroundColor: '#334155',
-    paddingVertical: 14,
-    borderRadius: BorderRadius.md,
+    width: '100%', maxWidth: 450, alignSelf: 'center', minHeight: 48, alignItems: 'center', justifyContent: 'center',
+    borderWidth: 1, borderColor: Colors.inputBorder, borderRadius: BorderRadius.md, paddingVertical: 12,
   },
-  footerBackButtonText: {
-    color: '#FFFFFF',
-    fontWeight: '800',
-    fontSize: 14,
-    letterSpacing: 0.5,
-  },
+  footerBackButtonText: { color: Colors.primaryDark, fontWeight: '700', fontSize: 15 },
   hiddenAudioBox: {
     position: 'absolute',
     width: 2,
@@ -983,10 +831,11 @@ const styles = StyleSheet.create({
     backgroundColor: 'transparent',
   },
   verifiedScreenWrapper: {
-    flex: 1,
+    flexGrow: 1,
     justifyContent: 'center',
     alignItems: 'center',
     paddingHorizontal: Spacing.md,
+    paddingVertical: Spacing.md,
   },
   verifiedCard: {
     width: '100%',

@@ -1,36 +1,13 @@
 import React, { useState } from 'react';
-import {
-  View,
-  Text,
-  StyleSheet,
-  TextInput,
-  TouchableOpacity,
-  ScrollView,
-  KeyboardAvoidingView,
-  Platform,
-  ActivityIndicator,
-} from 'react-native';
-import { Alert } from '../../components/common/AppAlert';
+import { StyleSheet, Text, View } from 'react-native';
 import { useNavigation, useRoute, RouteProp } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import { AlertCircle, ArrowLeft, Check, Circle, LogOut, UserRound } from 'lucide-react-native';
+import { Alert } from '../../components/common/AppAlert';
 import { RootStackParamList } from '../../types/navigation';
-import { Colors, Spacing, BorderRadius, Typography, Shadows } from '../../constants/theme';
-import {
-  ShieldAlert,
-  ShieldCheck,
-  Lock,
-  Eye,
-  EyeOff,
-  Check,
-  X,
-  AlertCircle,
-  ArrowRight,
-  LogOut,
-  User,
-  KeyRound,
-  BadgeCheck,
-} from 'lucide-react-native';
+import { Colors } from '../../constants/theme';
 import { useAuthStore } from '../../store/useAuthStore';
+import { authStyles, AuthAction, AuthField, StaffAuthLayout } from './StaffAuthLayout';
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList, 'FirstLoginPasswordChange'>;
 type ScreenRouteProp = RouteProp<RootStackParamList, 'FirstLoginPasswordChange'>;
@@ -39,6 +16,7 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
   const navigation = useNavigation<NavigationProp>();
   const route = useRoute<ScreenRouteProp>();
 
+  const [isActivation] = useState(() => useAuthStore.getState().mustChangePassword);
   const initialUsername = route.params?.username || '';
   const { changePassword, login, logout, isLoading, error: storeError, clearError } = useAuthStore();
 
@@ -46,10 +24,6 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-
-  const [showCurrentPassword, setShowCurrentPassword] = useState(false);
-  const [showNewPassword, setShowNewPassword] = useState(false);
-  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   const [errorMessage, setErrorMessage] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -105,7 +79,7 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
       return;
     }
     if (!currentPassword) {
-      setErrorMessage('Vui lòng nhập mật khẩu tạm thời hiện tại.');
+      setErrorMessage('Vui lòng nhập mật khẩu hiện tại.');
       return;
     }
     if (!hasMinLength) {
@@ -113,7 +87,7 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
       return;
     }
     if (!isDifferentFromCurrent) {
-      setErrorMessage('Mật khẩu mới phải khác với mật khẩu tạm thời ban đầu.');
+      setErrorMessage('Mật khẩu mới phải khác mật khẩu hiện tại.');
       return;
     }
     if (!isMatchingConfirm) {
@@ -126,7 +100,7 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
       if (!useAuthStore.getState().mustChangePassword || initialUsername !== cleanUsername) {
         const loggedIn = await login(cleanUsername, currentPassword);
         if (!loggedIn) {
-          setErrorMessage(useAuthStore.getState().error || 'Hãy kiểm tra tài khoản và mật khẩu tạm thời.');
+          setErrorMessage(useAuthStore.getState().error || 'Hãy kiểm tra tài khoản và mật khẩu hiện tại.');
           return;
         }
       }
@@ -142,8 +116,8 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
       const reLoggedIn = await login(cleanUsername, newPassword);
       if (reLoggedIn) {
         Alert.alert(
-          'Kích hoạt tài khoản thành công',
-          'Bạn có thể bắt đầu ca trực bằng mật khẩu mới.',
+          isActivation ? 'Kích hoạt tài khoản thành công' : 'Đã đổi mật khẩu',
+          isActivation ? 'Bạn có thể bắt đầu ca trực bằng mật khẩu mới.' : 'Mật khẩu đăng nhập của bạn đã được cập nhật.',
           [
             {
               text: 'Bắt đầu sử dụng',
@@ -177,485 +151,74 @@ export const FirstLoginPasswordChangeScreen: React.FC = () => {
     }
   };
 
+  const busy = isSubmitting || isLoading;
+  const canSubmit = hasUsername && !!currentPassword && hasMinLength && isDifferentFromCurrent && isMatchingConfirm;
+  const onBack = () => {
+    if (busy) return;
+    if (isActivation) void handleLogout();
+    else if (navigation.canGoBack()) navigation.goBack();
+    else navigation.replace('MainTabs', { screen: 'Home' });
+  };
+  const criteria = [
+    { label: 'Ít nhất 8 ký tự', met: hasMinLength },
+    { label: 'Khác mật khẩu hiện tại', met: isDifferentFromCurrent },
+    { label: 'Hai lần nhập mật khẩu mới khớp nhau', met: isMatchingConfirm },
+  ];
+
   return (
-    <KeyboardAvoidingView
-      style={styles.container}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-    >
-      <ScrollView
-        contentContainerStyle={styles.scrollContent}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
-      >
-        {/* Header màn hình */}
-        <View style={styles.headerBox}>
-          <View style={styles.iconCircle}>
-            <ShieldCheck size={36} color="#FFFFFF" strokeWidth={2.2} />
-          </View>
-          <Text style={styles.title}>Kích hoạt & Đổi mật khẩu</Text>
-          <Text style={styles.subtitle}>
-            Dùng mật khẩu tạm thời do quản trị viên cấp để đặt mật khẩu mới.
-          </Text>
+    <StaffAuthLayout onBack={onBack} title={isActivation ? 'Kích hoạt tài khoản' : 'Đổi mật khẩu'}
+      description={isActivation ? 'Đặt mật khẩu mới để vào ca trực.' : 'Cập nhật mật khẩu đăng nhập của bạn.'}>
+      {(errorMessage || storeError) ? (
+        <View style={authStyles.error} accessibilityLiveRegion="polite">
+          <AlertCircle size={17} color={Colors.danger} />
+          <Text style={authStyles.errorText}>{errorMessage || storeError}</Text>
         </View>
-
-        {/* Hộp thông báo lỗi nếu có */}
-        {(errorMessage || storeError) ? (
-          <View style={styles.errorBox}>
-            <AlertCircle size={18} color="#DC2626" />
-            <Text style={styles.errorText}>{errorMessage || storeError}</Text>
-          </View>
-        ) : null}
-
-        {/* Form nhập liệu */}
-        <View style={styles.formCard}>
-          {/* 2. TÊN TÀI KHOẢN (USERNAME) */}
-          <Text style={[styles.label, { marginTop: 14 }]}>
-            Tên tài khoản
-          </Text>
-          <View style={styles.inputWrapper}>
-            <User size={18} color={Colors.textMuted} style={styles.inputIcon} />
-            <TextInput
-              style={styles.input}
-              value={accountUsername}
-              onChangeText={setAccountUsername}
-              placeholder="Nhập tên tài khoản"
-              placeholderTextColor={Colors.textMuted}
-              autoCapitalize="none"
-            />
-          </View>
-
-          {/* 3. MẬT KHẨU TẠM THỜI HIỆN TẠI */}
-          <Text style={[styles.label, { marginTop: 14 }]}>
-            Mật khẩu tạm thời hiện tại <Text style={styles.requiredMark}>*</Text>
-          </Text>
-          <View style={styles.inputWrapper}>
-            <KeyRound size={18} color={Colors.textMuted} style={styles.inputIcon} />
-            <TextInput
-              style={styles.input}
-              value={currentPassword}
-              onChangeText={setCurrentPassword}
-              secureTextEntry={!showCurrentPassword}
-              placeholder="Nhập mật khẩu tạm thời ban đầu"
-              placeholderTextColor={Colors.textMuted}
-              autoCapitalize="none"
-            />
-            <TouchableOpacity
-              onPress={() => setShowCurrentPassword(!showCurrentPassword)}
-              style={styles.eyeBtn}
-            >
-              {showCurrentPassword ? (
-                <EyeOff size={18} color={Colors.textSecondary} />
-              ) : (
-                <Eye size={18} color={Colors.textSecondary} />
-              )}
-            </TouchableOpacity>
-          </View>
-
-          {/* 4. MẬT KHẨU MỚI */}
-          <Text style={[styles.label, { marginTop: 14 }]}>
-            Mật khẩu mới <Text style={styles.requiredMark}>*</Text>
-          </Text>
-          <View style={styles.inputWrapper}>
-            <Lock size={18} color={Colors.textMuted} style={styles.inputIcon} />
-            <TextInput
-              style={styles.input}
-              value={newPassword}
-              onChangeText={setNewPassword}
-              secureTextEntry={!showNewPassword}
-              placeholder="Tối thiểu 8 ký tự"
-              placeholderTextColor={Colors.textMuted}
-              autoCapitalize="none"
-            />
-            <TouchableOpacity
-              onPress={() => setShowNewPassword(!showNewPassword)}
-              style={styles.eyeBtn}
-            >
-              {showNewPassword ? (
-                <EyeOff size={18} color={Colors.textSecondary} />
-              ) : (
-                <Eye size={18} color={Colors.textSecondary} />
-              )}
-            </TouchableOpacity>
-          </View>
-
-          {/* Thanh hiển thị độ mạnh mật khẩu */}
-          {newPassword.length > 0 && (
-            <View style={styles.strengthContainer}>
-              <View style={styles.strengthBars}>
-                {[1, 2, 3, 4].map((level) => (
-                  <View
-                    key={level}
-                    style={[
-                      styles.strengthBar,
-                      {
-                        backgroundColor:
-                          strength.score >= level ? strength.color : '#E2E8F0',
-                      },
-                    ]}
-                  />
-                ))}
-              </View>
-              <Text style={[styles.strengthText, { color: strength.color }]}>
-                {strength.text}
-              </Text>
+      ) : null}
+      <View style={authStyles.panel}>
+        <AuthField label="Tên tài khoản" value={accountUsername} onChangeText={setAccountUsername}
+          icon={UserRound} autoComplete="username" placeholder="Nhập tên tài khoản" />
+        <AuthField label={isActivation ? 'Mật khẩu tạm thời' : 'Mật khẩu hiện tại'}
+          placeholder={isActivation ? 'Nhập mật khẩu tạm thời' : 'Nhập mật khẩu hiện tại'}
+          value={currentPassword} onChangeText={setCurrentPassword} password autoComplete="current-password" />
+        <AuthField label="Mật khẩu mới" placeholder="Ít nhất 8 ký tự" value={newPassword}
+          onChangeText={setNewPassword} password autoComplete="new-password" />
+        {!!newPassword && (
+          <View style={styles.strength}>
+            <View style={styles.bars}>
+              {[1, 2, 3, 4].map((level) => (
+                <View key={level} style={[styles.bar, level <= strength.score && { backgroundColor: strength.color }]} />
+              ))}
             </View>
-          )}
-
-          {/* 5. NHẬP LẠI MẬT KHẨU MỚI */}
-          <Text style={[styles.label, { marginTop: 14 }]}>
-            Nhập lại mật khẩu mới <Text style={styles.requiredMark}>*</Text>
-          </Text>
-          <View style={styles.inputWrapper}>
-            <Lock size={18} color={Colors.textMuted} style={styles.inputIcon} />
-            <TextInput
-              style={styles.input}
-              value={confirmPassword}
-              onChangeText={setConfirmPassword}
-              secureTextEntry={!showConfirmPassword}
-              placeholder="Nhập lại mật khẩu mới vừa tạo"
-              placeholderTextColor={Colors.textMuted}
-              autoCapitalize="none"
-            />
-            <TouchableOpacity
-              onPress={() => setShowConfirmPassword(!showConfirmPassword)}
-              style={styles.eyeBtn}
-            >
-              {showConfirmPassword ? (
-                <EyeOff size={18} color={Colors.textSecondary} />
-              ) : (
-                <Eye size={18} color={Colors.textSecondary} />
-              )}
-            </TouchableOpacity>
+            <Text style={styles.strengthLabel}>{strength.text}</Text>
           </View>
-
-          {/* Danh sách tiêu chuẩn mật khẩu */}
-          <View style={styles.criteriaList}>
-            <View style={styles.criteriaItem}>
-              {hasMinLength ? (
-                <Check size={15} color="#059669" />
-              ) : (
-                <X size={15} color="#94A3B8" />
-              )}
-              <Text style={[styles.criteriaText, hasMinLength && styles.criteriaTextValid]}>
-                Mật khẩu có từ 8 ký tự trở lên
-              </Text>
-            </View>
-
-            <View style={styles.criteriaItem}>
-              {isDifferentFromCurrent ? (
-                <Check size={15} color="#059669" />
-              ) : (
-                <X size={15} color="#94A3B8" />
-              )}
-              <Text style={[styles.criteriaText, isDifferentFromCurrent && styles.criteriaTextValid]}>
-                Khác với mật khẩu tạm thời ban đầu
-              </Text>
-            </View>
-
-            <View style={styles.criteriaItem}>
-              {isMatchingConfirm ? (
-                <Check size={15} color="#059669" />
-              ) : (
-                <X size={15} color="#94A3B8" />
-              )}
-              <Text style={[styles.criteriaText, isMatchingConfirm && styles.criteriaTextValid]}>
-                Hai lần nhập mật khẩu mới phải khớp nhau
-              </Text>
-            </View>
+        )}
+        <AuthField label="Nhập lại mật khẩu mới" placeholder="Nhập lại mật khẩu" value={confirmPassword}
+          onChangeText={setConfirmPassword} password autoComplete="new-password" returnKeyType="done"
+          onSubmitEditing={() => { if (canSubmit && !busy) void handleSubmit(); }} />
+      </View>
+      <View style={styles.criteria}>
+        {criteria.map(({ label, met }) => (
+          <View key={label} style={styles.criterion}>
+            {met ? <Check size={14} color={Colors.success} /> : <Circle size={10} color={Colors.textSecondary} />}
+            <Text style={[styles.criterionLabel, met && styles.valid]}>{label}</Text>
           </View>
-        </View>
-
-        {/* Nút hành động */}
-        <View style={styles.actionSection}>
-          <TouchableOpacity
-            style={[
-              styles.submitBtn,
-              (!hasUsername || !hasMinLength || !isDifferentFromCurrent || !isMatchingConfirm || isSubmitting || isLoading) &&
-                styles.submitBtnDisabled,
-            ]}
-            onPress={handleSubmit}
-            disabled={!hasUsername || !hasMinLength || !isDifferentFromCurrent || !isMatchingConfirm || isSubmitting || isLoading}
-          >
-            {isSubmitting || isLoading ? (
-              <ActivityIndicator size="small" color="#FFFFFF" />
-            ) : (
-              <>
-                <Text style={styles.submitBtnText}>Kích hoạt tài khoản</Text>
-                <ArrowRight size={18} color="#FFFFFF" />
-              </>
-            )}
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.logoutBtn}
-            onPress={handleLogout}
-            disabled={isSubmitting || isLoading}
-          >
-            <LogOut size={16} color="#64748B" />
-            <Text style={styles.logoutBtnText}>Hủy & Đăng xuất</Text>
-          </TouchableOpacity>
-        </View>
-      </ScrollView>
-    </KeyboardAvoidingView>
+        ))}
+      </View>
+      <AuthAction label={isActivation ? 'Kích hoạt tài khoản' : 'Đổi mật khẩu'}
+        icon={Check} onPress={handleSubmit} busy={busy} disabled={!canSubmit} />
+      <AuthAction label={isActivation ? 'Hủy và đăng xuất' : 'Quay lại'}
+        icon={isActivation ? LogOut : ArrowLeft} onPress={onBack} disabled={busy} secondary />
+    </StaffAuthLayout>
   );
 };
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: Colors.background,
-  },
-  scrollContent: {
-    padding: 20,
-    paddingTop: 20,
-    paddingBottom: 44,
-    maxWidth: 520,
-    width: '100%',
-    alignSelf: 'center',
-  },
-  topNotice: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: Colors.warningSurface,
-    borderWidth: 1,
-    borderColor: '#FDE68A',
-    borderRadius: 14,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    marginBottom: 16,
-  },
-  topNoticeText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: Colors.warningText,
-    letterSpacing: 0.3,
-    flex: 1,
-  },
-  headerBox: {
-    alignItems: 'center',
-    marginBottom: 20,
-  },
-  iconCircle: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    backgroundColor: Colors.actionSurface,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 12,
-    ...Shadows.hero,
-  },
-  title: {
-    fontSize: 22,
-    fontWeight: '700',
-    color: Colors.textPrimary,
-    textAlign: 'center',
-    marginBottom: 6,
-    letterSpacing: -0.3,
-  },
-  subtitle: {
-    fontSize: 13,
-    lineHeight: 19,
-    color: Colors.textSecondary,
-    textAlign: 'center',
-  },
-  accountCard: {
-    backgroundColor: Colors.surface,
-    borderRadius: 18,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    padding: 16,
-    marginBottom: 14,
-    ...Shadows.card,
-  },
-  accountRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-  },
-  accountAvatar: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: Colors.surfaceMuted,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  accountLabel: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: Colors.textMuted,
-    letterSpacing: 0.6,
-  },
-  accountUsername: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: Colors.textPrimary,
-    marginTop: 2,
-  },
-  accountSubUsername: {
-    fontSize: 12,
-    color: Colors.textSecondary,
-    marginTop: 2,
-  },
-  statusBadge: {
-    backgroundColor: Colors.warningSurface,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 10,
-  },
-  statusBadgeActive: {
-    backgroundColor: Colors.successSurface,
-  },
-  statusBadgeText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: Colors.warningText,
-  },
-  statusBadgeTextActive: {
-    color: Colors.successText,
-  },
-  errorBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: Colors.dangerSurface,
-    borderWidth: 1,
-    borderColor: '#FECACA',
-    borderRadius: 14,
-    padding: 12,
-    marginBottom: 14,
-  },
-  errorText: {
-    flex: 1,
-    fontSize: 12,
-    color: Colors.danger,
-    fontWeight: '600',
-    lineHeight: 18,
-  },
-  formCard: {
-    backgroundColor: Colors.surface,
-    borderRadius: 20,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    padding: 20,
-    marginBottom: 20,
-    ...Shadows.card,
-  },
-  label: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: Colors.textPrimary,
-    marginBottom: 6,
-  },
-  requiredMark: {
-    color: Colors.danger,
-  },
-  inputWrapper: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    borderWidth: 1,
-    borderColor: Colors.border,
-    borderRadius: 14,
-    backgroundColor: '#FFFFFF',
-    paddingHorizontal: 14,
-    height: 50,
-  },
-  inputWrapperHighlight: {
-    borderColor: Colors.hero,
-  },
-  inputIcon: {
-    marginRight: 8,
-  },
-  input: {
-    flex: 1,
-    height: '100%',
-    fontSize: 14,
-    color: Colors.textPrimary,
-  },
-  inputHelperText: {
-    fontSize: 11,
-    color: Colors.textMuted,
-    marginTop: 4,
-  },
-  eyeBtn: {
-    padding: 8,
-  },
-  strengthContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    marginTop: 8,
-  },
-  strengthBars: {
-    flex: 1,
-    flexDirection: 'row',
-    gap: 4,
-  },
-  strengthBar: {
-    flex: 1,
-    height: 4,
-    borderRadius: 2,
-  },
-  strengthText: {
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  criteriaList: {
-    marginTop: 18,
-    paddingTop: 14,
-    borderTopWidth: 1,
-    borderTopColor: Colors.border,
-    gap: 8,
-  },
-  criteriaItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  criteriaText: {
-    fontSize: 12,
-    color: Colors.textMuted,
-  },
-  criteriaTextValid: {
-    color: Colors.successText,
-    fontWeight: '600',
-  },
-  actionSection: {
-    gap: 12,
-  },
-  submitBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    backgroundColor: Colors.actionSurface,
-    height: 52,
-    borderRadius: 16,
-    ...Shadows.button,
-  },
-  submitBtnDisabled: {
-    backgroundColor: '#A1A1AA',
-    opacity: 0.6,
-  },
-  submitBtnText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  logoutBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    height: 46,
-  },
-  logoutBtnText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: Colors.textSecondary,
-  },
+  strength: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: -4 },
+  bars: { flex: 1, flexDirection: 'row', gap: 4 },
+  bar: { flex: 1, height: 4, borderRadius: 2, backgroundColor: Colors.border },
+  strengthLabel: { fontSize: 11, color: Colors.textSecondary, fontWeight: '600' },
+  criteria: { padding: 12, gap: 5, borderRadius: 10, backgroundColor: Colors.primaryLight },
+  criterion: { alignItems: 'center', flexDirection: 'row', gap: 7 },
+  criterionLabel: { flex: 1, color: Colors.textSecondary, fontSize: 12, lineHeight: 17 },
+  valid: { color: Colors.successText },
 });

@@ -97,7 +97,7 @@ export function AppAlertHost() {
 }
 
 const styles = StyleSheet.create({
-  backdrop: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(0, 0, 0, 0.24)', padding: 24 },
+  backdrop: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(16, 39, 53, 0.38)', padding: 24 },
   card: {
     width: '100%',
     maxWidth: 320,
@@ -112,11 +112,11 @@ const styles = StyleSheet.create({
   title: { color: Colors.textPrimary, fontSize: 18, fontWeight: '700', textAlign: 'center' },
   message: { color: Colors.textPrimary, fontSize: 15, lineHeight: 21, textAlign: 'center' },
   buttonRow: { flexDirection: 'row' },
-  button: { minHeight: 48, justifyContent: 'center', alignItems: 'center', padding: 10, borderTopWidth: 1, borderColor: '#D5DAE0' },
+  button: { minHeight: 48, justifyContent: 'center', alignItems: 'center', padding: 10, borderTopWidth: 1, borderColor: Colors.border },
   buttonInRow: { flex: 1 },
   buttonDivider: { borderLeftWidth: 1 },
-  buttonText: { color: '#005FC9', fontSize: 16, textAlign: 'center' },
+  buttonText: { color: Colors.primary, fontSize: 16, textAlign: 'center' },
   cancelText: { fontWeight: '600' },
-  destructiveText: { color: '#B52222' },
-  buttonPressed: { backgroundColor: '#EEF2F6' },
+  destructiveText: { color: Colors.danger },
+  buttonPressed: { backgroundColor: Colors.surfaceMuted },
 });

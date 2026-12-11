@@ -1,18 +1,12 @@
-/**
- * MobileBottomSheet.tsx
- * Container Bottom Sheet chuẩn phong cách Mobile:
- * - Trượt từ đáy màn hình lên, bo tròn góc trên 24dp.
- * - Hỗ trợ dùng tay kéo xuống để đóng (swipe-to-dismiss) hoặc chạm ra vùng tối bên ngoài để đóng.
- * - Header gồm thanh nắm kéo, tiêu đề (font 18/26), phụ đề và nút đóng (touch target 48dp).
- */
 import React from 'react';
 import {
   View,
   Text,
   TouchableOpacity,
   StyleSheet,
-  Platform,
+  type ViewStyle,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { X } from 'lucide-react-native';
 import { Colors, BorderRadius, Shadows } from '../../constants/theme';
 import {
@@ -28,7 +22,7 @@ export interface MobileBottomSheetProps {
   children:
     | React.ReactNode
     | ((helpers: SwipeableSheetRenderHelpers) => React.ReactNode);
-  maxHeight?: string | number;
+  maxHeight?: ViewStyle['maxHeight'];
   dismissEnabled?: boolean;
 }
 
@@ -41,17 +35,18 @@ export const MobileBottomSheet: React.FC<MobileBottomSheetProps> = ({
   maxHeight = '88%',
   dismissEnabled = true,
 }) => {
+  const insets = useSafeAreaInsets();
   return (
     <SwipeableOverlaySheet
       visible={visible}
       onClose={onClose}
       dismissEnabled={dismissEnabled}
       variant="bottom"
-      backdropColor="rgba(0, 0, 0, 0.45)"
+      backdropColor="rgba(16, 39, 53, 0.38)"
       showHandle
-      handleColor="#D4D4D8"
+      handleColor="#B7CBD5"
       keyboardAvoiding
-      sheetStyle={[styles.sheetContainer, { maxHeight: maxHeight as any }]}
+      sheetStyle={[styles.sheetContainer, { maxHeight, paddingBottom: Math.max(16, insets.bottom) }]}
     >
       {(helpers) => (
         <>
@@ -85,11 +80,10 @@ export const MobileBottomSheet: React.FC<MobileBottomSheetProps> = ({
 
 const styles = StyleSheet.create({
   sheetContainer: {
-    backgroundColor: '#FFFFFF',
-    borderTopLeftRadius: BorderRadius.hero, // 24dp
-    borderTopRightRadius: BorderRadius.hero, // 24dp
-    paddingBottom: Platform.OS === 'ios' ? 34 : 20,
-    paddingHorizontal: 20,
+    backgroundColor: Colors.surface,
+    borderTopLeftRadius: BorderRadius.hero,
+    borderTopRightRadius: BorderRadius.hero,
+    paddingHorizontal: 16,
     ...Shadows.floating,
   },
   header: {
@@ -99,14 +93,14 @@ const styles = StyleSheet.create({
     paddingTop: 2,
     paddingBottom: 12,
     borderBottomWidth: 1,
-    borderBottomColor: '#F4F4F5',
+    borderBottomColor: Colors.border,
   },
   titleCol: {
     flex: 1,
     paddingRight: 12,
   },
   title: {
-    fontSize: 18,
+    fontSize: 20,
     lineHeight: 26,
     fontWeight: '700',
     color: Colors.textPrimary,
@@ -114,18 +108,20 @@ const styles = StyleSheet.create({
   subtitle: {
     fontSize: 13,
     lineHeight: 18,
-    color: '#71717A',
+    color: Colors.textMuted,
     marginTop: 2,
   },
   closeBtn: {
     width: 48,
     height: 48,
-    borderRadius: 24,
-    backgroundColor: '#F4F4F5',
+    borderRadius: 12,
+    backgroundColor: Colors.surfaceMuted,
     alignItems: 'center',
     justifyContent: 'center',
   },
   body: {
+    flexShrink: 1,
+    minHeight: 0,
     marginTop: 12,
   },
 });

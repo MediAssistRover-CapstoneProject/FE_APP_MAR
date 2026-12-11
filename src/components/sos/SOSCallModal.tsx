@@ -6,14 +6,13 @@ import {
   TouchableOpacity,
   Modal,
   Animated,
-  Dimensions,
+  ScrollView,
+  ActivityIndicator,
 } from 'react-native';
 import { Phone, PhoneOff, MapPin, Siren } from 'lucide-react-native';
-import { ActivityIndicator } from 'react-native';
-import { Colors, Spacing, BorderRadius } from '../../constants/theme';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { Colors } from '../../constants/theme';
 import { alertApi } from '../../api/modules/alert.api';
-
-const { width: SCREEN_W } = Dimensions.get('window');
 
 interface SOSCallModalProps {
   visible: boolean;
@@ -64,8 +63,9 @@ export const SOSCallModal: React.FC<SOSCallModalProps> = ({
   }, [visible]);
 
   return (
-    <Modal visible={visible} animationType="fade" transparent={false}>
-      <View style={styles.container}>
+    <Modal visible={visible} animationType="fade" transparent={false} onRequestClose={() => { if (!isAccepting) onDecline(); }}>
+      <SafeAreaView style={styles.container}>
+        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.body}>
         {/* Vòng tròn hiệu ứng sóng âm SOS */}
         <View style={styles.pulseArea}>
           <Animated.View
@@ -81,8 +81,7 @@ export const SOSCallModal: React.FC<SOSCallModalProps> = ({
             ]}
           />
           <View style={styles.pulseCircleCenter}>
-            <Siren size={44} color="#EF4444" strokeWidth={2.2} />
-            <Text style={styles.sosTextInCircle}>SOS</Text>
+            <Siren size={40} color={Colors.danger} strokeWidth={1.8} />
           </View>
         </View>
 
@@ -96,34 +95,31 @@ export const SOSCallModal: React.FC<SOSCallModalProps> = ({
         {/* Thẻ vị trí */}
         <View style={styles.locationCard}>
           <View style={styles.locationHeaderRow}>
-            <View style={styles.redDot} />
-            <Text style={styles.locationHeaderText}>VỊ TRÍ ROBOT ĐÃ GHI NHẬN</Text>
+            <MapPin size={17} color={Colors.danger} />
+            <Text style={styles.locationHeaderText}>Vị trí đã ghi nhận</Text>
           </View>
           <View style={styles.locationBody}>
-            <MapPin size={18} color="#EF4444" style={{ marginTop: 2 }} />
             <View style={styles.locationInfo}>
               <Text style={styles.locationZone}>{location}</Text>
-              <Text style={styles.locationNote}>Tọa độ đang được chia sẻ real-time</Text>
             </View>
           </View>
         </View>
 
-        {/* Nút nghe máy / từ chối */}
+        </ScrollView>
         <View style={styles.actionRow}>
-          <View style={styles.actionItem}>
             <TouchableOpacity
+              accessibilityRole="button"
               style={styles.declineBtn}
               onPress={onDecline}
               activeOpacity={0.8}
               disabled={isAccepting}
             >
-              <PhoneOff size={28} color="#EF4444" strokeWidth={2.5} />
+              <PhoneOff size={19} color={Colors.danger} />
+              <Text style={styles.declineText}>Từ chối</Text>
             </TouchableOpacity>
-            <Text style={styles.declineText}>Từ chối</Text>
-          </View>
 
-          <View style={styles.actionItem}>
             <TouchableOpacity
+              accessibilityRole="button"
               style={styles.acceptBtn}
               onPress={async () => {
                 if (alertId) {
@@ -144,185 +140,42 @@ export const SOSCallModal: React.FC<SOSCallModalProps> = ({
               {isAccepting ? (
                 <ActivityIndicator size="small" color="#FFFFFF" />
               ) : (
-                <Phone size={28} color="#FFFFFF" strokeWidth={2.5} />
+                <Phone size={19} color="#FFFFFF" />
               )}
+              <Text style={styles.acceptText}>{isAccepting ? 'Đang kết nối…' : 'Nghe máy'}</Text>
             </TouchableOpacity>
-            <Text style={styles.acceptText}>{isAccepting ? 'Đang kết nối...' : 'Nghe máy'}</Text>
-          </View>
         </View>
-      </View>
+      </SafeAreaView>
     </Modal>
   );
 };
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#E6F4FE',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: Spacing.xl,
-  },
-  pulseArea: {
-    width: 200,
-    height: 200,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 24,
-    position: 'relative',
-  },
-  pulseCircleOuter: {
-    position: 'absolute',
-    width: 190,
-    height: 190,
-    borderRadius: 95,
-    backgroundColor: 'rgba(239, 68, 68, 0.08)',
-  },
-  pulseCircleMid: {
-    position: 'absolute',
-    width: 140,
-    height: 140,
-    borderRadius: 70,
-    backgroundColor: 'rgba(239, 68, 68, 0.15)',
-  },
-  pulseCircleCenter: {
-    width: 96,
-    height: 96,
-    borderRadius: 48,
-    backgroundColor: '#FEE2E2',
-    borderWidth: 2,
-    borderColor: '#FCA5A5',
-    alignItems: 'center',
-    justifyContent: 'center',
-    shadowColor: '#EF4444',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.25,
-    shadowRadius: 10,
-    elevation: 6,
-  },
-  sosTextInCircle: {
-    fontSize: 10,
-    fontWeight: '800',
-    color: '#EF4444',
-    letterSpacing: 0.8,
-    marginTop: 2,
-  },
-  titleBox: {
-    alignItems: 'center',
-    marginBottom: 28,
-  },
-  callTitle: {
-    fontSize: 26,
-    fontWeight: '800',
-    color: '#0A2540',
-    marginBottom: 6,
-  },
-  callSubtitle: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: '#0284C7',
-    marginBottom: 4,
-  },
-  robotIdText: {
-    fontSize: 12,
-    color: '#64748B',
-  },
-  locationCard: {
-    width: '100%',
-    backgroundColor: '#FFFFFF',
-    borderRadius: BorderRadius.lg,
-    padding: Spacing.md,
-    marginBottom: 44,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-    shadowColor: '#0284C7',
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.06,
-    shadowRadius: 12,
-    elevation: 3,
-  },
-  locationHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    marginBottom: 8,
-  },
-  redDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: '#EF4444',
-  },
-  locationHeaderText: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: '#EF4444',
-    letterSpacing: 0.8,
-  },
-  locationBody: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 10,
-  },
-  locationInfo: {
-    flex: 1,
-  },
-  locationZone: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: '#0A2540',
-  },
-  locationNote: {
-    fontSize: 12,
-    color: '#64748B',
-    marginTop: 2,
-  },
-  actionRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-around',
-    width: '100%',
-    paddingHorizontal: 20,
-  },
-  actionItem: {
-    alignItems: 'center',
-    gap: 10,
-  },
+  container: { flex: 1, backgroundColor: '#FFF2F4' },
+  body: { alignItems: 'center', paddingHorizontal: 20, paddingTop: 48, paddingBottom: 22, gap: 20 },
+  pulseArea: { width: 144, height: 144, alignItems: 'center', justifyContent: 'center' },
+  pulseCircleOuter: { position: 'absolute', width: 100, height: 100, borderRadius: 50, backgroundColor: '#FCE5EB' },
+  pulseCircleMid: { position: 'absolute', width: 90, height: 90, borderRadius: 45, backgroundColor: '#F9D5DF' },
+  pulseCircleCenter: { width: 76, height: 76, borderRadius: 38, backgroundColor: '#F9D5DF', alignItems: 'center', justifyContent: 'center' },
+  titleBox: { alignItems: 'center', gap: 5 },
+  callTitle: { fontSize: 27, letterSpacing: -0.6, fontWeight: '700', color: Colors.textPrimary, textAlign: 'center' },
+  callSubtitle: { fontSize: 15, color: Colors.textSecondary, textAlign: 'center' },
+  robotIdText: { fontSize: 13, color: Colors.textSecondary, textAlign: 'center' },
+  locationCard: { width: '100%', padding: 14, borderWidth: 1, borderColor: '#EBCFD7', borderRadius: 14, backgroundColor: Colors.surface },
+  locationHeaderRow: { flexDirection: 'row', alignItems: 'center', gap: 7, marginBottom: 6 },
+  locationHeaderText: { color: Colors.textSecondary, fontSize: 12 },
+  locationBody: { paddingLeft: 24 },
+  locationInfo: { flex: 1 },
+  locationZone: { color: Colors.textPrimary, fontSize: 16, fontWeight: '700' },
+  actionRow: { flexDirection: 'row', paddingHorizontal: 16, paddingVertical: 12, gap: 8, borderTopColor: '#F1D9DF', borderTopWidth: 1 },
   declineBtn: {
-    width: 68,
-    height: 68,
-    borderRadius: 34,
-    backgroundColor: '#FFFFFF',
-    alignItems: 'center',
-    justifyContent: 'center',
-    shadowColor: '#EF4444',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.15,
-    shadowRadius: 10,
-    elevation: 4,
-    borderWidth: 1.5,
-    borderColor: '#FEE2E2',
+    flex: 1, flexDirection: 'row', minHeight: 48, alignItems: 'center', justifyContent: 'center', gap: 7,
+    borderRadius: 10, backgroundColor: Colors.surface, borderWidth: 1, borderColor: '#EBCFD7',
   },
-  declineText: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: '#64748B',
-  },
+  declineText: { color: Colors.danger, fontWeight: '700', fontSize: 14 },
   acceptBtn: {
-    width: 68,
-    height: 68,
-    borderRadius: 34,
-    backgroundColor: '#0284C7',
-    alignItems: 'center',
-    justifyContent: 'center',
-    shadowColor: '#0284C7',
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.35,
-    shadowRadius: 12,
-    elevation: 6,
+    flex: 1, flexDirection: 'row', minHeight: 48, alignItems: 'center', justifyContent: 'center', gap: 7,
+    borderRadius: 10, backgroundColor: Colors.primary,
   },
-  acceptText: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: '#0284C7',
-  },
+  acceptText: { color: Colors.surface, fontWeight: '700', fontSize: 14 },
 });

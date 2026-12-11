@@ -9,6 +9,8 @@ import {
   OnDutyStaffResponse,
 } from '../types';
 
+type ShiftAttendance = Pick<ShiftResponse, 'shiftId' | 'checkedInAt' | 'checkedOutAt'>;
+
 export const staffApi = {
   /**
    * 1. Lấy thông tin tài khoản, hồ sơ nhân viên y tế (khoa phòng, chức danh)
@@ -75,16 +77,16 @@ export const staffApi = {
    * 5. Check-in ca trực
    * Endpoint: POST /api/v1/staff/shifts/{shiftId}/check-in
    */
-  async checkIn(shiftId: string): Promise<ShiftResponse> {
-    return apiClient.post<ShiftResponse>(ENDPOINTS.STAFF.SHIFT_CHECK_IN(shiftId), {});
+  async checkIn(shiftId: string): Promise<ShiftAttendance> {
+    return apiClient.post<ShiftAttendance>(ENDPOINTS.STAFF.SHIFT_CHECK_IN(shiftId), {});
   },
 
   /**
    * 6. Check-out ca trực
    * Endpoint: POST /api/v1/staff/shifts/{shiftId}/check-out
    */
-  async checkOut(shiftId: string): Promise<ShiftResponse> {
-    return apiClient.post<ShiftResponse>(ENDPOINTS.STAFF.SHIFT_CHECK_OUT(shiftId), {});
+  async checkOut(shiftId: string): Promise<ShiftAttendance> {
+    return apiClient.post<ShiftAttendance>(ENDPOINTS.STAFF.SHIFT_CHECK_OUT(shiftId), {});
   },
 
   /**

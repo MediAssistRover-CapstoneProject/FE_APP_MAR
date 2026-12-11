@@ -11,6 +11,7 @@ import {
   View,
 } from 'react-native';
 import { Alert } from '../common/AppAlert';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   Bot,
   Camera,
@@ -523,29 +524,22 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={handleModalClose}>
-      <View style={styles.container}>
+      <SafeAreaView style={styles.container}>
         {/* HEADER */}
         <View style={styles.header}>
           <View style={styles.identity}>
-            <Bot size={22} color="#38BDF8" />
+            <Bot size={22} color="#88C8D1" />
             <View style={styles.identityText}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                 {(isWebRtcLive || hasMqttFallbackFrame) && (
                   <Animated.View style={[styles.liveIndicator, { opacity: pulseAnim }]} />
                 )}
                 <Text style={styles.title} numberOfLines={1}>
-                  {userMessage(
-                    robot?.robotName && robot.robotName !== 'string'
-                      ? robot.robotName
-                      : robot?.robotCode,
-                    'Robot AMR'
-                  )}
+                  Camera robot
                 </Text>
               </View>
-              <Text style={styles.subtitle} numberOfLines={1}>
-                {robot
-                  ? 'Theo dõi robot'
-                  : 'Kết nối Camera Robot'}
+              <Text style={styles.subtitle} numberOfLines={2}>
+                {userMessage(robot?.robotName && robot.robotName !== 'string' ? robot.robotName : robot?.robotCode, 'Robot AMR')} · Chế độ chỉ xem
               </Text>
             </View>
           </View>
@@ -597,8 +591,8 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
           <View style={styles.cameraBox}>
             <View style={styles.cameraHeaderRow}>
               <View style={styles.cameraHeaderLeft}>
-                <Video size={16} color="#38BDF8" />
-                <Text style={styles.cameraHeaderTitle}>Camera robot</Text>
+                <Video size={16} color="#88C8D1" />
+                <Text style={styles.cameraHeaderTitle}>Nguồn camera</Text>
               </View>
               <View style={[styles.liveStatusTag, { backgroundColor: effectiveStatusColor }]}>
                 <Text style={styles.liveStatusText}>{effectiveStatusLabel}</Text>
@@ -615,7 +609,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                 onPress={() => setCameraTab('webrtc')}
                 activeOpacity={0.8}
               >
-                <Video size={12} color={cameraTab === 'webrtc' ? '#FFFFFF' : '#94A3B8'} />
+                <Video size={12} color={cameraTab === 'webrtc' ? '#FFFFFF' : '#B4C8D3'} />
                 <Text
                   style={[
                     styles.sourceTabText,
@@ -634,7 +628,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                 onPress={() => setCameraTab('mqtt_preview')}
                 activeOpacity={0.8}
               >
-                <Camera size={12} color={cameraTab === 'mqtt_preview' ? '#FFFFFF' : '#94A3B8'} />
+                <Camera size={12} color={cameraTab === 'mqtt_preview' ? '#FFFFFF' : '#B4C8D3'} />
                 <Text
                   style={[
                     styles.sourceTabText,
@@ -653,7 +647,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                 onPress={() => setCameraTab('pi_lan')}
                 activeOpacity={0.8}
               >
-                <Radio size={12} color={cameraTab === 'pi_lan' ? '#FFFFFF' : '#94A3B8'} />
+                <Radio size={12} color={cameraTab === 'pi_lan' ? '#FFFFFF' : '#B4C8D3'} />
                 <Text
                   style={[
                     styles.sourceTabText,
@@ -690,7 +684,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                   </View>
                 ) : (
                   <View style={styles.connectingOverlay}>
-                    <Camera size={32} color="#38BDF8" />
+                    <Camera size={32} color="#88C8D1" />
                     <Text style={styles.connectingText}>Ảnh quét bản đồ</Text>
                     <Text style={styles.connectingSubText}>{mqttPreviewMessage}</Text>
                   </View>
@@ -742,7 +736,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                   callStatus !== 'ENDED' &&
                   callStatus !== 'ERROR' && (
                     <View style={styles.connectingOverlay}>
-                      <ActivityIndicator size="large" color="#38BDF8" />
+                      <ActivityIndicator size="large" color="#88C8D1" />
                       <Text style={styles.connectingText}>
                         {isNegotiating
                           ? 'Đang mở phiên xem camera robot...'
@@ -770,7 +764,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                         <Text style={styles.retryBtnText}>Kết nối lại</Text>
                       </TouchableOpacity>
                       <TouchableOpacity
-                        style={[styles.retryBtn, { backgroundColor: '#334155' }]}
+                        style={[styles.retryBtn, { backgroundColor: '#385665' }]}
                         onPress={() => setCameraTab('pi_lan')}
                       >
                         <Radio size={14} color="#FFFFFF" />
@@ -785,7 +779,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
             {/* View-Only Status & Reload Row (MONITOR never enables mic or speaker audio) */}
             <View style={styles.audioControlsRow}>
               <View style={[styles.audioBtn, styles.audioBtnNormal]}>
-                <MicOff size={18} color="#94A3B8" />
+                <MicOff size={18} color="#B4C8D3" />
                 <Text style={styles.audioBtnText}>
                   Chỉ xem camera · Không thu/phát âm thanh
                 </Text>
@@ -796,7 +790,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                 onPress={handleReloadCall}
                 accessibilityLabel="Kết nối lại camera"
               >
-                <RefreshCw size={16} color="#38BDF8" />
+                <RefreshCw size={16} color="#88C8D1" />
               </TouchableOpacity>
             </View>
           </View>
@@ -814,16 +808,16 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
             </View>
           )}
         </ScrollView>
-      </View>
+      </SafeAreaView>
     </Modal>
   );
 };
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#0B1120' },
+  container: { flex: 1, backgroundColor: '#132635' },
   header: {
-    backgroundColor: '#0F172A',
-    paddingTop: 54,
+    backgroundColor: '#142837',
+    paddingTop: 12,
     paddingHorizontal: 18,
     paddingBottom: 16,
     flexDirection: 'row',
@@ -831,12 +825,12 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 10,
     borderBottomWidth: 1,
-    borderBottomColor: '#1E293B',
+    borderBottomColor: '#1E394B',
   },
   identity: { flex: 1, flexDirection: 'row', alignItems: 'center' },
   identityText: { flex: 1, marginLeft: 10 },
   title: { color: '#FFFFFF', fontWeight: '800', fontSize: 16 },
-  subtitle: { color: '#94A3B8', fontSize: 11, marginTop: 2 },
+  subtitle: { color: '#B4C8D3', fontSize: 11, marginTop: 2 },
   liveIndicator: {
     width: 8,
     height: 8,
@@ -848,9 +842,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 6,
     paddingHorizontal: 12,
+    minHeight: 44,
     paddingVertical: 7,
     borderRadius: 8,
-    backgroundColor: '#334155',
+    backgroundColor: '#385665',
   },
   headerExitButtonText: {
     color: '#FFFFFF',
@@ -862,24 +857,24 @@ const styles = StyleSheet.create({
   statCard: {
     flex: 1,
     minHeight: 64,
-    backgroundColor: '#1E293B',
+    backgroundColor: '#1E394B',
     borderRadius: 10,
     padding: 9,
     justifyContent: 'center',
     borderWidth: 1,
-    borderColor: '#334155',
+    borderColor: '#385665',
   },
-  statLabel: { color: '#94A3B8', fontWeight: '700', fontSize: 9 },
+  statLabel: { color: '#B4C8D3', fontWeight: '700', fontSize: 9 },
   statValue: { color: '#FFFFFF', fontWeight: '800', fontSize: 13, marginTop: 3 },
-  statSubText: { color: '#94A3B8', fontWeight: '600', fontSize: 10, marginTop: 2 },
+  statSubText: { color: '#B4C8D3', fontWeight: '600', fontSize: 10, marginTop: 2 },
 
   // Camera & Talk Card
   cameraBox: {
-    backgroundColor: '#1E293B',
+    backgroundColor: '#1E394B',
     borderRadius: 14,
     overflow: 'hidden',
     borderWidth: 1,
-    borderColor: '#334155',
+    borderColor: '#385665',
     marginBottom: 14,
   },
   cameraHeaderRow: {
@@ -888,9 +883,9 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: 12,
     paddingVertical: 10,
-    backgroundColor: '#0F172A',
+    backgroundColor: '#142837',
     borderBottomWidth: 1,
-    borderBottomColor: '#334155',
+    borderBottomColor: '#385665',
   },
   cameraHeaderLeft: {
     flexDirection: 'row',
@@ -917,9 +912,9 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingHorizontal: 10,
     paddingVertical: 8,
-    backgroundColor: '#0F172A',
+    backgroundColor: '#142837',
     borderBottomWidth: 1,
-    borderBottomColor: '#1E293B',
+    borderBottomColor: '#1E394B',
   },
   sourceTabBtn: {
     flex: 1,
@@ -927,19 +922,20 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 5,
+    minHeight: 42,
     paddingVertical: 6,
     paddingHorizontal: 6,
     borderRadius: 8,
-    backgroundColor: '#1E293B',
+    backgroundColor: '#1E394B',
     borderWidth: 1,
-    borderColor: '#334155',
+    borderColor: '#385665',
   },
   sourceTabBtnActive: {
-    backgroundColor: '#0284C7',
-    borderColor: '#38BDF8',
+    backgroundColor: '#286477',
+    borderColor: '#88C8D1',
   },
   sourceTabText: {
-    color: '#94A3B8',
+    color: '#B4C8D3',
     fontSize: 10,
     fontWeight: '700',
   },
@@ -1006,7 +1002,7 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   connectingSubText: {
-    color: '#94A3B8',
+    color: '#B4C8D3',
     fontSize: 11,
     textAlign: 'center',
   },
@@ -1028,7 +1024,7 @@ const styles = StyleSheet.create({
     fontSize: 14,
   },
   errorMsg: {
-    color: '#94A3B8',
+    color: '#B4C8D3',
     fontSize: 11,
     textAlign: 'center',
   },
@@ -1036,8 +1032,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    backgroundColor: '#0284C7',
+    backgroundColor: '#286477',
     paddingHorizontal: 14,
+    minHeight: 44,
     paddingVertical: 7,
     borderRadius: 8,
   },
@@ -1053,7 +1050,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
     padding: 10,
-    backgroundColor: '#0F172A',
+    backgroundColor: '#142837',
   },
   audioBtn: {
     flex: 1,
@@ -1065,9 +1062,9 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   audioBtnNormal: {
-    backgroundColor: '#1E293B',
+    backgroundColor: '#1E394B',
     borderWidth: 1,
-    borderColor: '#334155',
+    borderColor: '#385665',
   },
   micBtnActive: {
     backgroundColor: '#059669',
@@ -1086,22 +1083,22 @@ const styles = StyleSheet.create({
     width: 40,
     height: 40,
     borderRadius: 8,
-    backgroundColor: '#1E293B',
+    backgroundColor: '#1E394B',
     borderWidth: 1,
-    borderColor: '#334155',
+    borderColor: '#385665',
     alignItems: 'center',
     justifyContent: 'center',
   },
 
   // Job Card
   jobCard: {
-    backgroundColor: '#1E293B',
+    backgroundColor: '#1E394B',
     borderRadius: 12,
     padding: 12,
     borderWidth: 1,
-    borderColor: '#334155',
+    borderColor: '#385665',
   },
-  jobTitle: { color: '#38BDF8', fontSize: 10, fontWeight: '800' },
+  jobTitle: { color: '#88C8D1', fontSize: 10, fontWeight: '800' },
   jobText: { color: '#F8FAFC', fontSize: 14, fontWeight: '800', marginTop: 4 },
-  jobSubText: { color: '#94A3B8', fontSize: 11, marginTop: 2 },
+  jobSubText: { color: '#B4C8D3', fontSize: 11, marginTop: 2 },
 });

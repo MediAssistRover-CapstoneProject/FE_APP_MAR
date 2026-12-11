@@ -1,11 +1,3 @@
-/**
- * StaffOnDutyPicker.tsx
- * Bộ chọn nhân viên đang trực cho việc giao nhận y tế:
- * - Giao diện mobile chuẩn: Card người nhận đã chọn gọn gàng, nút Đổi/Bỏ chọn touch target >= 44dp.
- * - Danh sách mở dưới dạng MobileBottomSheet thích nghi màn hình.
- * - Tôn trọng prop disabled ở mọi nhánh (trigger, Đổi, Bỏ chọn, chọn trong sheet).
- * - Không hiển thị UUID trực tiếp làm subtitle chính.
- */
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
@@ -16,17 +8,16 @@ import {
   ScrollView,
   TextInput,
 } from 'react-native';
-import { Colors, BorderRadius, Shadows } from '../../constants/theme';
+import { Colors, BorderRadius } from '../../constants/theme';
 import { staffApi } from '../../api/modules/staff.api';
 import { userMessage } from '../../api/userMessage';
 import { OnDutyStaffResponse } from '../../api/types';
 import {
   User,
-  CheckCircle2,
   RefreshCw,
   X,
   Search,
-  ChevronDown,
+  ChevronRight,
   Clock,
   MapPin,
   Check,
@@ -117,79 +108,24 @@ export const StaffOnDutyPicker: React.FC<StaffOnDutyPickerProps> = ({
 
   return (
     <>
-      {/* Hiển thị nhân viên đã chọn hoặc nút bấm mở danh sách */}
-      {selectedStaff ? (
-        <View style={[styles.selectedBox, disabled && styles.boxDisabled]}>
-          <View style={styles.selectedInfo}>
-            <View style={styles.avatar}>
-              <User size={20} color="#FFFFFF" />
-            </View>
-            <View style={styles.flex}>
-              <Text style={styles.selectedName}>{selectedStaff.fullName}</Text>
-              <Text style={styles.selectedDetail}>
-                {selectedStaff.roomName || selectedStaff.roomCode || 'Phòng trực'}
-                {' · '}
-                {formatTime(selectedStaff.startsAt)} – {formatTime(selectedStaff.endsAt)}
-              </Text>
-            </View>
-            <TouchableOpacity
-              style={[styles.changeBtn, disabled && styles.btnDisabled]}
-              onPress={() => {
-                if (!disabled) setShowModal(true);
-              }}
-              disabled={disabled}
-              accessibilityLabel="Đổi người nhận"
-              accessibilityRole="button"
-              activeOpacity={0.8}
-            >
-              <RefreshCw size={14} color={disabled ? '#A1A1AA' : Colors.hero} />
-              <Text style={[styles.changeText, disabled && { color: '#A1A1AA' }]}>Đổi</Text>
-            </TouchableOpacity>
-          </View>
-          {onClear && (
-            <TouchableOpacity
-              onPress={() => {
-                if (!disabled) onClear();
-              }}
-              disabled={disabled}
-              style={[styles.clearBtn, disabled && styles.btnDisabled]}
-              accessibilityLabel="Bỏ chọn người nhận"
-              accessibilityRole="button"
-              activeOpacity={0.7}
-            >
-              <X size={14} color={disabled ? '#A1A1AA' : '#71717A'} />
-              <Text style={[styles.clearText, disabled && { color: '#A1A1AA' }]}>
-                Bỏ chọn người nhận
-              </Text>
-            </TouchableOpacity>
-          )}
-        </View>
-      ) : (
-        <TouchableOpacity
-          style={[styles.selectTrigger, disabled && styles.triggerDisabled]}
-          onPress={() => {
-            if (!disabled) setShowModal(true);
-          }}
-          disabled={disabled}
-          accessibilityLabel="Chọn nhân viên đang trực"
-          accessibilityRole="button"
-          activeOpacity={0.8}
-        >
-          <User size={18} color={disabled ? Colors.textMuted : Colors.hero} />
-          <Text
-            style={[
-              styles.flex,
-              styles.triggerText,
-              disabled && { color: Colors.textMuted },
-            ]}
-          >
-            {roomId
-              ? `Chọn nhân viên trực tại ${roomName || 'phòng đã chọn'}`
-              : 'Chọn nhân viên đang trực'}
+      <TouchableOpacity
+        style={[styles.selectTrigger, disabled && styles.btnDisabled]}
+        onPress={() => setShowModal(true)}
+        disabled={disabled}
+        accessibilityState={{ disabled }}
+        accessibilityLabel={selectedStaff ? `Đổi người nhận, ${selectedStaff.fullName}` : 'Chọn nhân viên đang trực'}
+        accessibilityRole="button"
+        activeOpacity={0.8}
+      >
+        <User size={20} color={Colors.textSecondary} />
+        <View style={styles.flex}>
+          <Text style={styles.fieldLabel}>Người nhận</Text>
+          <Text style={[styles.selectedName, !selectedStaff && styles.placeholder]}>
+            {selectedStaff?.fullName || 'Chọn nhân viên đang trực'}
           </Text>
-          <ChevronDown size={18} color={Colors.textSecondary} />
-        </TouchableOpacity>
-      )}
+        </View>
+        <ChevronRight size={18} color={Colors.textSecondary} />
+      </TouchableOpacity>
 
       {/* Staff picker Bottom Sheet */}
       <MobileBottomSheet
@@ -227,11 +163,11 @@ export const StaffOnDutyPicker: React.FC<StaffOnDutyPickerProps> = ({
           {/* Ô tìm kiếm & nút tải lại */}
           <View style={styles.searchRow}>
             <View style={styles.searchBox}>
-              <Search size={16} color="#71717A" />
+              <Search size={16} color={Colors.textSecondary} />
               <TextInput
                 style={styles.searchInput}
                 placeholder="Tìm theo tên hoặc phòng trực..."
-                placeholderTextColor="#A1A1AA"
+                placeholderTextColor={Colors.textMuted}
                 value={searchText}
                 onChangeText={setSearchText}
                 autoCapitalize="none"
@@ -245,9 +181,9 @@ export const StaffOnDutyPicker: React.FC<StaffOnDutyPickerProps> = ({
               activeOpacity={0.7}
             >
               {isLoading ? (
-                <ActivityIndicator size="small" color={Colors.hero} />
+                <ActivityIndicator size="small" color={Colors.primaryDark} />
               ) : (
-                <RefreshCw size={18} color={Colors.hero} />
+                <RefreshCw size={18} color={Colors.primaryDark} />
               )}
             </TouchableOpacity>
           </View>
@@ -291,6 +227,8 @@ export const StaffOnDutyPicker: React.FC<StaffOnDutyPickerProps> = ({
                       }
                     }}
                     disabled={disabled}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: isSelected, disabled }}
                     activeOpacity={0.75}
                   >
                     <View
@@ -302,18 +240,18 @@ export const StaffOnDutyPicker: React.FC<StaffOnDutyPickerProps> = ({
                       {isSelected ? (
                         <Check size={18} color="#FFFFFF" strokeWidth={2.5} />
                       ) : (
-                        <User size={18} color="#FFFFFF" />
+                        <User size={18} color={Colors.primaryDark} />
                       )}
                     </View>
                     <View style={styles.flex}>
                       <Text style={styles.staffName}>{staff.fullName}</Text>
                       <View style={styles.metaRow}>
-                        <MapPin size={12} color="#71717A" />
+                        <MapPin size={12} color={Colors.textSecondary} />
                         <Text style={styles.staffMeta}>
                           {staff.roomName || staff.roomCode || 'Chưa rõ phòng'}
                         </Text>
                         <Text style={styles.metaDot}>•</Text>
-                        <Clock size={12} color="#71717A" />
+                        <Clock size={12} color={Colors.textSecondary} />
                         <Text style={styles.staffMeta}>
                           {formatTime(staff.startsAt)} – {formatTime(staff.endsAt)}
                         </Text>
@@ -330,7 +268,15 @@ export const StaffOnDutyPicker: React.FC<StaffOnDutyPickerProps> = ({
             )}
           </ScrollView>
 
-          {/* Footer tóm tắt */}
+          {selectedStaff && onClear && (
+            <TouchableOpacity style={styles.clearBtn} disabled={disabled}
+              accessibilityLabel="Bỏ chọn người nhận" accessibilityRole="button"
+              onPress={() => { onClear(); setShowModal(false); }}>
+              <X size={16} color={Colors.textSecondary} />
+              <Text style={styles.clearText}>Bỏ chọn người nhận</Text>
+            </TouchableOpacity>
+          )}
+
           <Text style={styles.footerText}>
             {filtered.length} nhân viên
             {roomId && filterByRoom
@@ -349,79 +295,12 @@ export const StaffOnDutyPicker: React.FC<StaffOnDutyPickerProps> = ({
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   selectTrigger: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 16,
-    minHeight: 52,
-    borderWidth: 1,
-    borderColor: '#E4E4E7',
-    borderRadius: 14,
-    backgroundColor: '#FFFFFF',
-    ...Shadows.sm,
+    flexDirection: 'row', alignItems: 'center', gap: 15, paddingHorizontal: 3, minHeight: 74,
+    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: Colors.border,
   },
-  triggerDisabled: {
-    backgroundColor: '#F4F4F5',
-    opacity: 0.6,
-  },
-  triggerText: {
-    fontSize: 14,
-    fontWeight: '500',
-    color: '#71717A',
-  },
-  selectedBox: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: '#E4E4E7',
-    padding: 14,
-    gap: 10,
-    ...Shadows.card,
-  },
-  boxDisabled: {
-    backgroundColor: '#F4F4F5',
-    opacity: 0.6,
-  },
-  selectedInfo: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-  },
-  avatar: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: Colors.actionSurface,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  selectedName: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: Colors.textPrimary,
-  },
-  selectedDetail: {
-    fontSize: 13,
-    color: '#71717A',
-    marginTop: 2,
-  },
-  changeBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 12,
-    minHeight: 44,
-    borderRadius: 12,
-    backgroundColor: '#F4F4F5',
-    borderWidth: 1,
-    borderColor: '#E4E4E7',
-    justifyContent: 'center',
-  },
-  changeText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: Colors.hero,
-  },
+  fieldLabel: { fontSize: 12, fontWeight: '600', color: Colors.textSecondary, marginBottom: 3 },
+  placeholder: { color: Colors.primaryDark },
+  selectedName: { fontSize: 15, lineHeight: 21, fontWeight: '700', color: Colors.textPrimary },
   clearBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -429,13 +308,13 @@ const styles = StyleSheet.create({
     minHeight: 44,
     paddingHorizontal: 6,
     borderTopWidth: 1,
-    borderTopColor: '#F4F4F5',
+    borderTopColor: Colors.surfaceMuted,
     paddingTop: 8,
   },
   clearText: {
     fontSize: 12,
     fontWeight: '600',
-    color: '#71717A',
+    color: Colors.textSecondary,
   },
   btnDisabled: {
     opacity: 0.4,
@@ -450,25 +329,25 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: 12,
     paddingVertical: 8,
-    backgroundColor: '#F4F4F5',
+    backgroundColor: Colors.surfaceMuted,
     borderRadius: 10,
     borderWidth: 1,
-    borderColor: '#E4E4E7',
+    borderColor: Colors.border,
   },
   filterBarText: {
     fontSize: 12,
-    color: '#3F3F46',
+    color: Colors.textPrimary,
     fontWeight: '600',
     flex: 1,
   },
   filterToggleBtn: {
-    minHeight: 32,
+    minHeight: 44,
     paddingHorizontal: 8,
     justifyContent: 'center',
   },
   filterBarToggle: {
     fontSize: 12,
-    color: Colors.hero,
+    color: Colors.primaryDark,
     fontWeight: '700',
     textDecorationLine: 'underline',
   },
@@ -483,11 +362,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
     borderWidth: 1,
-    borderColor: '#E4E4E7',
+    borderColor: Colors.border,
     borderRadius: 12,
     paddingHorizontal: 12,
     minHeight: 44,
-    backgroundColor: '#F4F4F5',
+    backgroundColor: Colors.surfaceMuted,
   },
   searchInput: {
     flex: 1,
@@ -499,9 +378,9 @@ const styles = StyleSheet.create({
     width: 44,
     height: 44,
     borderRadius: 12,
-    backgroundColor: '#F4F4F5',
+    backgroundColor: Colors.surfaceMuted,
     borderWidth: 1,
-    borderColor: '#E4E4E7',
+    borderColor: Colors.border,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -519,20 +398,20 @@ const styles = StyleSheet.create({
     padding: 12,
     borderRadius: 14,
     borderWidth: 1,
-    borderColor: '#E4E4E7',
+    borderColor: Colors.border,
     backgroundColor: '#FFFFFF',
     minHeight: 64,
   },
   staffItemSelected: {
-    backgroundColor: '#F7F7F5',
-    borderColor: Colors.hero,
+    backgroundColor: Colors.primaryLight,
+    borderColor: Colors.primaryDark,
     borderWidth: 1.5,
   },
   itemAvatar: {
     width: 40,
     height: 40,
-    borderRadius: 20,
-    backgroundColor: '#71717A',
+    borderRadius: 11,
+    backgroundColor: Colors.primaryLight,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -553,7 +432,7 @@ const styles = StyleSheet.create({
   },
   staffMeta: {
     fontSize: 12,
-    color: '#71717A',
+    color: Colors.textSecondary,
   },
   metaDot: {
     fontSize: 10,
@@ -574,13 +453,13 @@ const styles = StyleSheet.create({
   },
   footerText: {
     fontSize: 12,
-    color: '#A1A1AA',
+    color: Colors.textMuted,
     textAlign: 'center',
     paddingTop: 4,
   },
   emptyText: {
     fontSize: 13,
-    color: '#71717A',
+    color: Colors.textSecondary,
     textAlign: 'center',
     paddingVertical: 32,
   },

@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
-import { ActivityIndicator, Button, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
+import { Button } from '../components/common/Button';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../types/navigation';
 import { LoginScreen } from '../screens/auth/LoginScreen';
@@ -28,7 +29,7 @@ export function RootNavigator() {
           <>
             <Text style={styles.message}>Chưa thể kết nối để xác thực phiên đăng nhập.</Text>
             <Button title="Thử lại" onPress={() => void restoreSession()} />
-            <Button title="Đăng xuất" onPress={() => void logout()} />
+            <Button title="Đăng xuất" variant="ghost" onPress={() => void logout()} />
           </>
         ) : (
           <>
@@ -60,6 +61,7 @@ export function RootNavigator() {
 const styles = StyleSheet.create({
   sessionStatus: {
     flex: 1,
+    backgroundColor: Colors.background,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 12,

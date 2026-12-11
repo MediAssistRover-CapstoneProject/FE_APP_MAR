@@ -209,6 +209,15 @@ function getSosRoutingStatusLabel(status?: string): string | null {
   }
 }
 
+function RefreshFeedButton({ busy, onPress }: { busy: boolean; onPress: () => void }) {
+  return (
+    <TouchableOpacity accessibilityRole="button" accessibilityLabel="Tải lại thông báo"
+      style={styles.fbCircleIconBtn} onPress={onPress} disabled={busy}>
+      {busy ? <ActivityIndicator size="small" color={Colors.primary} /> : <RefreshCw size={17} color={Colors.primary} />}
+    </TouchableOpacity>
+  );
+}
+
 export const AlertScreen: React.FC = () => {
   const navigation = useNavigation<BottomTabNavigationProp<MainTabParamList>>();
   const [showSOSCall, setShowSOSCall] = useState(false);
@@ -2078,7 +2087,7 @@ export const AlertScreen: React.FC = () => {
         await Promise.all([fetchIncidents(), fetchAlerts()]);
         Alert.alert(
           'Đã xác nhận sự cố',
-          'Sự cố đã chuyển sang Đang xử lý (IN_PROGRESS). Bạn có thể bấm "Xem đường đến SOS" hoặc mở tab Bản đồ để xem tuyến đi bộ.'
+          'Sự cố đang được xử lý. Bấm "Xem đường đến SOS" để xem tuyến đi bộ trên bản đồ.'
         );
       } else if (
         res.error?.code === 'MEDIA_FALL_REVIEW_NOT_ACTIVE' &&
@@ -2347,12 +2356,7 @@ export const AlertScreen: React.FC = () => {
       setShowFallDetail(false);
       setShowSOSCall(false);
       setActiveCall(null);
-      const cameraOnly = isCameraViewOnlyEmergency(alertItem, incident);
-      setCompleteNote(
-        cameraOnly
-          ? 'Đã kiểm tra hiện trường và hoàn tất hỗ trợ sự cố cảnh báo từ robot'
-          : 'Đã hỗ trợ bệnh nhân qua SOS và hoàn tất xử lý tại hiện trường'
-      );
+      setCompleteNote(incident.resolutionNote || '');
       setCompleteNoteError(null);
       scheduleAfterModalDismiss(() => {
         setCompleteTarget({ incident, alertItem });
@@ -3103,14 +3107,6 @@ export const AlertScreen: React.FC = () => {
     const isOrderFullyDone = item.isReceived && item.isCompleted && !hasPendingClosingStep;
     const displayTitle = item.itemName || item.title;
     const relativeTime = options?.timeLabel ?? formatFacebookRelativeTime(item.createdAt, nowMs);
-    const cornerBg = item.isLocked
-      ? '#64748B'
-      : item.iconKind === 'arrived' || isOrderFullyDone
-      ? '#059669'
-      : item.iconKind === 'approaching'
-      ? '#0D9488'
-      : '#0866FF';
-
     return (
       <TouchableOpacity
         key={item.id}
@@ -3137,31 +3133,17 @@ export const AlertScreen: React.FC = () => {
               <Bell size={23} color={palette.iconColor} />
             )}
           </View>
-          <View style={[styles.fbCornerBadge, { backgroundColor: cornerBg }]}>
-            {item.isLocked ? (
-              <Lock size={11} color="#FFFFFF" />
-            ) : item.iconKind === 'arrived' || isOrderFullyDone ? (
-              <PackageCheck size={11} color="#FFFFFF" />
-            ) : item.iconKind === 'approaching' ? (
-              <Truck size={11} color="#FFFFFF" />
-            ) : (
-              <Package size={11} color="#FFFFFF" />
-            )}
-          </View>
         </View>
 
         <View style={styles.fbRowContent}>
-          <Text
-            style={[styles.fbMessageText, item.isLocked && styles.fbMessageTextLocked]}
-            numberOfLines={3}
-          >
-            <Text style={styles.fbBoldSpan}>{displayTitle}</Text>
-            {' · '}
-            {item.typeLabel}
-            {item.routeSummary ? ` (${item.routeSummary})` : ''}
+          <Text style={styles.fbBoldSpan}>{displayTitle}</Text>
+          <Text style={styles.fbMessageText}>
+            {item.typeLabel}{item.routeSummary ? ` · ${item.routeSummary}` : ''}
+          </Text>
+          <Text style={styles.fbMessageText}>
             {item.isLocked
-              ? ` — ${userMessage(item.lockReason || item.message, 'Đơn giao nhận này cần được kiểm tra.')}`
-              : ` — ${userMessage(item.message, 'Bạn có cập nhật mới về đơn giao nhận.')}`}
+              ? userMessage(item.lockReason || item.message, 'Đơn giao nhận này cần được kiểm tra.')
+              : userMessage(item.message, 'Bạn có cập nhật mới về đơn giao nhận.')}
           </Text>
 
           <View style={styles.fbMetaLine}>
@@ -3186,7 +3168,7 @@ export const AlertScreen: React.FC = () => {
           {item.isStaleToday && !item.isLocked && (
             <View style={styles.fbStaleStrip}>
               <Clock size={12} color="#92400E" />
-              <Text style={styles.fbStaleStripText}>Đơn chờ lâu (có thể treo khi test)</Text>
+              <Text style={styles.fbStaleStripText}>Đơn đã chờ lâu</Text>
             </View>
           )}
 
@@ -3298,28 +3280,33 @@ export const AlertScreen: React.FC = () => {
   if (!isSosDuty) {
     return (
       <View style={styles.fbContainer}>
-        <StaffHeader />
+        <StaffHeader
+          title="Thông báo"
+          subtitle="Giao nhận robot"
+          rightAction={<RefreshFeedButton busy={isLoadingAlerts || isManualRefreshingDelivery}
+            onPress={() => void refreshNormalDeliveryFeed()} />}
+        />
 
         <ScrollView
+          accessibilityLabel="Thông báo nhận hàng"
           showsVerticalScrollIndicator={false}
-          contentContainerStyle={[styles.fbScrollContent, { paddingBottom: 120 }]}
+          contentContainerStyle={styles.fbScrollContent}
           refreshControl={
             <RefreshControl
               refreshing={isManualRefreshingDelivery}
               onRefresh={() => {
                 void refreshNormalDeliveryFeed();
               }}
-              tintColor="#0866FF"
-              colors={['#0866FF']}
+              tintColor={Colors.primary}
+              colors={[Colors.primary]}
             />
           }
         >
           <View style={styles.fbHeaderCard}>
             <View style={styles.fbHeaderTop}>
-              <View style={styles.flexOne}>
-                <Text style={styles.fbHeaderEyebrow}>GIAO NHẬN ROBOT · STAFF</Text>
-                <Text style={styles.fbHeaderTitle} numberOfLines={1} adjustsFontSizeToFit>
-                  Thông báo nhận hàng
+              <View style={styles.fbSummaryChipBlue}>
+                <Text style={styles.fbSummaryChipBlueText}>
+                  {fbDeliveryFeed.unreadCount > 0 ? `${fbDeliveryFeed.unreadCount} mới` : 'Đã xem hết'}
                 </Text>
               </View>
               <View style={styles.fbHeaderActions}>
@@ -3334,40 +3321,11 @@ export const AlertScreen: React.FC = () => {
                     }}
                     activeOpacity={0.8}
                   >
-                    <Check size={14} color="#0866FF" />
+                    <Check size={14} color={Colors.primary} />
                     <Text style={styles.fbMarkAllReadText}>Đọc tất cả</Text>
                   </TouchableOpacity>
                 )}
-                <TouchableOpacity
-                  style={styles.fbCircleIconBtn}
-                  onPress={() => {
-                    void refreshNormalDeliveryFeed();
-                  }}
-                  disabled={isLoadingAlerts || isManualRefreshingDelivery}
-                  activeOpacity={0.75}
-                >
-                  {isLoadingAlerts || isManualRefreshingDelivery ? (
-                    <ActivityIndicator size="small" color="#0866FF" />
-                  ) : (
-                    <RefreshCw size={17} color="#1C1E21" />
-                  )}
-                </TouchableOpacity>
               </View>
-            </View>
-
-            <View style={styles.fbSummaryStrip}>
-              <View style={styles.fbSummaryChipBlue}>
-                <Text style={styles.fbSummaryChipBlueText}>
-                  {fbDeliveryFeed.unreadCount > 0
-                    ? `${fbDeliveryFeed.unreadCount} mới`
-                    : 'Đã xem hết'}
-                </Text>
-              </View>
-              <Text style={styles.fbSummaryMeta}>
-                Cần nhận: {organizedDeliveryFeed.counts.actionable} · Hoàn thành:{' '}
-                {organizedDeliveryFeed.counts.completed} · Đã khóa:{' '}
-                {organizedDeliveryFeed.counts.locked}
-              </Text>
             </View>
           </View>
 
@@ -3630,7 +3588,20 @@ export const AlertScreen: React.FC = () => {
 
   return (
     <View style={styles.container}>
-      <StaffHeader />
+      <StaffHeader
+        title="Cảnh báo"
+        subtitle="Trực SOS"
+        rightAction={<RefreshFeedButton busy={isLoadingAlerts || isLoadingIncidents || isManualRefreshingDelivery}
+          onPress={() => {
+            if (sosSubView === 'fb_feed') {
+              void refreshNormalDeliveryFeed();
+              if (intrusionScope) void refreshIntrusions();
+            } else {
+              void fetchAlerts();
+            }
+            void fetchIncidents();
+          }} />}
+      />
 
       {isFocused && appState === 'active' && openHandover && openHandover.scope === intrusionScope && (
           <MobileBottomSheet visible title="Bàn giao hàng tại SOS" onClose={() => setOpenHandover(null)}>
@@ -3641,11 +3612,13 @@ export const AlertScreen: React.FC = () => {
       )}
       <View style={styles.sosSubTabBar}>
         <TouchableOpacity
+          accessibilityRole="tab"
           style={[styles.sosSubTabBtn, sosSubView === 'fb_feed' && styles.sosSubTabBtnActiveBlue]}
+          accessibilityState={{ selected: sosSubView === 'fb_feed' }}
           onPress={() => setSosSubView('fb_feed')}
           activeOpacity={0.82}
         >
-          <Bell size={15} color={sosSubView === 'fb_feed' ? '#0866FF' : '#475569'} />
+          <Bell size={15} color={sosSubView === 'fb_feed' ? Colors.primary : '#475569'} />
           <Text
             style={[
               styles.sosSubTabText,
@@ -3662,7 +3635,9 @@ export const AlertScreen: React.FC = () => {
         </TouchableOpacity>
 
         <TouchableOpacity
+          accessibilityRole="tab"
           style={[styles.sosSubTabBtn, sosSubView === 'emergency' && styles.sosSubTabBtnActiveRed]}
+          accessibilityState={{ selected: sosSubView === 'emergency' }}
           onPress={() => setSosSubView('emergency')}
           activeOpacity={0.82}
         >
@@ -3686,7 +3661,7 @@ export const AlertScreen: React.FC = () => {
       {sosSubView === 'fb_feed' ? (
         <ScrollView
           showsVerticalScrollIndicator={false}
-          contentContainerStyle={[styles.fbScrollContent, { paddingBottom: 120 }]}
+          contentContainerStyle={styles.fbScrollContent}
           refreshControl={
             <RefreshControl
               refreshing={isManualRefreshingDelivery}
@@ -3695,16 +3670,18 @@ export const AlertScreen: React.FC = () => {
                 if (intrusionScope) void refreshIntrusions();
                 void fetchIncidents();
               }}
-              tintColor="#0866FF"
-              colors={['#0866FF']}
+              tintColor={Colors.primary}
+              colors={[Colors.primary]}
             />
           }
         >
           <View style={styles.fbHeaderCard}>
             <View style={styles.fbHeaderTop}>
-              <View style={styles.flexOne}>
-                <Text style={styles.fbHeaderEyebrow}>TRUNG TÂM THÔNG BÁO · STAFF SOS</Text>
-                <Text style={styles.fbHeaderTitle}>Thông báo</Text>
+              <View style={styles.fbSummaryChipBlue}>
+                <Text style={styles.fbSummaryChipBlueText}>
+                  {sosUnifiedFeed.unreadCount + unreadZoneIds.size > 0
+                    ? `${sosUnifiedFeed.unreadCount + unreadZoneIds.size} mới` : 'Đã xem hết'}
+                </Text>
               </View>
               <View style={styles.fbHeaderActions}>
                 {sosUnifiedFeed.unreadCount + unreadZoneIds.size > 0 && (
@@ -3716,24 +3693,10 @@ export const AlertScreen: React.FC = () => {
                     }}
                     activeOpacity={0.8}
                   >
-                    <Check size={14} color="#0866FF" />
+                    <Check size={14} color={Colors.primary} />
                     <Text style={styles.fbMarkAllReadText}>Đọc tất cả</Text>
                   </TouchableOpacity>
                 )}
-                <TouchableOpacity
-                  style={styles.fbCircleIconBtn}
-                  onPress={() => {
-                    void refreshNormalDeliveryFeed();
-                    void fetchIncidents();
-                  }}
-                  activeOpacity={0.75}
-                >
-                  {isLoadingAlerts || isLoadingIncidents ? (
-                    <ActivityIndicator size="small" color="#0866FF" />
-                  ) : (
-                    <RefreshCw size={17} color="#1C1E21" />
-                  )}
-                </TouchableOpacity>
               </View>
             </View>
 
@@ -3783,7 +3746,7 @@ export const AlertScreen: React.FC = () => {
               unreadIds={sosFeedFilter === 'unread' ? unreadZoneIds : undefined}
               emptyState={
                 <View style={styles.emptyContainer}>
-                  <View style={styles.emptyIconCircle}><Bell size={34} color="#0866FF" /></View>
+                  <View style={styles.emptyIconCircle}><Bell size={34} color={Colors.primary} /></View>
                   <Text style={styles.emptyTitle}>{sosFeedFilter === 'unread' ? 'Đã đọc hết thông báo' : 'Chưa có thông báo'}</Text>
                 </View>
               }
@@ -3797,28 +3760,14 @@ export const AlertScreen: React.FC = () => {
           contentContainerStyle={styles.scrollContent}
         >
         <View style={styles.pageHeader}>
-          <Text style={styles.pageHeaderSub}>HỆ THỐNG · TRUNG TÂM CẢNH BÁO</Text>
           <View style={styles.titleRow}>
-            <Text style={styles.pageTitle}>Cảnh báo khẩn cấp</Text>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              {isLoadingAlerts || isLoadingIncidents ? (
-                <ActivityIndicator size="small" color={Colors.primary} />
-              ) : (
-                <TouchableOpacity
-                  onPress={() => {
-                    fetchIncidents();
-                    fetchAlerts();
-                  }}
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                >
-                  <RefreshCw size={16} color={Colors.primary} />
-                </TouchableOpacity>
-              )}
+            <Text style={styles.pageTitle}>Sự kiện khẩn cấp</Text>
+            {activeAlertCount > 0 && (
               <Animated.View style={[styles.activeAlertBadge, { opacity: hasUrgent ? flashAnim : 1 }]}>
                 <View style={styles.alertDot} />
-                <Text style={styles.activeAlertText}>{activeAlertCount} ĐANG XẢY RA</Text>
+                <Text style={styles.activeAlertText}>{activeAlertCount} chờ tiếp nhận</Text>
               </Animated.View>
-            </View>
+            )}
           </View>
         </View>
 
@@ -3902,11 +3851,8 @@ export const AlertScreen: React.FC = () => {
               >
                 <View style={styles.cardHeader}>
                   <View style={isCritical ? styles.cardIconBoxRed : styles.cardIconBoxOrange}>
-                    {batteryAlert ? <BatteryLow size={18} color="#B45309" /> : (
-                      <Text style={{ fontSize: 16 }}>
-                        {isFall ? '🚨' : isAutoGestureSos ? '✋' : isCritical ? '🆘' : '⚠️'}
-                      </Text>
-                    )}
+                    {batteryAlert ? <BatteryLow size={18} color={Colors.warning} /> :
+                      <ShieldAlert size={19} color={isCritical ? Colors.danger : Colors.warning} />}
                   </View>
                   <View style={styles.cardTitleBox}>
                     <Text style={styles.cardTitle}>{getAlertTitle(alertItem, linkedIncident)}</Text>
@@ -3940,15 +3886,13 @@ export const AlertScreen: React.FC = () => {
                         : styles.statusTagGray
                     }
                   >
-                    <Text style={[styles.statusTagText, isFalseAlarm && { color: Colors.textSecondary }]}>
+                    <Text style={[styles.statusTagText, (isFalseAlarm || (!isOpen && !isConfirmedInProgress && !isAcknowledged && !isResolvedPendingClose)) && { color: Colors.textSecondary }]}>
                       {isFalseAlarm
                         ? 'Báo nhầm'
                         : isOpen
                         ? 'Đang xảy ra'
                         : isConfirmedInProgress
-                        ? isCameraViewOnly
-                          ? 'Đang xử lý (Sự cố thật)'
-                          : 'Đang xử lý (SOS thật)'
+                        ? 'Đang xử lý'
                         : isAcknowledged
                         ? 'Đã tiếp nhận'
                         : isResolvedPendingClose
@@ -4136,8 +4080,8 @@ export const AlertScreen: React.FC = () => {
                             <CheckCircle2 size={16} color="#059669" />
                             <Text style={styles.sosConfirmedTitle}>
                               {isCameraViewOnly
-                                ? 'Đã xác nhận sự cố · IN_PROGRESS'
-                                : 'Đã xác nhận SOS thật · IN_PROGRESS'}
+                                ? 'Đã xác nhận sự cố'
+                                : 'Đã xác nhận yêu cầu SOS'}
                             </Text>
                           </View>
                           {confirmMeta.confirmedByAccountId ? (
@@ -4160,9 +4104,10 @@ export const AlertScreen: React.FC = () => {
                         <TouchableOpacity
                           style={styles.viewRouteBtn}
                           onPress={() => handleOpenSosRouteOnMap(linkedIncident.incidentId)}
+                          accessibilityRole="button"
                           activeOpacity={0.85}
                         >
-                          <Navigation size={17} color="#FFFFFF" />
+                          <Navigation size={17} color={Colors.primaryDark} />
                           <Text style={styles.viewRouteBtnText}>Xem đường đến SOS</Text>
                         </TouchableOpacity>
 
@@ -4827,36 +4772,25 @@ export const AlertScreen: React.FC = () => {
           if (!decisionInFlightIncidentId) setCompleteTarget(null);
         }}
         dismissEnabled={!decisionInFlightIncidentId}
-        variant="center"
+        variant="bottom"
         backdropColor="rgba(15, 23, 42, 0.55)"
         showHandle
         handleColor="#CBD5E1"
         keyboardAvoiding
-        sheetStyle={[styles.falseAlarmSheet, { paddingTop: 6 }]}
+        sheetStyle={[styles.falseAlarmSheet, styles.completionSheet]}
       >
-        {({ requestDismiss: dismissComplete }) => (
+        {({ requestDismiss: dismissComplete, onScroll }) => (
           <>
-            {(() => {
-              const targetIsCameraOnly = completeTarget
-                ? isCameraViewOnlyEmergency(completeTarget.alertItem, completeTarget.incident)
-                : false;
-              return (
-                <>
-                  <Text style={styles.falseAlarmModalTitle}>
-                    Xác nhận kết thúc SOS
-                  </Text>
-                  <Text style={styles.falseAlarmModalSub}>
-                    {targetIsCameraOnly
-                      ? 'Nhập ghi chú xử lý (resolutionNote) để ghi nhận Đã giải quyết (/resolve) và Đóng hoàn tất (/close) sự cố từ camera AI.'
-                      : 'Nhập ghi chú xử lý (resolutionNote) để ghi nhận Đã giải quyết (/resolve) và Đóng hoàn tất (/close) sự cố SOS.'}
-                  </Text>
-                </>
-              );
-            })()}
+            <ScrollView onScroll={onScroll} scrollEventThrottle={16} keyboardShouldPersistTaps="handled"
+              contentContainerStyle={styles.completionFields}>
+            <Text style={styles.falseAlarmModalTitle}>Xác nhận kết thúc SOS</Text>
+            <Text style={styles.falseAlarmModalSub}>Ghi lại việc đã xử lý tại hiện trường để hoàn tất sự cố.</Text>
 
             <TextInput
               style={styles.falseAlarmInput}
-              placeholder="Ví dụ: Đã tới hiện trường hỗ trợ bệnh nhân an toàn, kết thúc sự cố"
+              accessibilityLabel="Ghi chú xử lý"
+              placeholder="Nhập ghi chú xử lý"
+              maxLength={4000}
               placeholderTextColor="#94A3B8"
               value={completeNote}
               onChangeText={(txt) => {
@@ -4875,6 +4809,7 @@ export const AlertScreen: React.FC = () => {
             {completeNoteError ? (
               <Text style={styles.falseAlarmErrorText}>{completeNoteError}</Text>
             ) : null}
+            </ScrollView>
 
             <View style={styles.btnRow}>
               <TouchableOpacity
@@ -4890,17 +4825,12 @@ export const AlertScreen: React.FC = () => {
               <TouchableOpacity
                 style={[
                   styles.blueBtn,
-                  { flex: 1.35, height: 46, borderRadius: 12 },
-                  Boolean(completeTarget) &&
-                    decisionInFlightIncidentId === completeTarget?.incident.incidentId && {
-                      opacity: 0.6,
-                    },
+                  { flex: 1.35, minHeight: 46, borderRadius: 10 },
+                  (!completeNote.trim() || Boolean(decisionInFlightIncidentId)) && { opacity: 0.55 },
                 ]}
+                accessibilityRole="button"
                 onPress={() => void handleSubmitCompleteSos()}
-                disabled={
-                  Boolean(completeTarget) &&
-                  decisionInFlightIncidentId === completeTarget?.incident.incidentId
-                }
+                disabled={!completeNote.trim() || Boolean(decisionInFlightIncidentId)}
               >
                 {Boolean(completeTarget) &&
                 decisionInFlightIncidentId === completeTarget?.incident.incidentId ? (
@@ -4924,17 +4854,10 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     padding: Spacing.md,
-    paddingBottom: 110,
+    paddingBottom: 20,
   },
   pageHeader: {
     marginBottom: Spacing.md,
-  },
-  pageHeaderSub: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: Colors.textSecondary,
-    letterSpacing: 0.8,
-    marginBottom: 4,
   },
   titleRow: {
     flexDirection: 'row',
@@ -4942,10 +4865,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   pageTitle: {
-    fontSize: 24,
-    fontWeight: '800',
-    color: Colors.textPrimary,
-    letterSpacing: -0.3,
+    fontSize: 16, fontWeight: '700', color: Colors.textPrimary,
   },
   activeAlertBadge: {
     flexDirection: 'row',
@@ -4983,9 +4903,8 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     padding: 16,
     marginBottom: 14,
-    borderWidth: 1.5,
-    borderColor: Colors.danger,
-    ...Shadows.card,
+    borderWidth: 1,
+    borderColor: '#EACBD3',
   },
   cardHeader: {
     flexDirection: 'row',
@@ -5327,19 +5246,18 @@ const styles = StyleSheet.create({
     color: '#047857',
   },
   viewRouteBtn: {
-    height: 48,
-    backgroundColor: '#0284C7',
-    borderRadius: 14,
+    minHeight: 48,
+    backgroundColor: Colors.primaryLight,
+    borderRadius: 12,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    ...Shadows.button,
   },
   viewRouteBtnText: {
     fontSize: 14,
-    fontWeight: '800',
-    color: '#FFFFFF',
+    fontWeight: '700',
+    color: Colors.primaryDark,
   },
   sosTerminalBox: {
     backgroundColor: '#F1F5F9',
@@ -5390,6 +5308,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: Colors.border,
   },
+  completionSheet: { paddingTop: 6, maxHeight: '96%', borderBottomLeftRadius: 0, borderBottomRightRadius: 0 },
+  completionFields: { gap: 10 },
   falseAlarmModalTitle: {
     fontSize: 17,
     fontWeight: '800',
@@ -5584,8 +5504,8 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   deliveryFilterRow: {
-    gap: 8,
-    paddingRight: 8,
+    flexDirection: 'row', alignItems: 'stretch', gap: 2, padding: 3,
+    backgroundColor: '#EAF0F3', borderColor: Colors.border, borderWidth: 1, borderRadius: 10,
   },
   deliveryFilterPill: {
     paddingHorizontal: 14,
@@ -6028,19 +5948,13 @@ const styles = StyleSheet.create({
   },
   fbContainer: {
     flex: 1,
-    backgroundColor: '#F0F2F5',
+    backgroundColor: Colors.background,
   },
   fbScrollContent: {
-    paddingTop: 10,
-    paddingHorizontal: 14,
+    paddingHorizontal: 16, paddingTop: 12, paddingBottom: 20,
   },
   fbHeaderCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 16,
-    padding: 14,
-    marginBottom: 12,
-    borderWidth: 1,
-    borderColor: '#E4E6EB',
+    marginBottom: 10,
   },
   fbHeaderTop: {
     flexDirection: 'row',
@@ -6048,57 +5962,27 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 10,
   },
-  fbHeaderEyebrow: {
-    fontSize: 10.5,
-    fontWeight: '800',
-    color: '#0866FF',
-    letterSpacing: 0.6,
-    marginBottom: 2,
-  },
-  fbHeaderTitle: {
-    fontSize: 25,
-    fontWeight: '800',
-    color: '#050505',
-    letterSpacing: -0.4,
-  },
   fbHeaderActions: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
   },
   fbMarkAllReadBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: '#E7F3FF',
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderRadius: 999,
+    flexDirection: 'row', alignItems: 'center', gap: 5, borderWidth: 1,
+    borderColor: Colors.border, backgroundColor: Colors.surface, minHeight: 44,
+    paddingHorizontal: 10, borderRadius: 9,
   },
   fbMarkAllReadText: {
     fontSize: 12,
     fontWeight: '700',
-    color: '#0866FF',
+    color: Colors.primary,
   },
   fbCircleIconBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: '#E4E6EB',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  fbSummaryStrip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginTop: 10,
-    paddingTop: 10,
-    borderTopWidth: 1,
-    borderTopColor: '#F0F2F5',
+    width: 44, height: 44, borderRadius: 10, backgroundColor: Colors.surface,
+    borderWidth: 1, borderColor: Colors.border, alignItems: 'center', justifyContent: 'center',
   },
   fbSummaryChipBlue: {
-    backgroundColor: '#E7F3FF',
+    backgroundColor: Colors.primaryLight,
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: 999,
@@ -6106,32 +5990,20 @@ const styles = StyleSheet.create({
   fbSummaryChipBlueText: {
     fontSize: 11,
     fontWeight: '800',
-    color: '#0866FF',
-  },
-  fbSummaryMeta: {
-    flex: 1,
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#65676B',
+    color: Colors.primary,
   },
   fbFilterPill: {
-    backgroundColor: '#E4E6EB',
-    borderRadius: 999,
-    paddingHorizontal: 13,
-    paddingVertical: 8,
+    minHeight: 40, paddingVertical: 5, paddingHorizontal: 8,
+    justifyContent: 'center', alignItems: 'center', borderRadius: 7,
   },
   fbFilterPillActive: {
-    backgroundColor: '#E7F3FF',
-    borderWidth: 1,
-    borderColor: '#90CAF9',
+    backgroundColor: Colors.surface,
   },
   fbFilterPillText: {
-    fontSize: 12.5,
-    fontWeight: '700',
-    color: '#050505',
+    color: Colors.textSecondary, fontSize: 12, fontWeight: '600',
   },
   fbFilterPillTextActive: {
-    color: '#0866FF',
+    color: Colors.primary,
   },
   fbFeedGroup: {
     marginBottom: 14,
@@ -6139,7 +6011,7 @@ const styles = StyleSheet.create({
   fbSectionHeading: {
     fontSize: 16,
     fontWeight: '800',
-    color: '#050505',
+    color: Colors.textPrimary,
     marginBottom: 8,
     paddingHorizontal: 2,
   },
@@ -6148,65 +6020,33 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     overflow: 'hidden',
     borderWidth: 1,
-    borderColor: '#E4E6EB',
+    borderColor: Colors.border,
   },
   fbNotifRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 13,
-    paddingVertical: 12,
-    backgroundColor: '#FFFFFF',
-    borderBottomWidth: 1,
-    borderBottomColor: '#F0F2F5',
+    flexDirection: 'row', alignItems: 'flex-start', gap: 9, padding: 12,
+    backgroundColor: Colors.surface, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: Colors.border,
   },
   fbNotifRowUnread: {
-    backgroundColor: '#E7F3FF',
+    backgroundColor: '#F0F8F8',
   },
   fbNotifRowLocked: {
     backgroundColor: '#F8FAFC',
   },
   fbAvatarWrap: {
-    position: 'relative',
-    width: 52,
-    height: 52,
-    flexShrink: 0,
+    width: 36, flexShrink: 0,
   },
   fbAvatarCircle: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  fbCornerBadge: {
-    position: 'absolute',
-    right: -2,
-    bottom: -2,
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    borderWidth: 2,
-    borderColor: '#FFFFFF',
-    alignItems: 'center',
-    justifyContent: 'center',
+    width: 36, height: 36, borderRadius: 10, alignItems: 'center', justifyContent: 'center',
   },
   fbRowContent: {
     flex: 1,
     gap: 5,
   },
   fbMessageText: {
-    fontSize: 13.5,
-    lineHeight: 19,
-    color: '#050505',
-    fontWeight: '400',
-  },
-  fbMessageTextLocked: {
-    color: '#475569',
+    fontSize: 13, lineHeight: 18, color: Colors.textSecondary,
   },
   fbBoldSpan: {
-    fontWeight: '700',
-    color: '#050505',
+    fontSize: 15, fontWeight: '700', color: Colors.textPrimary,
   },
   fbMetaLine: {
     flexDirection: 'row',
@@ -6217,10 +6057,10 @@ const styles = StyleSheet.create({
   fbTimeText: {
     fontSize: 12,
     fontWeight: '600',
-    color: '#65676B',
+    color: Colors.textSecondary,
   },
   fbTimeTextUnread: {
-    color: '#0866FF',
+    color: Colors.primary,
     fontWeight: '700',
   },
   fbInlineStatusPill: {
@@ -6235,7 +6075,7 @@ const styles = StyleSheet.create({
   fbQtyInline: {
     fontSize: 11.5,
     fontWeight: '600',
-    color: '#65676B',
+    color: Colors.textSecondary,
   },
   fbStaleStrip: {
     flexDirection: 'row',
@@ -6253,28 +6093,25 @@ const styles = StyleSheet.create({
     color: '#92400E',
   },
   fbActionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginTop: 3,
+    flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginTop: 3,
   },
   fbPrimaryBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    minHeight: 38,
-    paddingHorizontal: 14,
+    minHeight: 44,
+    paddingHorizontal: 12,
     borderRadius: 10,
-    backgroundColor: '#0866FF',
+    backgroundColor: Colors.primary,
   },
   fbCompleteBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    minHeight: 38,
-    paddingHorizontal: 14,
+    minHeight: 44,
+    paddingHorizontal: 12,
     borderRadius: 10,
     backgroundColor: '#059669',
   },
@@ -6334,46 +6171,28 @@ const styles = StyleSheet.create({
     width: 10,
     height: 10,
     borderRadius: 5,
-    backgroundColor: '#0866FF',
+    backgroundColor: Colors.primary,
     flexShrink: 0,
   },
   sosSubTabBar: {
-    flexDirection: 'row',
-    gap: 8,
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    backgroundColor: '#FFFFFF',
-    borderBottomWidth: 1,
-    borderBottomColor: '#E2E8F0',
+    flexDirection: 'row', gap: 3, padding: 3, marginHorizontal: 16, marginTop: 12,
+    borderRadius: 11, borderWidth: 1, borderColor: Colors.border, backgroundColor: '#EAF0F3',
   },
   sosSubTabBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    minHeight: 40,
-    paddingHorizontal: 10,
-    borderRadius: 12,
-    backgroundColor: '#F1F5F9',
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
+    flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+    gap: 5, minHeight: 42, paddingHorizontal: 4, borderRadius: 8,
   },
   sosSubTabBtnActiveBlue: {
-    backgroundColor: '#E7F3FF',
-    borderColor: '#90CAF9',
+    backgroundColor: Colors.surface,
   },
   sosSubTabBtnActiveRed: {
-    backgroundColor: '#FEF2F2',
-    borderColor: '#FCA5A5',
+    backgroundColor: Colors.surface,
   },
   sosSubTabText: {
-    fontSize: 12.5,
-    fontWeight: '700',
-    color: '#475569',
+    flexShrink: 1, textAlign: 'center', fontSize: 12, fontWeight: '600', color: Colors.textSecondary,
   },
   sosSubTabTextActiveBlue: {
-    color: '#0866FF',
+    color: Colors.primary,
   },
   sosSubTabTextActiveRed: {
     color: '#DC2626',
@@ -6383,7 +6202,7 @@ const styles = StyleSheet.create({
     height: 20,
     borderRadius: 10,
     paddingHorizontal: 6,
-    backgroundColor: '#0866FF',
+    backgroundColor: Colors.primary,
     alignItems: 'center',
     justifyContent: 'center',
   },

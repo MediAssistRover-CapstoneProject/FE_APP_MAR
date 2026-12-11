@@ -8,12 +8,13 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import {
-  AlertOctagon,
+  Bot,
+  MapPin,
   CheckCircle2,
   Clock,
   RefreshCw,
 } from 'lucide-react-native';
-import { Colors, Spacing, BorderRadius, Shadows } from '../../constants/theme';
+import { Colors } from '../../constants/theme';
 import { StaffHeader } from '../../components/common/StaffHeader';
 import { incidentApi } from '../../api/modules/incident.api';
 import { alertApi, isRestrictedIntrusion } from '../../api/modules/alert.api';
@@ -94,15 +95,17 @@ export const IncidentScreen: React.FC = () => {
 
   const getIncidentTitle = (type?: string) => {
     switch (type) {
+      case 'FALL':
+        return 'Phát hiện té ngã';
       case 'SUSPECTED_FALL':
-        return 'Cảnh báo AI: Phát hiện nghi té ngã';
+        return 'Nghi ngờ té ngã';
       case 'GESTURE_SOS':
-        return 'Cảnh báo AI: Cử chỉ tay cầu cứu';
+        return 'Cử chỉ cầu cứu';
       case 'SUSPECTED_SEIZURE':
-        return 'Cảnh báo AI: Nghi chuyển động co giật';
+        return 'Nghi ngờ co giật';
       case 'SOS':
       case 'SOS_BUTTON':
-        return 'Sự cố khẩn cấp SOS';
+        return 'Tín hiệu SOS';
       default:
         return type || 'Sự cố robot';
     }
@@ -110,30 +113,34 @@ export const IncidentScreen: React.FC = () => {
 
   return (
     <View style={styles.container}>
-      <StaffHeader />
-
+      <StaffHeader
+        title="Sự cố"
+        subtitle="Nhật ký vận hành robot"
+        rightAction={(
+          <TouchableOpacity
+            style={styles.refreshButton}
+            accessibilityRole="button"
+            accessibilityLabel="Tải lại sự cố"
+            disabled={isLoading}
+            onPress={fetchIncidents}
+          >
+            {isLoading ? <ActivityIndicator size="small" color={Colors.primary} /> : <RefreshCw size={18} color={Colors.primary} />}
+          </TouchableOpacity>
+        )}
+      />
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
-        <View style={styles.pageHeader}>
-          <Text style={styles.pageHeaderSub}>NHẬT KÝ VẬN HÀNH & KHẨN CẤP</Text>
-          <View style={styles.titleRow}>
-            <Text style={styles.pageTitle}>Quản lý sự cố Robot</Text>
-            <View style={styles.incidentCountBadge}>
-              <AlertOctagon size={12} color="#EF4444" />
-              <Text style={styles.incidentCountText}>{pendingCount} CẦN XỬ LÝ</Text>
-            </View>
-          </View>
-        </View>
-
         <View style={styles.filterRow}>
-          {[
+          {([
             { id: 'all', label: `Tất cả (${incidents.length})` },
             { id: 'pending', label: `Đang xử lý (${pendingCount})` },
             { id: 'resolved', label: `Đã giải quyết (${resolvedCount})` },
-          ].map((tab) => (
+          ] as const).map((tab) => (
             <TouchableOpacity
               key={tab.id}
               style={[styles.filterBtn, filter === tab.id && styles.filterBtnActive]}
-              onPress={() => setFilter(tab.id as any)}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: filter === tab.id }}
+              onPress={() => setFilter(tab.id)}
               activeOpacity={0.8}
             >
               <Text style={[styles.filterBtnText, filter === tab.id && styles.filterBtnTextActive]}>
@@ -147,7 +154,7 @@ export const IncidentScreen: React.FC = () => {
           {isLoading && <ActivityIndicator size="small" color={Colors.primary} />}
           {!isLoading && loadError && <Text style={styles.emptyText}>{loadError}</Text>}
           {!isLoading && !loadError && filteredIncidents.length === 0 && (
-            <Text style={styles.emptyText}>Backend chưa có sự cố phù hợp bộ lọc.</Text>
+            <Text style={styles.emptyText}>Chưa có sự cố trong mục này.</Text>
           )}
           {filteredIncidents.map((incident) => {
             const isHigh =
@@ -178,43 +185,23 @@ export const IncidentScreen: React.FC = () => {
                 ]}
               >
                 <View style={styles.incidentCardHeader}>
-                  <View style={styles.codeTag}>
-                    <Text style={styles.codeTagText}>Sự cố</Text>
+                  <View style={styles.cardIdentity}>
+                    <Text style={styles.incidentTitle}>{getIncidentTitle(incident.incidentType)}</Text>
+                    <Text style={styles.metaText}>{time}</Text>
                   </View>
-                  <View
-                    style={[
-                      styles.statusBadge,
-                      isResolved ? styles.statusBadgeResolved : styles.statusBadgeResolving,
-                    ]}
-                  >
-                    {isResolved ? (
-                      <CheckCircle2 size={12} color="#059669" />
-                    ) : (
-                      <Clock size={12} color="#D97706" />
-                    )}
-                    <Text
-                      style={[
-                        styles.statusBadgeText,
-                        isResolved ? { color: '#059669' } : { color: '#D97706' },
-                      ]}
-                    >
+                  <View style={[styles.statusBadge, isResolved ? styles.statusBadgeResolved : styles.statusBadgeResolving]}>
+                    {isResolved ? <CheckCircle2 size={13} color={Colors.successText} /> : <Clock size={13} color={Colors.danger} />}
+                    <Text style={[styles.statusBadgeText, { color: isResolved ? Colors.successText : Colors.danger }]}>
                       {statusLabel}
                     </Text>
                   </View>
                 </View>
-
-                <Text style={styles.incidentTitle}>{getIncidentTitle(incident.incidentType)}</Text>
-
                 <View style={styles.metaRow}>
-                  <Text style={styles.metaText}>
-                    🤖 {incident.robotId ? 'Đã gắn robot' : 'Chưa gắn robot'}
-                  </Text>
-                  <Text style={styles.metaDot}>•</Text>
-                  <Text style={styles.metaText}>📍 {location}</Text>
-                  <Text style={styles.metaDot}>•</Text>
-                  <Text style={styles.metaText}>🕒 {time}</Text>
+                  <MapPin size={14} color={Colors.textSecondary} />
+                  <Text style={styles.metaText}>{location}</Text>
+                  <Bot size={14} color={Colors.textSecondary} />
+                  <Text style={styles.metaText}>{incident.robotId ? 'Đã gắn robot' : 'Chưa gắn robot'}</Text>
                 </View>
-
                 <Text style={styles.incidentDesc}>
                   {userMessage(incident.description, 'Không có mô tả.')}
                 </Text>
@@ -222,182 +209,41 @@ export const IncidentScreen: React.FC = () => {
             );
           })}
         </View>
-
-        <TouchableOpacity style={styles.reportBtn} activeOpacity={0.85} onPress={fetchIncidents}>
-          <RefreshCw size={18} color="#FFFFFF" />
-          <Text style={styles.reportBtnText}>Tải lại sự cố từ Backend</Text>
-        </TouchableOpacity>
       </ScrollView>
     </View>
   );
 };
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: Colors.background,
-  },
-  scrollContent: {
-    padding: Spacing.md,
-    paddingBottom: 110,
-  },
-  pageHeader: {
-    marginBottom: Spacing.md,
-  },
-  pageHeaderSub: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#71717A',
-    letterSpacing: 0.8,
-    marginBottom: 4,
-  },
-  titleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  pageTitle: {
-    fontSize: 22,
-    fontWeight: '800',
-    color: Colors.textPrimary,
-  },
-  incidentCountBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: '#FEE2E2',
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: BorderRadius.full,
-  },
-  incidentCountText: {
-    fontSize: 11,
-    fontWeight: '800',
-    color: '#EF4444',
+  container: { flex: 1, backgroundColor: Colors.background },
+  scrollContent: { padding: 16, gap: 12 },
+  refreshButton: {
+    width: 44, height: 44, borderColor: Colors.border, borderWidth: 1, borderRadius: 10,
+    alignItems: 'center', justifyContent: 'center', backgroundColor: Colors.surface,
   },
   filterRow: {
-    flexDirection: 'row',
-    gap: 8,
-    marginBottom: Spacing.md,
-    flexWrap: 'wrap',
+    flexDirection: 'row', padding: 3, gap: 3, borderRadius: 11,
+    borderColor: Colors.border, borderWidth: 1, backgroundColor: '#EAF0F3',
   },
-  filterBtn: {
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: BorderRadius.full,
-    backgroundColor: '#FFFFFF',
-    borderWidth: 1,
-    borderColor: '#E4E4E7',
-    ...Shadows.sm,
-  },
-  filterBtnActive: {
-    backgroundColor: Colors.actionSurface,
-    borderColor: Colors.hero,
-  },
-  filterBtnText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#71717A',
-  },
-  filterBtnTextActive: {
-    color: '#FFFFFF',
-    fontWeight: '700',
-  },
-  listContainer: {
-    gap: 12,
-    marginBottom: Spacing.lg,
-  },
-  emptyText: {
-    paddingVertical: 32,
-    textAlign: 'center',
-    color: Colors.textMuted,
-    fontSize: 13,
-  },
+  filterBtn: { flex: 1, minHeight: 40, alignItems: 'center', justifyContent: 'center', padding: 3, borderRadius: 8 },
+  filterBtnActive: { backgroundColor: Colors.surface },
+  filterBtnText: { fontSize: 12, fontWeight: '600', textAlign: 'center', color: Colors.textSecondary },
+  filterBtnTextActive: { color: Colors.primary },
+  listContainer: { gap: 10 },
+  emptyText: { padding: 24, textAlign: 'center', color: Colors.textSecondary, fontSize: 14 },
   incidentCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: BorderRadius.card,
-    padding: 16,
-    borderWidth: 1,
-    borderColor: '#E4E4E7',
-    ...Shadows.card,
+    backgroundColor: Colors.surface, borderRadius: 15, borderWidth: 1,
+    borderColor: Colors.border, padding: 13, gap: 9,
   },
-  incidentCardHigh: {
-    borderColor: '#F87171',
-    borderWidth: 1.5,
-  },
-  incidentCardHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  codeTag: {
-    backgroundColor: '#F4F4F5',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: BorderRadius.full,
-  },
-  codeTagText: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: '#71717A',
-  },
-  statusBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: BorderRadius.full,
-  },
-  statusBadgeResolving: {
-    backgroundColor: '#FEF3C7',
-  },
-  statusBadgeResolved: {
-    backgroundColor: '#ECFDF5',
-  },
-  statusBadgeText: {
-    fontSize: 10,
-    fontWeight: '700',
-  },
-  incidentTitle: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: Colors.textPrimary,
-    marginBottom: 6,
-  },
-  metaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    marginBottom: 8,
-    flexWrap: 'wrap',
-  },
-  metaText: {
-    fontSize: 11,
-    color: '#71717A',
-  },
-  metaDot: {
-    color: '#D4D4D8',
-  },
-  incidentDesc: {
-    fontSize: 12,
-    color: '#52525B',
-    lineHeight: 18,
-  },
-  reportBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    backgroundColor: Colors.actionSurface,
-    borderRadius: BorderRadius.lg,
-    minHeight: 52,
-    ...Shadows.button,
-  },
-  reportBtnText: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: '#FFFFFF',
-  },
+  incidentCardHigh: { borderColor: '#EACBD3' },
+  incidentCardHeader: { flexDirection: 'row', alignItems: 'flex-start', gap: 8, flexWrap: 'wrap' },
+  cardIdentity: { flexGrow: 1, flexBasis: 150, gap: 3 },
+  incidentTitle: { color: Colors.textPrimary, fontWeight: '700', fontSize: 16 },
+  statusBadge: { flexDirection: 'row', alignItems: 'center', gap: 4, borderRadius: 30, paddingVertical: 4, paddingHorizontal: 8 },
+  statusBadgeResolving: { backgroundColor: Colors.dangerSurface },
+  statusBadgeResolved: { backgroundColor: Colors.successSurface },
+  statusBadgeText: { fontSize: 11, fontWeight: '700' },
+  metaRow: { flexDirection: 'row', gap: 5, flexWrap: 'wrap', alignItems: 'center' },
+  metaText: { color: Colors.textSecondary, fontSize: 12, lineHeight: 17 },
+  incidentDesc: { color: Colors.textPrimary, fontSize: 13, lineHeight: 19 },
 });

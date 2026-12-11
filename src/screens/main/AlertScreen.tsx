@@ -4173,45 +4173,43 @@ export const AlertScreen: React.FC = () => {
                           </View>
                         ) : null}
 
-                        <View style={styles.btnRow}>
-                          {sosCompletionPerm?.allowed ? (
-                            <TouchableOpacity
-                              style={[
-                                styles.blueBtn,
-                                { flex: 1.15 },
-                                isSubmittingDecision && { opacity: 0.6 },
-                              ]}
-                              onPress={() => handleOpenCompleteSosModal(linkedIncident, alertItem)}
-                              activeOpacity={0.85}
-                              disabled={isSubmittingDecision}
-                            >
-                              {isSubmittingDecision ? (
-                                <ActivityIndicator size="small" color="#FFFFFF" />
-                              ) : (
-                                <>
-                                  <CheckCircle2 size={15} color="#FFFFFF" />
-                                  <Text style={styles.blueBtnText}>Xác nhận kết thúc SOS</Text>
-                                </>
-                              )}
-                            </TouchableOpacity>
-                          ) : null}
+                        {sosCompletionPerm?.allowed || isCameraViewOnly ? (
+                          <View style={styles.btnRow}>
+                            {sosCompletionPerm?.allowed ? (
+                              <TouchableOpacity
+                                style={[
+                                  styles.blueBtn,
+                                  { flex: 1.15 },
+                                  isSubmittingDecision && { opacity: 0.6 },
+                                ]}
+                                onPress={() => handleOpenCompleteSosModal(linkedIncident, alertItem)}
+                                activeOpacity={0.85}
+                                disabled={isSubmittingDecision}
+                              >
+                                {isSubmittingDecision ? (
+                                  <ActivityIndicator size="small" color="#FFFFFF" />
+                                ) : (
+                                  <>
+                                    <CheckCircle2 size={15} color="#FFFFFF" />
+                                    <Text style={styles.blueBtnText}>Xác nhận kết thúc SOS</Text>
+                                  </>
+                                )}
+                              </TouchableOpacity>
+                            ) : null}
 
-                          <TouchableOpacity
-                            style={[styles.tealBtn, { flex: 0.9 }]}
-                            onPress={() =>
-                              isCameraViewOnly
-                                ? void openViewOnlyCameraForAlert(alertItem)
-                                : void handleAcceptSosCall(alertItem)
-                            }
-                            activeOpacity={0.8}
-                            disabled={inFlightAlertId === alertItem.alertId}
-                          >
-                            <Video size={15} color={Colors.textPrimary} />
-                            <Text style={styles.tealBtnText}>
-                              {isCameraViewOnly ? 'Xem lại camera robot' : 'Vào lại đàm thoại'}
-                            </Text>
-                          </TouchableOpacity>
-                        </View>
+                            {isCameraViewOnly ? (
+                              <TouchableOpacity
+                                style={[styles.tealBtn, { flex: 0.9 }]}
+                                onPress={() => void openViewOnlyCameraForAlert(alertItem)}
+                                activeOpacity={0.8}
+                                disabled={inFlightAlertId === alertItem.alertId}
+                              >
+                                <Video size={15} color={Colors.textPrimary} />
+                                <Text style={styles.tealBtnText}>Xem lại camera robot</Text>
+                              </TouchableOpacity>
+                            ) : null}
+                          </View>
+                        ) : null}
 
                         {!sosCompletionPerm?.allowed ? (
                           <Text style={styles.sosPermissionHint}>
@@ -4397,7 +4395,7 @@ export const AlertScreen: React.FC = () => {
                           )
                         )}
 
-                        {!isCameraViewOnly && (completedCall || !isOpen) && (
+                        {!isCameraViewOnly && !completedCall && !isOpen && (
                           <TouchableOpacity
                             style={styles.tealBtn}
                             onPress={() => void handleAcceptSosCall(alertItem)}
@@ -4616,7 +4614,11 @@ export const AlertScreen: React.FC = () => {
                 : null
             }
             location={getAlertLocation(selectedAlert)}
-            robotName={selectedAlert ? `Robot ${getAlertRobot(selectedAlert)}` : 'Robot'}
+            robotName={(() => {
+              if (!selectedAlert) return 'Robot';
+              const label = getAlertRobot(selectedAlert);
+              return /^robot\b/i.test(label) ? label : `Robot ${label}`;
+            })()}
             onAcknowledge={() => {
               fetchAlerts();
               fetchIncidents();

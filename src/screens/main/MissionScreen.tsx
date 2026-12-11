@@ -56,8 +56,10 @@ import {
   ScanLine,
   ArrowLeft,
   ArrowRight,
+  Calendar,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   ClipboardList,
   FileText,
   Plus,
@@ -122,6 +124,7 @@ import {
   formatJobStatusVi,
   formatPriorityVi,
   formatServiceRequestStatusVi,
+  groupDeliveryHistoryByMonthAndDay,
   organizeMissionTrackingFeed,
   resolveDeliveryRequestId,
 } from './deliveryQueueHelper';
@@ -367,6 +370,9 @@ export const MissionScreen: React.FC = () => {
   const [senderDeliveries, setSenderDeliveries] = useState<DeliveryResponse[]>([]);
   const [deliveriesMap, setDeliveriesMap] = useState<Record<string, DeliveryResponse>>({});
   const [trackingFilter, setTrackingFilter] = useState<'all' | 'active' | 'history'>('all');
+  const [selectedHistoryMonth, setSelectedHistoryMonth] = useState<string>('ALL');
+  const [collapsedHistoryMonths, setCollapsedHistoryMonths] = useState<Record<string, boolean>>({});
+  const [collapsedHistoryDays, setCollapsedHistoryDays] = useState<Record<string, boolean>>({});
   const [submissionBanner, setSubmissionBanner] = useState<{
     kind: 'queued' | 'running';
     title: string;
@@ -882,6 +888,14 @@ export const MissionScreen: React.FC = () => {
     [recentJobs, senderDeliveries]
   );
 
+  const historyTimeline = useMemo(
+    () =>
+      groupDeliveryHistoryByMonthAndDay(organizedFeed.historyJobs, {
+        selectedMonthKey: selectedHistoryMonth,
+      }),
+    [organizedFeed.historyJobs, selectedHistoryMonth]
+  );
+
   const getJobDisplayInfo = useCallback(
     (job: JobResponse) => {
       const d = job.serviceRequestId ? deliveriesMap[job.serviceRequestId] : undefined;
@@ -1187,6 +1201,9 @@ export const MissionScreen: React.FC = () => {
     setSubmissionBanner(null);
     setCancellingRequestId(null);
     setTrackingFilter('all');
+    setSelectedHistoryMonth('ALL');
+    setCollapsedHistoryMonths({});
+    setCollapsedHistoryDays({});
     trackingScrollOffset.current = 0;
     setSection('tracking');
     setCreateStep('route');
@@ -2534,42 +2551,309 @@ export const MissionScreen: React.FC = () => {
             )}
             {(trackingFilter === 'all' || trackingFilter === 'history') && organizedFeed.historyJobs.length > 0 && (
               <View style={styles.pipelineSectionGroup}>
-                <Text style={styles.pipelineSectionLabel}>LỊCH SỬ GẦN ĐÂY</Text>
-                <View style={styles.jobListSurface}>
-                  {organizedFeed.historyJobs.map((job, index) => {
-                    const info = getJobDisplayInfo(activeJob?.jobId === job.jobId ? activeJob : job);
-                    const MethodIcon = info.authMethod === 'FACE_VERIFICATION' ? Camera : QrCode;
-                    return (
-                      <TouchableOpacity
-                        key={job.jobId}
-                        style={[styles.jobItemCard, index > 0 && styles.rowDivider]}
-                        onPress={() => openJob(job.jobId)}
-                        accessibilityRole="button"
-                        activeOpacity={0.75}
+                <View style={styles.historySectionHeaderRow}>
+                  <Text style={styles.pipelineSectionLabel}>LỊCH SỬ THEO THÁNG & NGÀY</Text>
+                  <Text style={styles.historyHeaderMeta}>
+                    {historyTimeline.monthGroups.length} tháng · {organizedFeed.historyJobs.length} đợt
+                  </Text>
+                </View>
+
+                {historyTimeline.availableMonths.length > 1 && (
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.monthFilterRow}
+                  >
+                    <TouchableOpacity
+                      style={[
+                        styles.monthFilterChip,
+                        selectedHistoryMonth === 'ALL' && styles.monthFilterChipActive,
+                      ]}
+                      onPress={() => setSelectedHistoryMonth('ALL')}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: selectedHistoryMonth === 'ALL' }}
+                      activeOpacity={0.8}
+                    >
+                      <Text
+                        style={[
+                          styles.monthFilterChipText,
+                          selectedHistoryMonth === 'ALL' && styles.monthFilterChipTextActive,
+                        ]}
                       >
-                        <View style={styles.jobItemIconBox}><Package size={19} color={Colors.primaryDark} strokeWidth={1.8} /></View>
-                        <View style={styles.jobItemBody}>
-                          <Text style={styles.jobItemTitle} numberOfLines={2}>
-                            {userMessage(info.title, 'Nhiệm vụ giao hàng')}
+                        Tất cả tháng ({organizedFeed.historyJobs.length})
+                      </Text>
+                    </TouchableOpacity>
+                    {historyTimeline.availableMonths.map((monthOpt) => {
+                      const active = selectedHistoryMonth === monthOpt.monthKey;
+                      return (
+                        <TouchableOpacity
+                          key={monthOpt.monthKey}
+                          style={[styles.monthFilterChip, active && styles.monthFilterChipActive]}
+                          onPress={() => setSelectedHistoryMonth(monthOpt.monthKey)}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          activeOpacity={0.8}
+                        >
+                          <Text
+                            style={[
+                              styles.monthFilterChipText,
+                              active && styles.monthFilterChipTextActive,
+                            ]}
+                          >
+                            {monthOpt.shortMonthLabel} ({monthOpt.count})
                           </Text>
-                          <Text style={styles.jobItemRouteText} numberOfLines={2}>{info.route}</Text>
-                          <View style={styles.jobMeta}>
-                            <View style={[styles.jobItemStatusBadge, { backgroundColor: info.statusBg }]}>
-                              <View style={[styles.jobStatusDot, { backgroundColor: info.statusColor }]} />
-                              <Text style={[styles.jobItemStatusText, { color: info.statusColor }]}>{info.statusLabel}</Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </ScrollView>
+                )}
+
+                <View style={styles.historyMonthsStack}>
+                  {(() => {
+                    let visibleDayOrdinal = 0;
+                    return historyTimeline.visibleMonthGroups.map((monthGroup) => {
+                      const isMonthCollapsed = Boolean(collapsedHistoryMonths[monthGroup.monthKey]);
+                      const MonthChevron = isMonthCollapsed ? ChevronDown : ChevronUp;
+                      return (
+                        <View key={monthGroup.monthKey} style={styles.historyMonthBlock}>
+                          <TouchableOpacity
+                            style={styles.historyMonthHeader}
+                            onPress={() =>
+                              setCollapsedHistoryMonths((prev) => ({
+                                ...prev,
+                                [monthGroup.monthKey]: !isMonthCollapsed,
+                              }))
+                            }
+                            accessibilityRole="button"
+                            accessibilityState={{ expanded: !isMonthCollapsed }}
+                            activeOpacity={0.82}
+                          >
+                            <View style={styles.historyMonthHeaderLeft}>
+                              <View style={styles.historyMonthIconBadge}>
+                                <Calendar size={15} color={Colors.primaryDark} />
+                              </View>
+                              <View style={styles.flex}>
+                                <Text style={styles.historyMonthTitle} numberOfLines={1}>
+                                  {monthGroup.monthLabel}
+                                </Text>
+                                <Text style={styles.historyMonthSub} numberOfLines={1}>
+                                  {monthGroup.dayCount} ngày · {monthGroup.totalCount} đợt giao
+                                </Text>
+                              </View>
                             </View>
-                            <View style={styles.jobMethod}>
-                              <MethodIcon size={13} color={Colors.textSecondary} />
-                              <Text style={styles.jobMethodText}>
-                                {info.authMethod === 'FACE_VERIFICATION' ? 'QR + khuôn mặt' : 'Mã QR'}
-                              </Text>
+                            <View style={styles.historyMonthHeaderRight}>
+                              {monthGroup.succeededCount > 0 && (
+                                <View style={styles.historyMonthKpiSuccess}>
+                                  <Text style={styles.historyMonthKpiSuccessText}>
+                                    ✓ {monthGroup.succeededCount}
+                                  </Text>
+                                </View>
+                              )}
+                              {monthGroup.attentionCount > 0 && (
+                                <View style={styles.historyMonthKpiWarn}>
+                                  <Text style={styles.historyMonthKpiWarnText}>
+                                    ! {monthGroup.attentionCount}
+                                  </Text>
+                                </View>
+                              )}
+                              {monthGroup.cancelledOrFailedCount > 0 && (
+                                <View style={styles.historyMonthKpiMuted}>
+                                  <Text style={styles.historyMonthKpiMutedText}>
+                                    {monthGroup.cancelledOrFailedCount} hủy/lỗi
+                                  </Text>
+                                </View>
+                              )}
+                              <MonthChevron size={16} color={Colors.textSecondary} />
                             </View>
-                          </View>
+                          </TouchableOpacity>
+
+                          {!isMonthCollapsed && (
+                            <View style={styles.historyDaysStack}>
+                              {monthGroup.days.map((dayGroup) => {
+                                const dayOrderIdx = visibleDayOrdinal;
+                                visibleDayOrdinal += 1;
+                                const isDayCollapsed =
+                                  collapsedHistoryDays[dayGroup.dateKey] ?? dayOrderIdx >= 4;
+                                const DayChevron = isDayCollapsed ? ChevronDown : ChevronUp;
+                                const daySummaryParts = [
+                                  dayGroup.isToday || dayGroup.isYesterday ? dayGroup.shortDateLabel : '',
+                                  dayGroup.succeededCount > 0 ? `${dayGroup.succeededCount} hoàn tất` : '',
+                                  dayGroup.attentionCount > 0 ? `${dayGroup.attentionCount} cần kiểm tra` : '',
+                                  dayGroup.cancelledOrFailedCount > 0
+                                    ? `${dayGroup.cancelledOrFailedCount} hủy/lỗi`
+                                    : '',
+                                ].filter(Boolean);
+                                const dayCompactSubtitle =
+                                  daySummaryParts.length > 0 ? daySummaryParts.join(' · ') : dayGroup.subtitle;
+
+                                return (
+                                  <View key={dayGroup.dateKey} style={styles.historyDayCard}>
+                                    <TouchableOpacity
+                                      style={[
+                                        styles.historyDayHeader,
+                                        !isDayCollapsed && styles.historyDayHeaderExpanded,
+                                        dayGroup.isToday && styles.historyDayHeaderToday,
+                                      ]}
+                                      onPress={() =>
+                                        setCollapsedHistoryDays((prev) => ({
+                                          ...prev,
+                                          [dayGroup.dateKey]: !isDayCollapsed,
+                                        }))
+                                      }
+                                      accessibilityRole="button"
+                                      accessibilityState={{ expanded: !isDayCollapsed }}
+                                      activeOpacity={0.82}
+                                    >
+                                      <View
+                                        style={[
+                                          styles.historyDayCalLeaf,
+                                          dayGroup.isToday && styles.historyDayCalLeafToday,
+                                        ]}
+                                      >
+                                        <Text
+                                          style={[
+                                            styles.historyDayCalWeekday,
+                                            dayGroup.isToday && styles.historyDayCalWeekdayToday,
+                                          ]}
+                                        >
+                                          {dayGroup.weekdayShortLabel}
+                                        </Text>
+                                        <Text
+                                          style={[
+                                            styles.historyDayCalNumber,
+                                            dayGroup.isToday && styles.historyDayCalNumberToday,
+                                          ]}
+                                        >
+                                          {dayGroup.dayNumberLabel}
+                                        </Text>
+                                      </View>
+
+                                      <View style={styles.flex}>
+                                        <Text style={styles.historyDayTitle} numberOfLines={1}>
+                                          {dayGroup.title}
+                                        </Text>
+                                        <Text style={styles.historyDaySub} numberOfLines={1}>
+                                          {dayCompactSubtitle}
+                                        </Text>
+                                      </View>
+
+                                      <View style={styles.historyDayHeaderRight}>
+                                        <View style={styles.historyDayCountPill}>
+                                          <Text style={styles.historyDayCountText}>
+                                            {dayGroup.totalCount} đợt
+                                          </Text>
+                                        </View>
+                                        <DayChevron size={15} color={Colors.textSecondary} />
+                                      </View>
+                                    </TouchableOpacity>
+
+                                    {!isDayCollapsed &&
+                                      dayGroup.entries.map((entry, idx) => {
+                                        const effectiveJob =
+                                          activeJob?.jobId === entry.job.jobId ? activeJob : entry.job;
+                                        const info = getJobDisplayInfo(effectiveJob);
+                                        const MethodIcon =
+                                          info.authMethod === 'FACE_VERIFICATION' ? Camera : QrCode;
+                                        const st = String(effectiveJob.status || '').toUpperCase();
+                                        const iconBg =
+                                          st === 'SUCCEEDED'
+                                            ? '#ECFDF5'
+                                            : st === 'CANCELLED'
+                                            ? '#F1F5F9'
+                                            : st === 'FAILED'
+                                            ? '#FEF2F2'
+                                            : st === 'RECOVERY_REQUIRED'
+                                            ? '#FFF7ED'
+                                            : '#EDF5FA';
+
+                                        return (
+                                          <TouchableOpacity
+                                            key={entry.job.jobId}
+                                            style={[styles.historyEntryRow, idx > 0 && styles.rowDivider]}
+                                            onPress={() => openJob(entry.job.jobId)}
+                                            accessibilityRole="button"
+                                            activeOpacity={0.75}
+                                          >
+                                            <View style={[styles.historyEntryIconBox, { backgroundColor: iconBg }]}>
+                                              {st === 'SUCCEEDED' ? (
+                                                <CheckCircle2 size={16} color="#047857" strokeWidth={2.1} />
+                                              ) : st === 'CANCELLED' ? (
+                                                <X size={16} color="#64748B" strokeWidth={2.1} />
+                                              ) : st === 'FAILED' ? (
+                                                <AlertCircle size={16} color="#B42318" strokeWidth={2.1} />
+                                              ) : st === 'RECOVERY_REQUIRED' ? (
+                                                <AlertCircle size={16} color="#C2410C" strokeWidth={2.1} />
+                                              ) : (
+                                                <Package size={16} color={Colors.primaryDark} strokeWidth={1.9} />
+                                              )}
+                                            </View>
+
+                                            <View style={styles.jobItemBody}>
+                                              <View style={styles.historyEntryTopRow}>
+                                                <Text style={styles.historyEntryTitle} numberOfLines={1}>
+                                                  {userMessage(info.title, 'Nhiệm vụ giao hàng')}
+                                                </Text>
+                                                {!!entry.timeLabel && (
+                                                  <View style={styles.historyEntryTimeWrap}>
+                                                    <Clock size={11} color="#64748B" />
+                                                    <Text style={styles.historyEntryTimeText}>
+                                                      {entry.timeLabel}
+                                                    </Text>
+                                                  </View>
+                                                )}
+                                              </View>
+
+                                              <Text style={styles.historyEntryRoute} numberOfLines={1}>
+                                                {info.route}
+                                                {info.recipientName ? ` · ${info.recipientName}` : ''}
+                                              </Text>
+
+                                              <View style={styles.jobMeta}>
+                                                <View
+                                                  style={[
+                                                    styles.jobItemStatusBadge,
+                                                    { backgroundColor: info.statusBg },
+                                                  ]}
+                                                >
+                                                  <View
+                                                    style={[
+                                                      styles.jobStatusDot,
+                                                      { backgroundColor: info.statusColor },
+                                                    ]}
+                                                  />
+                                                  <Text
+                                                    style={[
+                                                      styles.jobItemStatusText,
+                                                      { color: info.statusColor },
+                                                    ]}
+                                                  >
+                                                    {info.statusLabel}
+                                                  </Text>
+                                                </View>
+                                                <View style={styles.jobMethod}>
+                                                  <MethodIcon size={12} color="#64748B" />
+                                                  <Text style={styles.jobMethodText}>
+                                                    {info.authMethod === 'FACE_VERIFICATION'
+                                                      ? 'QR + khuôn mặt'
+                                                      : 'Mã QR'}
+                                                  </Text>
+                                                </View>
+                                              </View>
+                                            </View>
+
+                                            <ChevronRight size={16} color="#94A3B8" />
+                                          </TouchableOpacity>
+                                        );
+                                      })}
+                                  </View>
+                                );
+                              })}
+                            </View>
+                          )}
                         </View>
-                        <ChevronRight size={17} color={Colors.textMuted} />
-                      </TouchableOpacity>
-                    );
-                  })}
+                      );
+                    });
+                  })()}
                 </View>
               </View>
             )}
@@ -5286,5 +5570,270 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '700',
     color: '#FFFFFF',
+  },
+  historySectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 2,
+  },
+  historyHeaderMeta: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: '#64748B',
+    fontVariant: ['tabular-nums'],
+  },
+  monthFilterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingVertical: 2,
+  },
+  monthFilterChip: {
+    minHeight: 34,
+    paddingHorizontal: 12,
+    borderRadius: 999,
+    backgroundColor: Colors.surface,
+    borderWidth: 1,
+    borderColor: '#D5E3ED',
+    justifyContent: 'center',
+  },
+  monthFilterChipActive: {
+    backgroundColor: Colors.heroSurface,
+    borderColor: Colors.heroSurface,
+  },
+  monthFilterChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#485D71',
+  },
+  monthFilterChipTextActive: {
+    color: '#FFFFFF',
+  },
+  historyMonthsStack: {
+    gap: 14,
+  },
+  historyMonthBlock: {
+    gap: 10,
+  },
+  historyMonthHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    backgroundColor: '#EAF2F8',
+    borderWidth: 1,
+    borderColor: '#CEE0ED',
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  historyMonthHeaderLeft: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+  },
+  historyMonthIconBadge: {
+    width: 30,
+    height: 30,
+    borderRadius: 9,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#D5E5F1',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  historyMonthTitle: {
+    fontSize: 14.5,
+    fontWeight: '800',
+    color: Colors.heroSurface,
+  },
+  historyMonthSub: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: '#526478',
+    marginTop: 1,
+  },
+  historyMonthHeaderRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    flexShrink: 0,
+  },
+  historyMonthKpiSuccess: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 999,
+    backgroundColor: '#D1FAE5',
+  },
+  historyMonthKpiSuccessText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#047857',
+    fontVariant: ['tabular-nums'],
+  },
+  historyMonthKpiWarn: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 999,
+    backgroundColor: '#FFEDD5',
+  },
+  historyMonthKpiWarnText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#C2410C',
+    fontVariant: ['tabular-nums'],
+  },
+  historyMonthKpiMuted: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 999,
+    backgroundColor: '#E2E8F0',
+  },
+  historyMonthKpiMutedText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#475569',
+    fontVariant: ['tabular-nums'],
+  },
+  historyDaysStack: {
+    gap: 10,
+  },
+  historyDayCard: {
+    backgroundColor: Colors.surface,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#D9E4EC',
+    overflow: 'hidden',
+    ...Shadows.sm,
+  },
+  historyDayHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    backgroundColor: '#F8FBFE',
+  },
+  historyDayHeaderExpanded: {
+    borderBottomWidth: 1,
+    borderBottomColor: '#E6EDF2',
+  },
+  historyDayHeaderToday: {
+    backgroundColor: '#F0F8FD',
+  },
+  historyDayCalLeaf: {
+    width: 38,
+    height: 38,
+    borderRadius: 10,
+    backgroundColor: '#E6F1F8',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  historyDayCalLeafToday: {
+    backgroundColor: Colors.primaryDark,
+  },
+  historyDayCalWeekday: {
+    fontSize: 9.5,
+    fontWeight: '700',
+    color: Colors.primaryDark,
+    lineHeight: 11,
+    textTransform: 'uppercase',
+  },
+  historyDayCalWeekdayToday: {
+    color: '#BAE6FD',
+  },
+  historyDayCalNumber: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: Colors.heroSurface,
+    lineHeight: 18,
+    fontVariant: ['tabular-nums'],
+  },
+  historyDayCalNumberToday: {
+    color: '#FFFFFF',
+  },
+  historyDayTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#132D41',
+  },
+  historyDaySub: {
+    fontSize: 11.5,
+    fontWeight: '500',
+    color: '#526478',
+    marginTop: 1,
+  },
+  historyDayHeaderRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
+  historyDayCountPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    backgroundColor: '#EBF2F7',
+  },
+  historyDayCountText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: Colors.primaryDark,
+    fontVariant: ['tabular-nums'],
+  },
+  historyEntryRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 10.5,
+    gap: 10,
+    backgroundColor: '#FFFFFF',
+  },
+  historyEntryIconBox: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    alignSelf: 'flex-start',
+    marginTop: 1,
+  },
+  historyEntryTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  historyEntryTitle: {
+    flex: 1,
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: '700',
+    color: '#132D41',
+  },
+  historyEntryTimeWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    flexShrink: 0,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+    backgroundColor: '#F1F5F9',
+  },
+  historyEntryTimeText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#475569',
+    fontVariant: ['tabular-nums'],
+  },
+  historyEntryRoute: {
+    fontSize: 12.5,
+    lineHeight: 17,
+    color: '#485D71',
   },
 });

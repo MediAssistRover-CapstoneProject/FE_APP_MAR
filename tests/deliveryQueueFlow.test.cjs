@@ -207,6 +207,10 @@ test('6. dispatchApi.cancelServiceRequest gửi body { reason } theo CancelReque
 test('7. Static guards: MissionScreen & MapScreen kết nối đúng queue helper, reset form và sửa bug MapScreen', () => {
   const missionSrc = readFile('src/screens/main/MissionScreen.tsx');
   assert.match(missionSrc, /organizeMissionTrackingFeed/);
+  assert.match(missionSrc, /groupDeliveryHistoryByMonthAndDay/);
+  assert.match(missionSrc, /selectedHistoryMonth/);
+  assert.match(missionSrc, /collapsedHistoryMonths/);
+  assert.match(missionSrc, /collapsedHistoryDays/);
   assert.match(missionSrc, /getMissionTrackingListPollingPlan/);
   assert.match(missionSrc, /resetCreateFormAfterSubmit/);
   assert.match(missionSrc, /handleCancelQueuedRequest/);
@@ -219,4 +223,94 @@ test('7. Static guards: MissionScreen & MapScreen kết nối đúng queue helpe
   assert.match(mapSrc, /formatServiceRequestStatusVi/);
   assert.match(mapSrc, /handleCancelServiceRequest/);
   assert.equal(mapSrc.includes('req.request?.requestId'), false);
+});
+
+test('8. groupDeliveryHistoryByMonthAndDay chia đúng theo Tháng -> Ngày -> từng đợt giao hàng theo giờ Việt Nam', () => {
+  const nowMs = Date.UTC(2026, 11, 11, 6, 30, 0); // 13:30 ngày 11/12/2026 (UTC+7)
+  const jobs = [
+    // Hôm nay 11/12/2026 (2 đợt: 09:05 SUCCEEDED, 11:20 CANCELLED)
+    { jobId: 'j-today-ok', status: 'SUCCEEDED', endedAt: '2026-12-11T02:05:00Z' },
+    { jobId: 'j-today-cancel', status: 'CANCELLED', endedAt: '2026-12-11T04:20:00Z' },
+    // Hôm qua 10/12/2026 (1 RECOVERY_REQUIRED + 1 FAILED)
+    { jobId: 'j-yest-fail', status: 'FAILED', endedAt: '2026-12-10T10:15:00Z' },
+    { jobId: 'j-yest-rec', status: 'RECOVERY_REQUIRED', startedAt: '2026-12-10T03:00:00Z' },
+    // Ngày cũ hơn trong tháng 12: 05/12/2026
+    { jobId: 'j-dec5', status: 'SUCCEEDED', queuedAt: '2026-12-05T01:45:00Z' },
+    // Tháng trước: 28/11/2026
+    { jobId: 'j-nov28', status: 'SUCCEEDED', endedAt: '2026-11-28T08:30:00Z' },
+    // Thiếu timestamp -> nhóm unknown ở cuối
+    { jobId: 'j-unknown', status: 'CANCELLED' },
+  ];
+
+  const grouped = queueHelper.groupDeliveryHistoryByMonthAndDay(jobs, {
+    nowMs,
+    tzOffsetMinutes: 420,
+    selectedMonthKey: 'ALL',
+  });
+
+  assert.deepEqual(
+    grouped.monthGroups.map((m) => m.monthKey),
+    ['2026-12', '2026-11', 'unknown']
+  );
+  assert.deepEqual(
+    grouped.availableMonths.map((m) => [m.shortMonthLabel, m.count]),
+    [
+      ['T12/2026', 5],
+      ['T11/2026', 1],
+      ['Khác', 1],
+    ]
+  );
+
+  const decMonth = grouped.monthGroups[0];
+  assert.equal(decMonth.monthLabel, 'Tháng 12 / 2026');
+  assert.equal(decMonth.dayCount, 3);
+  assert.equal(decMonth.totalCount, 5);
+  assert.equal(decMonth.succeededCount, 2);
+  assert.equal(decMonth.attentionCount, 1);
+  assert.equal(decMonth.cancelledOrFailedCount, 2);
+
+  const today = decMonth.days[0];
+  assert.equal(today.dateKey, '2026-12-11');
+  assert.equal(today.title, 'Hôm nay');
+  assert.equal(today.dayNumberLabel, '11');
+  assert.equal(today.weekdayShortLabel, 'T6');
+  assert.equal(today.isToday, true);
+  assert.equal(today.totalCount, 2);
+  assert.equal(today.succeededCount, 1);
+  assert.equal(today.cancelledOrFailedCount, 1);
+  assert.deepEqual(
+    today.entries.map((e) => [e.job.jobId, e.timeLabel]),
+    [
+      ['j-today-cancel', '11:20'],
+      ['j-today-ok', '09:05'],
+    ]
+  );
+
+  // Hôm qua đặt RECOVERY_REQUIRED lên đầu trong ngày
+  const yesterday = decMonth.days[1];
+  assert.equal(yesterday.dateKey, '2026-12-10');
+  assert.equal(yesterday.title, 'Hôm qua');
+  assert.equal(yesterday.isYesterday, true);
+  assert.deepEqual(
+    yesterday.entries.map((e) => e.job.jobId),
+    ['j-yest-rec', 'j-yest-fail']
+  );
+
+  // Lọc theo tháng cụ thể và fallback an toàn nếu selectedMonthKey không tồn tại
+  const filteredNov = queueHelper.groupDeliveryHistoryByMonthAndDay(jobs, {
+    nowMs,
+    tzOffsetMinutes: 420,
+    selectedMonthKey: '2026-11',
+  });
+  assert.deepEqual(
+    filteredNov.visibleMonthGroups.map((m) => m.monthKey),
+    ['2026-11']
+  );
+
+  const filteredMissing = queueHelper.groupDeliveryHistoryByMonthAndDay(jobs, {
+    nowMs,
+    tzOffsetMinutes: 420,
+    selectedMonthKey: '2025-01',
+  });
+  assert.equal(filteredMissing.visibleMonthGroups.length, 3);
 });

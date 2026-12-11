@@ -1,28 +1,33 @@
 import React from 'react';
 import {
-  View,
-  Text,
-  StyleSheet,
-  TouchableOpacity,
+  ActivityIndicator,
   Modal,
   ScrollView,
-  Dimensions,
-  ActivityIndicator,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+  useWindowDimensions,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
-  X,
+  AlertOctagon,
   AlertTriangle,
   ArrowLeft,
-  AlertOctagon,
+  Camera,
   CheckCircle2,
-  Video,
+  Clock,
+  FileText,
+  Info,
+  MapPin,
   Navigation,
+  ShieldAlert,
+  Video,
   XCircle,
 } from 'lucide-react-native';
-import { Colors, Spacing, BorderRadius, Shadows } from '../../constants/theme';
 import { userMessage } from '../../api/userMessage';
 import { AlertResponse, IncidentResponse } from '../../api/types';
-import { useAuthStore } from '../../store/useAuthStore';
+import { Colors, Shadows, Spacing } from '../../constants/theme';
 import {
   classifyEmergencyAlertKind,
   EmergencyAlertKind,
@@ -31,9 +36,7 @@ import {
   SosCompletionPermission,
   SosDecisionPermission,
 } from '../../screens/main/sosDecision';
-
-const { width: SCREEN_W } = Dimensions.get('window');
-const VIDEO_H = SCREEN_W * 0.58;
+import { useAuthStore } from '../../store/useAuthStore';
 
 interface FallDetectionModalProps {
   visible: boolean;
@@ -59,23 +62,74 @@ interface FallDetectionModalProps {
   robotName?: string;
 }
 
-interface EventItem {
-  id: number;
-  icon: string;
-  title: string;
-  time: string;
-  statusDot: '#EF4444' | '#10B981' | '#F59E0B';
+type IncidentStatusKey =
+  | 'OPEN'
+  | 'ACKNOWLEDGED'
+  | 'IN_PROGRESS'
+  | 'RESOLVED'
+  | 'CLOSED'
+  | 'FALSE_ALARM';
+
+function normalizeRobotDisplayName(rawName: string): string {
+  const cleaned = userMessage(rawName, 'Robot').trim();
+  const deduped = cleaned.replace(/^(robot)(\s+robot\b)+/i, '$1').trim();
+  return deduped || 'Robot';
+}
+
+function getHeroAppearance(
+  status: IncidentStatusKey,
+  isGestureSos: boolean,
+): { bg: string; badgeText: string; isTerminalPositive: boolean } {
+  switch (status) {
+    case 'CLOSED':
+      return { bg: '#334155', badgeText: 'ĐÃ ĐÓNG SỰ CỐ', isTerminalPositive: true };
+    case 'FALSE_ALARM':
+      return { bg: '#475569', badgeText: 'BÁO NHẦM', isTerminalPositive: true };
+    case 'RESOLVED':
+      return { bg: '#166534', badgeText: 'ĐÃ GIẢI QUYẾT', isTerminalPositive: true };
+    case 'IN_PROGRESS':
+      return { bg: Colors.heroSurface, badgeText: 'ĐANG XỬ LÝ SỰ CỐ', isTerminalPositive: false };
+    case 'OPEN':
+    case 'ACKNOWLEDGED':
+    default:
+      return {
+        bg: Colors.danger,
+        badgeText: isGestureSos ? 'CẢNH BÁO CỬ CHỈ SOS' : 'CẢNH BÁO TÉ NGÃ',
+        isTerminalPositive: false,
+      };
+  }
+}
+
+function getMetricStatusLabel(status: IncidentStatusKey): string {
+  switch (status) {
+    case 'IN_PROGRESS':
+      return 'Đang xử lý';
+    case 'RESOLVED':
+      return 'Đã giải quyết';
+    case 'FALSE_ALARM':
+      return 'Báo nhầm';
+    case 'CLOSED':
+      return 'Đã đóng';
+    case 'OPEN':
+    case 'ACKNOWLEDGED':
+    default:
+      return 'Chờ xác minh';
+  }
+}
+
+function getDetectionSourceLabel(source: unknown): string {
+  if (source === 'PATROL_VISION_AI') return 'Tuần tra tự động';
+  if (source === 'CONTINUOUS_VISION_AI') return 'Camera liên tục';
+  return 'Camera AI robot';
 }
 
 export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
   visible,
   onClose,
-  onAcknowledge,
   onStartCall,
   onStartCameraView,
   alertItem,
   incident,
-  incidentId,
   alertKind,
   completedCameraView,
   decisionPermission,
@@ -88,17 +142,18 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
   onOpenMapRoute,
   locationSummary,
   location = 'Chưa có vị trí từ Backend',
-  robotName = 'Robot chưa xác định',
+  robotName = 'Robot',
 }) => {
   const { user } = useAuthStore();
+  const insets = useSafeAreaInsets();
+  const { width: screenWidth } = useWindowDimensions();
 
   const resolvedKind = alertKind || classifyEmergencyAlertKind(alertItem, incident);
   const isGestureSos = resolvedKind === 'AUTO_GESTURE_SOS';
-  const resolvedIncidentId = incident?.incidentId || alertItem?.incidentId || incidentId;
-  const incidentStatus: 'OPEN' | 'ACKNOWLEDGED' | 'IN_PROGRESS' | 'RESOLVED' | 'CLOSED' | 'FALSE_ALARM' =
-    (incident?.status as any) ||
+  const incidentStatus: IncidentStatusKey =
+    (incident?.status as IncidentStatusKey) ||
     (alertItem?.status === 'RESOLVED' || alertItem?.status === 'CLOSED'
-      ? (alertItem.status as any)
+      ? (alertItem.status as IncidentStatusKey)
       : alertItem?.status === 'ACKNOWLEDGED'
       ? 'ACKNOWLEDGED'
       : 'OPEN');
@@ -110,8 +165,12 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
       : typeof dataJson?.metrics?.confidence === 'number'
       ? `${(dataJson.metrics.confidence * 100).toFixed(1)}%`
       : null;
-  const displayRobot = userMessage(robotName, 'Robot');
+
+  const displayRobot = normalizeRobotDisplayName(robotName);
   const displayLocation = userMessage(dataJson?.map_name || location, 'Khu vực bệnh viện');
+  const statusLabel = getMetricStatusLabel(incidentStatus);
+  const detectionSourceLabel = getDetectionSourceLabel(dataJson?.source);
+  const hero = getHeroAppearance(incidentStatus, isGestureSos);
 
   const eventTimeStr = alertItem?.createdAt
     ? new Date(alertItem.createdAt).toLocaleTimeString('vi-VN', {
@@ -121,43 +180,12 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
       })
     : 'Vừa xong';
 
-  const eventsList: EventItem[] = [
-    {
-      id: 1,
-      icon: '📷',
-      title: isGestureSos
-        ? `AI phát hiện cử chỉ SOS${confidencePct ? ` · Độ tin cậy ${confidencePct}` : ''}`
-        : `AI phát hiện dấu hiệu nghi té ngã${confidencePct ? ` · Độ tin cậy ${confidencePct}` : ''}`,
-      time: eventTimeStr,
-      statusDot: '#EF4444',
-    },
-    {
-      id: 2,
-      icon: '🔎',
-      title: 'Hệ thống đã ghi nhận sự kiện cần nhân viên xác minh.',
-      time: eventTimeStr,
-      statusDot: '#F59E0B',
-    },
-    {
-      id: 3,
-      icon: '📄',
-      title: userMessage(
-        alertItem?.message,
-        isGestureSos
-          ? `CẢNH BÁO AI: ${displayRobot} tại '${displayLocation}' phát hiện cử chỉ cầu cứu SOS.`
-          : `CẢNH BÁO AI: ${displayRobot} tại '${displayLocation}' phát hiện người có dấu hiệu té ngã.`
-      ),
-      time: eventTimeStr,
-      statusDot: '#10B981',
-    },
-    {
-      id: 4,
-      icon: '🛡️',
-      title: 'Staff cần bấm "Xem camera robot" rồi bấm "Xác nhận sự cố" hoặc "Báo nhầm" ngay khi camera đang hiển thị',
-      time: eventTimeStr,
-      statusDot: '#10B981',
-    },
-  ];
+  const alertMessage = userMessage(
+    alertItem?.message,
+    isGestureSos
+      ? `CẢNH BÁO AI: ${displayRobot} tại '${displayLocation}' phát hiện cử chỉ cầu cứu SOS.`
+      : `CẢNH BÁO AI: ${displayRobot} tại '${displayLocation}' phát hiện người có dấu hiệu té ngã.`,
+  );
 
   const handleTriggerCameraView = () => {
     onClose();
@@ -171,6 +199,8 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
   const isClosedOrFalseAlarm =
     incidentStatus === 'CLOSED' || incidentStatus === 'FALSE_ALARM';
   const isResolvedPendingClose = incidentStatus === 'RESOLVED';
+  const isTerminalPreview = isClosedOrFalseAlarm || isResolvedPendingClose;
+
   const fallActionState = getFallConfirmationActionState({
     alertKind: resolvedKind,
     incident,
@@ -179,113 +209,200 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
     decisionPermission,
   });
 
+  const cameraHeaderStatus = isTerminalPreview
+    ? 'Đã kết thúc'
+    : incidentStatus === 'IN_PROGRESS'
+    ? 'Đang xử lý'
+    : completedCameraView
+    ? 'Đã kiểm tra camera'
+    : 'Chờ kiểm tra camera';
+
+  const previewHeight = Math.min(196, Math.round(screenWidth * 0.48));
+  const hasSecondaryActions = Boolean(onOpenMapRoute) || Boolean(decisionPermission?.allowed);
+
   return (
     <Modal visible={visible} animationType="slide" transparent={false} onRequestClose={onClose}>
       <View style={styles.container}>
         {/* ===== TOP BAR ===== */}
-        <View style={styles.header}>
-          <TouchableOpacity onPress={onClose} style={styles.backBtnHeader} activeOpacity={0.7}>
+        <View style={[styles.header, { paddingTop: Math.max(insets.top, 12) }]}>
+          <TouchableOpacity onPress={onClose} style={styles.backBtnHeader} activeOpacity={0.75}>
             <ArrowLeft size={16} color={Colors.primary} />
             <Text style={styles.backBtnHeaderText}>Quay lại</Text>
           </TouchableOpacity>
 
           <View style={styles.headerCenter}>
             <Text style={styles.brandText}>MEDIASSISTROVER · STAFF</Text>
-            <Text style={styles.staffName}>{user?.fullName || 'Nhân viên'}</Text>
+            <Text style={styles.staffName} numberOfLines={1}>
+              {user?.fullName || 'Nhân viên'}
+            </Text>
           </View>
 
-          <TouchableOpacity onPress={onClose} style={styles.closeBtn} activeOpacity={0.7}>
-            <X size={18} color="#64748B" />
-          </TouchableOpacity>
+          <View style={styles.headerSpacer} />
         </View>
 
-        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
-          {/* ===== URGENT BANNER ===== */}
-          <View style={styles.urgentBanner}>
-            <View style={styles.urgentIconBox}>
-              <AlertTriangle size={24} color="#EF4444" strokeWidth={2.5} />
-            </View>
-            <View style={styles.urgentTextBox}>
-              <View style={styles.drillTag}>
-                <View style={styles.drillDot} />
-                <Text style={styles.drillTagText}>
-                  {incidentStatus === 'IN_PROGRESS'
-                    ? 'ĐANG XỬ LÝ SỰ CỐ (IN_PROGRESS)'
-                    : incidentStatus === 'RESOLVED' || incidentStatus === 'CLOSED'
-                    ? 'ĐÃ XỬ LÝ XONG'
-                    : incidentStatus === 'FALSE_ALARM'
-                    ? 'BÁO NHẦM (FALSE_ALARM)'
-                    : isGestureSos
-                    ? 'CẢNH BÁO SOS TỰ ĐỘNG (GESTURE_SOS)'
-                    : 'CẢNH BÁO TÉ NGÃ MỚI (SUSPECTED_FALL)'}
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={[
+            styles.scrollBody,
+            { paddingBottom: Math.max(insets.bottom, 20) + 16 },
+          ]}
+        >
+          {/* ===== HERO BANNER ===== */}
+          <View style={[styles.urgentBanner, { backgroundColor: hero.bg }]}>
+            <View style={styles.heroTopRow}>
+              <View style={styles.heroPill}>
+                <View style={styles.heroPillDot} />
+                <Text style={styles.heroPillText} numberOfLines={1}>
+                  {hero.badgeText}
                 </Text>
               </View>
-              <Text style={styles.urgentTitle}>
-                {isGestureSos
-                  ? 'Phát hiện tín hiệu SOS tự động từ camera AI'
-                  : 'Phát hiện người có dấu hiệu té ngã'}
-              </Text>
-              <Text style={styles.urgentSub}>{displayLocation} · {displayRobot}</Text>
+
+              <View style={styles.heroTimeChip}>
+                <Clock size={12} color="#FFFFFF" />
+                <Text style={styles.heroTimeText} numberOfLines={1}>
+                  {eventTimeStr}
+                </Text>
+              </View>
             </View>
-            <View style={styles.urgentTimerBox}>
-              <Text style={styles.urgentTimerText}>{eventTimeStr}</Text>
-              <Text style={styles.urgentTimerLabel}>PHÁT HIỆN</Text>
+
+            <View style={styles.heroMainRow}>
+              <View style={styles.urgentIconBox}>
+                {hero.isTerminalPositive ? (
+                  <CheckCircle2 size={22} color="#FFFFFF" strokeWidth={2.4} />
+                ) : (
+                  <AlertTriangle size={22} color="#FFFFFF" strokeWidth={2.4} />
+                )}
+              </View>
+
+              <View style={styles.urgentTextBox}>
+                <Text style={styles.urgentTitle}>
+                  {isGestureSos
+                    ? 'Phát hiện cử chỉ cầu cứu SOS'
+                    : 'Phát hiện người có dấu hiệu té ngã'}
+                </Text>
+                <View style={styles.heroSubtitleRow}>
+                  <MapPin size={13} color="rgba(255, 255, 255, 0.88)" />
+                  <Text style={styles.urgentSub} numberOfLines={1}>
+                    {displayLocation} · {displayRobot}
+                  </Text>
+                </View>
+              </View>
             </View>
           </View>
 
-          {/* ===== AI CAMERA LIVE CARD ===== */}
+          {/* ===== AI CAMERA CARD ===== */}
           <View style={styles.aiCard}>
-            {/* Header */}
             <View style={styles.aiCardHeader}>
               <View style={styles.aiHeaderLeft}>
-                <View style={styles.redDot} />
-                <Text style={styles.aiHeaderText}>CAMERA AI · DỮ LIỆU TỪ VISION BE</Text>
+                <Camera size={14} color={Colors.heroSurface} />
+                <Text style={styles.aiHeaderText} numberOfLines={1}>
+                  CAMERA AI
+                </Text>
               </View>
-              <View style={styles.aiHeaderRight}>
-                <View style={styles.greenDot} />
-                <Text style={styles.aiStatusText}>Đối tượng cần xác minh</Text>
+
+              <View
+                style={[
+                  styles.aiStatusPill,
+                  isTerminalPreview && styles.aiStatusPillMuted,
+                ]}
+              >
+                <View
+                  style={[
+                    styles.aiStatusDot,
+                    {
+                      backgroundColor: isTerminalPreview
+                        ? '#64748B'
+                        : completedCameraView
+                        ? '#16A34A'
+                        : '#0284C7',
+                    },
+                  ]}
+                />
+                <Text
+                  style={[
+                    styles.aiStatusText,
+                    isTerminalPreview && styles.aiStatusTextMuted,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {cameraHeaderStatus}
+                </Text>
               </View>
             </View>
 
-            {/* Video View with Bounding Box */}
-            <View style={styles.videoBox}>
-              <View style={styles.boundingBox}>
-                <View style={styles.boundingTag}>
-                  <Text style={styles.boundingTagText}>
-                    {isGestureSos ? 'CỬ CHỈ CẦU CỨU' : 'DẤU HIỆU TÉ NGÃ'}
+            {isTerminalPreview ? (
+              <View style={[styles.previewStage, styles.previewStageMuted, { height: previewHeight }]}>
+                <View style={styles.previewBadgeChip}>
+                  <Text style={styles.previewBadgeText} numberOfLines={1}>
+                    {isGestureSos ? 'Cử chỉ cầu cứu' : 'Nghi té ngã'}
                     {confidencePct ? ` · ${confidencePct}` : ''}
                   </Text>
                 </View>
 
-                <View style={styles.fallenPersonSilhouette}>
-                  <View style={styles.headSilhouette} />
-                  <View style={styles.bodySilhouette} />
+                <View style={styles.previewLaunchCircleMuted}>
+                  <Video size={24} color="#94A3B8" />
                 </View>
+                <Text style={styles.previewTitleMuted}>Phiên cảnh báo đã kết thúc</Text>
+                <Text style={styles.previewSub} numberOfLines={1}>
+                  Trạng thái hiện tại: {statusLabel}
+                </Text>
               </View>
+            ) : (
+              <TouchableOpacity
+                style={[styles.previewStage, { height: previewHeight }]}
+                onPress={handleTriggerCameraView}
+                activeOpacity={0.86}
+              >
+                {/* 4 góc khung ngắm camera */}
+                <View style={[styles.bracket, styles.bracketTopLeft]} pointerEvents="none" />
+                <View style={[styles.bracket, styles.bracketTopRight]} pointerEvents="none" />
+                <View style={[styles.bracket, styles.bracketBottomLeft]} pointerEvents="none" />
+                <View style={[styles.bracket, styles.bracketBottomRight]} pointerEvents="none" />
 
-              <View style={styles.recTag}>
-                <Text style={styles.recText}>ĐANG XEM ●</Text>
-              </View>
-            </View>
+                <View style={styles.previewBadgeChip}>
+                  <Text style={styles.previewBadgeText} numberOfLines={1}>
+                    {isGestureSos ? 'Cử chỉ cầu cứu' : 'Nghi té ngã'}
+                    {confidencePct ? ` · ${confidencePct}` : ''}
+                  </Text>
+                </View>
 
-            {/* AI Metrics Row */}
+                <View style={styles.previewLaunchCircle}>
+                  <Video size={26} color="#FFFFFF" />
+                </View>
+                <Text style={styles.previewTitle}>
+                  {completedCameraView || incidentStatus === 'IN_PROGRESS'
+                    ? 'Chạm để xem lại camera robot'
+                    : 'Chạm để mở camera trực tiếp'}
+                </Text>
+                <Text style={styles.previewSub} numberOfLines={1}>
+                  Chỉ xem hình ảnh · Không bật âm thanh
+                </Text>
+              </TouchableOpacity>
+            )}
+
             <View style={styles.metricsRow}>
               <View style={styles.metricCol}>
-                <Text style={styles.metricLabel}>PHÂN TÍCH</Text>
+                <Text style={styles.metricLabel} numberOfLines={1}>
+                  ĐỘ TIN CẬY
+                </Text>
                 <Text style={styles.metricVal} numberOfLines={1}>
-                  Hình ảnh
+                  {confidencePct || 'AI Vision'}
                 </Text>
               </View>
               <View style={styles.metricDivider} />
               <View style={styles.metricCol}>
-                <Text style={styles.metricLabel}>TRẠNG THÁI</Text>
+                <Text style={styles.metricLabel} numberOfLines={1}>
+                  TRẠNG THÁI
+                </Text>
                 <Text style={styles.metricVal} numberOfLines={1}>
-                  Chờ xác minh
+                  {statusLabel}
                 </Text>
               </View>
               <View style={styles.metricDivider} />
               <View style={styles.metricCol}>
-                <Text style={styles.metricLabel}>KHU VỰC</Text>
+                <Text style={styles.metricLabel} numberOfLines={1}>
+                  KHU VỰC
+                </Text>
                 <Text style={styles.metricVal} numberOfLines={1}>
                   {displayLocation}
                 </Text>
@@ -294,47 +411,31 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
           </View>
 
           {locationSummary ? (
-            <View style={{ backgroundColor: '#F0F9FF', borderRadius: 12, padding: 12, borderWidth: 1, borderColor: '#BAE6FD', marginBottom: 12 }}>
-              <Text style={{ fontSize: 12, color: '#0369A1', fontWeight: '700' }}>
-                📍 {locationSummary}
-              </Text>
+            <View style={styles.locationSummaryBanner}>
+              <MapPin size={15} color="#0369A1" style={{ marginTop: 1 }} />
+              <Text style={styles.locationSummaryText}>{locationSummary}</Text>
             </View>
           ) : null}
 
-          {/* ===== BỘ NÚT ĐIỀU HÀNH XỬ LÝ SỰ CỐ TỰ ĐỘNG (CHỈ XEM CAMERA -> XÁC NHẬN -> KẾT THÚC -> ĐÓNG) ===== */}
+          {/* ===== BỘ NÚT ĐIỀU HÀNH XỬ LÝ SỰ CỐ ===== */}
           <View style={styles.actionButtonGroup}>
-            {!isClosedOrFalseAlarm && !isResolvedPendingClose && (
-              <TouchableOpacity
-                style={styles.directCallBtn}
-                onPress={handleTriggerCameraView}
-                activeOpacity={0.85}
-              >
-                <Video size={18} color="#FFFFFF" />
-                <Text style={styles.directCallBtnText}>
-                  {completedCameraView || incidentStatus === 'IN_PROGRESS'
-                    ? 'Xem lại camera robot'
-                    : 'Xem camera robot'}
-                </Text>
-              </TouchableOpacity>
-            )}
-
             {isClosedOrFalseAlarm ? (
-              <View style={styles.acknowledgeBtn}>
-                <AlertOctagon size={20} color="#FFFFFF" />
-                <Text style={styles.acknowledgeBtnText}>
+              <View style={styles.terminalStatusCard}>
+                <AlertOctagon size={18} color="#475569" />
+                <Text style={styles.terminalStatusText}>
                   {incidentStatus === 'FALSE_ALARM'
                     ? 'Đã đóng (Báo nhầm)'
-                    : 'Đã đóng hoàn tất (CLOSED)'}
+                    : 'Đã đóng hoàn tất'}
                 </Text>
               </View>
             ) : isResolvedPendingClose ? (
               <>
-                <View style={{ backgroundColor: '#ECFDF5', borderRadius: 12, padding: 12, borderWidth: 1, borderColor: '#86EFAC' }}>
-                  <Text style={{ fontSize: 12, color: '#065F46', fontWeight: '700' }}>
-                    Đã giải quyết sự cố (RESOLVED) · Đang chờ đóng hoàn tất (CLOSED)
+                <View style={styles.resolvedNoticeBox}>
+                  <Text style={styles.resolvedNoticeTitle}>
+                    Đã giải quyết sự cố · Chờ đóng hoàn tất
                   </Text>
                   {incident?.resolutionNote ? (
-                    <Text style={{ fontSize: 11, color: '#047857', marginTop: 4 }}>
+                    <Text style={styles.resolvedNoticeNote}>
                       Ghi chú: {incident.resolutionNote}
                     </Text>
                   ) : null}
@@ -352,12 +453,14 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
                     ) : (
                       <>
                         <CheckCircle2 size={16} color="#FFFFFF" />
-                        <Text style={styles.resolveBtnText}>Xác nhận kết thúc SOS (Thử đóng lại)</Text>
+                        <Text style={styles.resolveBtnText}>
+                          Xác nhận kết thúc SOS (Thử đóng lại)
+                        </Text>
                       </>
                     )}
                   </TouchableOpacity>
                 ) : (
-                  <Text style={{ fontSize: 12, color: Colors.textSecondary, fontWeight: '600' }}>
+                  <Text style={styles.permissionHint}>
                     {completionPermission?.reason ||
                       'Chỉ ADMIN hoặc nhân viên được phân công xử lý SOS mới có quyền đóng sự cố.'}
                   </Text>
@@ -367,7 +470,7 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
               <>
                 {onOpenMapRoute && (
                   <TouchableOpacity
-                    style={[styles.acknowledgeBtn, { backgroundColor: '#0284C7' }]}
+                    style={styles.mapRouteBtn}
                     onPress={() => {
                       onClose();
                       onOpenMapRoute();
@@ -375,7 +478,7 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
                     activeOpacity={0.85}
                   >
                     <Navigation size={18} color="#FFFFFF" />
-                    <Text style={styles.acknowledgeBtnText}>Xem đường đến SOS</Text>
+                    <Text style={styles.primaryCtaText}>Xem đường đến SOS</Text>
                   </TouchableOpacity>
                 )}
 
@@ -399,115 +502,188 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
                     )}
                   </TouchableOpacity>
                 ) : (
-                  <Text style={{ fontSize: 12, color: Colors.textSecondary, fontWeight: '600' }}>
+                  <Text style={styles.permissionHint}>
                     {completionPermission?.reason ||
                       'Chỉ ADMIN hoặc nhân viên được phân công xử lý SOS mới có quyền kết thúc sự cố.'}
                   </Text>
                 )}
+
+                <TouchableOpacity
+                  style={styles.secondaryOutlineBtn}
+                  onPress={handleTriggerCameraView}
+                  activeOpacity={0.85}
+                >
+                  <Video size={16} color={Colors.actionSurface} />
+                  <Text style={styles.secondaryOutlineBtnText}>Xem lại camera robot</Text>
+                </TouchableOpacity>
               </>
             ) : (
               <>
-                {onOpenMapRoute && (
-                  <TouchableOpacity
-                    style={[styles.acknowledgeBtn, { backgroundColor: '#0369A1' }]}
-                    onPress={() => {
-                      onClose();
-                      onOpenMapRoute();
-                    }}
-                    activeOpacity={0.85}
-                  >
-                    <Navigation size={18} color="#FFFFFF" />
-                    <Text style={styles.acknowledgeBtnText}>Xem vị trí trên bản đồ</Text>
-                  </TouchableOpacity>
-                )}
-
-                {decisionPermission?.allowed ? (
-                  <View style={styles.subActionRow}>
-                    <TouchableOpacity
-                      style={[styles.acknowledgeBtn, { flex: 1.25 }]}
-                      onPress={() => {
-                        if (fallActionState.requiresCameraReopen) {
-                          handleTriggerCameraView();
-                        } else {
-                          onConfirmIncident?.();
-                        }
-                      }}
-                      disabled={isSubmittingDecision}
-                      activeOpacity={0.85}
-                    >
-                      {isSubmittingDecision ? (
-                        <ActivityIndicator size="small" color="#FFFFFF" />
-                      ) : (
-                        <>
-                          {fallActionState.requiresCameraReopen ? (
-                            <Video size={16} color="#FFFFFF" />
-                          ) : (
-                            <CheckCircle2 size={16} color="#FFFFFF" />
-                          )}
-                          <Text style={styles.acknowledgeBtnText}>
-                            {fallActionState.primaryActionLabel}
-                          </Text>
-                        </>
-                      )}
-                    </TouchableOpacity>
-
-                    <TouchableOpacity
-                      style={[styles.falseAlarmBtn, { flex: 0.9 }]}
-                      onPress={() => {
-                        onClose();
-                        onRequestFalseAlarm?.();
-                      }}
-                      disabled={isSubmittingDecision}
-                      activeOpacity={0.8}
-                    >
-                      <XCircle size={16} color={Colors.danger} />
-                      <Text style={styles.falseAlarmBtnText}>Báo nhầm</Text>
-                    </TouchableOpacity>
-                  </View>
-                ) : (
-                  <Text style={{ fontSize: 12, color: Colors.textSecondary, fontWeight: '600' }}>
-                    {decisionPermission?.reason ||
-                      'Chỉ ADMIN hoặc nhân viên được phân công xử lý SOS mới có quyền xác nhận sự cố.'}
+                <TouchableOpacity
+                  style={styles.directCallBtn}
+                  onPress={handleTriggerCameraView}
+                  activeOpacity={0.85}
+                >
+                  <Video size={18} color="#FFFFFF" />
+                  <Text style={styles.directCallBtnText}>
+                    {completedCameraView ? 'Xem lại camera robot' : 'Xem camera robot'}
                   </Text>
+                </TouchableOpacity>
+
+                {fallActionState.requiresCameraReopen ? (
+                  <>
+                    {hasSecondaryActions && (
+                      <View style={styles.subActionRow}>
+                        {onOpenMapRoute ? (
+                          <TouchableOpacity
+                            style={styles.mapOutlineBtn}
+                            onPress={() => {
+                              onClose();
+                              onOpenMapRoute();
+                            }}
+                            activeOpacity={0.85}
+                          >
+                            <Navigation size={15} color="#0369A1" />
+                            <Text style={styles.mapOutlineBtnText} numberOfLines={1}>
+                              Xem vị trí trên bản đồ
+                            </Text>
+                          </TouchableOpacity>
+                        ) : null}
+
+                        {decisionPermission?.allowed ? (
+                          <TouchableOpacity
+                            style={styles.falseAlarmBtn}
+                            onPress={() => {
+                              onClose();
+                              onRequestFalseAlarm?.();
+                            }}
+                            disabled={isSubmittingDecision}
+                            activeOpacity={0.8}
+                          >
+                            <XCircle size={15} color={Colors.danger} />
+                            <Text style={styles.falseAlarmBtnText} numberOfLines={1}>
+                              Báo nhầm
+                            </Text>
+                          </TouchableOpacity>
+                        ) : null}
+                      </View>
+                    )}
+
+                    {!decisionPermission?.allowed && (
+                      <Text style={styles.permissionHint}>
+                        {decisionPermission?.reason ||
+                          'Chỉ ADMIN hoặc nhân viên được phân công xử lý SOS mới có quyền xác nhận sự cố.'}
+                      </Text>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {decisionPermission?.allowed ? (
+                      <View style={styles.subActionRow}>
+                        <TouchableOpacity
+                          style={[styles.confirmDangerBtn, { flex: 1.25 }]}
+                          onPress={() => onConfirmIncident?.()}
+                          disabled={isSubmittingDecision}
+                          activeOpacity={0.85}
+                        >
+                          {isSubmittingDecision ? (
+                            <ActivityIndicator size="small" color="#FFFFFF" />
+                          ) : (
+                            <>
+                              <CheckCircle2 size={16} color="#FFFFFF" />
+                              <Text style={styles.primaryCtaText}>
+                                {fallActionState.primaryActionLabel}
+                              </Text>
+                            </>
+                          )}
+                        </TouchableOpacity>
+
+                        <TouchableOpacity
+                          style={[styles.falseAlarmBtn, { flex: 0.9 }]}
+                          onPress={() => {
+                            onClose();
+                            onRequestFalseAlarm?.();
+                          }}
+                          disabled={isSubmittingDecision}
+                          activeOpacity={0.8}
+                        >
+                          <XCircle size={16} color={Colors.danger} />
+                          <Text style={styles.falseAlarmBtnText}>Báo nhầm</Text>
+                        </TouchableOpacity>
+                      </View>
+                    ) : (
+                      <Text style={styles.permissionHint}>
+                        {decisionPermission?.reason ||
+                          'Chỉ ADMIN hoặc nhân viên được phân công xử lý SOS mới có quyền xác nhận sự cố.'}
+                      </Text>
+                    )}
+
+                    {onOpenMapRoute && (
+                      <TouchableOpacity
+                        style={styles.mapOutlineBtnFull}
+                        onPress={() => {
+                          onClose();
+                          onOpenMapRoute();
+                        }}
+                        activeOpacity={0.85}
+                      >
+                        <Navigation size={16} color="#0369A1" />
+                        <Text style={styles.mapOutlineBtnText}>Xem vị trí trên bản đồ</Text>
+                      </TouchableOpacity>
+                    )}
+                  </>
                 )}
 
-                {fallActionState.helperMessage && (
-                  <View style={{ backgroundColor: '#EFF6FF', borderRadius: 12, padding: 12, borderWidth: 1, borderColor: '#BFDBFE' }}>
-                    <Text style={{ fontSize: 12, color: '#1E3A8A', fontWeight: '600', lineHeight: 18 }}>
-                      {fallActionState.helperMessage}
-                    </Text>
+                {fallActionState.helperMessage ? (
+                  <View style={styles.helperCallout}>
+                    <Info size={16} color="#1D4ED8" style={{ marginTop: 2 }} />
+                    <Text style={styles.helperCalloutText}>{fallActionState.helperMessage}</Text>
                   </View>
-                )}
+                ) : null}
               </>
             )}
           </View>
 
-          {/* ===== EVENT TIMELINE (CHÙM SỰ KIỆN) ===== */}
-          <Text style={styles.sectionTitle}>DỮ LIỆU TỪ MÁY CHỦ</Text>
-          <View style={styles.eventsList}>
-            {eventsList.map((event) => (
-              <View key={event.id} style={styles.eventItem}>
-                <View style={styles.eventIconCircle}>
-                  <Text style={{ fontSize: 16 }}>{event.icon}</Text>
-                </View>
-                <View style={styles.eventTextBox}>
-                  <Text style={styles.eventTitle}>{event.title}</Text>
-                  <Text style={styles.eventTime}>{event.time}</Text>
-                </View>
-                <View style={[styles.eventDot, { backgroundColor: event.statusDot }]} />
+          {/* ===== THÔNG TIN CHI TIẾT ===== */}
+          <Text style={styles.sectionTitle}>THÔNG TIN CHI TIẾT</Text>
+          <View style={styles.detailsCard}>
+            <View style={styles.detailRow}>
+              <View style={styles.detailIconCircle}>
+                <FileText size={16} color={Colors.actionSurface} />
               </View>
-            ))}
-          </View>
+              <View style={styles.detailTextBox}>
+                <Text style={styles.detailLabel}>NỘI DUNG</Text>
+                <Text style={styles.detailValue}>{alertMessage}</Text>
+              </View>
+            </View>
 
-          {/* ===== NÚT THOÁT RA XEM CÁC GIAO DIỆN KHÁC ===== */}
-          <TouchableOpacity
-            style={styles.exitBottomBtn}
-            onPress={onClose}
-            activeOpacity={0.8}
-          >
-            <ArrowLeft size={16} color={Colors.textPrimary} />
-            <Text style={styles.exitBottomBtnText}>Đóng & Quay lại màn hình chính</Text>
-          </TouchableOpacity>
+            <View style={styles.detailDivider} />
+
+            <View style={styles.detailRow}>
+              <View style={styles.detailIconCircle}>
+                <ShieldAlert size={16} color="#DC2626" />
+              </View>
+              <View style={styles.detailTextBox}>
+                <Text style={styles.detailLabel}>NGUỒN PHÁT HIỆN</Text>
+                <Text style={styles.detailValue}>
+                  {detectionSourceLabel}
+                  {confidencePct ? ` · Độ tin cậy ${confidencePct}` : ''}
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.detailDivider} />
+
+            <View style={styles.detailRow}>
+              <View style={styles.detailIconCircle}>
+                <Clock size={16} color="#0F766E" />
+              </View>
+              <View style={styles.detailTextBox}>
+                <Text style={styles.detailLabel}>THỜI ĐIỂM</Text>
+                <Text style={styles.detailValue}>{eventTimeStr}</Text>
+              </View>
+            </View>
+          </View>
         </ScrollView>
       </View>
     </Modal>
@@ -518,24 +694,25 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: Colors.background,
-    paddingTop: 50,
   },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: Spacing.md,
-    paddingBottom: Spacing.sm,
+    paddingBottom: Spacing.sm + 2,
     backgroundColor: '#FFFFFF',
     borderBottomWidth: 1,
     borderBottomColor: Colors.border,
   },
   backBtnHeader: {
+    width: 82,
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: 4,
     backgroundColor: Colors.surfaceMuted,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingVertical: 8,
     borderRadius: 12,
     borderWidth: 1,
@@ -547,98 +724,113 @@ const styles = StyleSheet.create({
     color: Colors.textPrimary,
   },
   headerCenter: {
+    flex: 1,
     alignItems: 'center',
+    paddingHorizontal: 8,
   },
-  brandText: { fontSize: 9, fontWeight: '700', color: Colors.textMuted, letterSpacing: 0.6 },
-  staffName: { fontSize: 14, fontWeight: '700', color: Colors.textPrimary },
-  closeBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: Colors.surfaceMuted,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: Colors.border,
+  brandText: {
+    fontSize: 9,
+    fontWeight: '700',
+    color: Colors.textMuted,
+    letterSpacing: 0.6,
+  },
+  staffName: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: Colors.textPrimary,
+  },
+  headerSpacer: {
+    width: 82,
   },
   scrollBody: {
     padding: Spacing.md,
-    paddingBottom: 50,
   },
   urgentBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: Colors.danger,
     borderRadius: 20,
     padding: 16,
     marginBottom: Spacing.md,
+    gap: 12,
     ...Shadows.hero,
+  },
+  heroTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  heroPill: {
+    flexShrink: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.22)',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+    gap: 6,
+  },
+  heroPillDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: '#FDE047',
+  },
+  heroPillText: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#FFFFFF',
+    letterSpacing: 0.4,
+  },
+  heroTimeChip: {
+    flexShrink: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(0, 0, 0, 0.24)',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  heroTimeText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#FFFFFF',
+    fontVariant: ['tabular-nums'],
+  },
+  heroMainRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
   },
   urgentIconBox: {
     width: 44,
     height: 44,
     borderRadius: 14,
-    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    backgroundColor: 'rgba(255, 255, 255, 0.22)',
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 12,
   },
   urgentTextBox: {
     flex: 1,
-  },
-  drillTag: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(255, 255, 255, 0.22)',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
-    alignSelf: 'flex-start',
-    marginBottom: 4,
+    minWidth: 0,
     gap: 4,
   },
-  drillDot: {
-    width: 5,
-    height: 5,
-    borderRadius: 2.5,
-    backgroundColor: '#FDE047',
-  },
-  drillTagText: {
-    fontSize: 9,
-    fontWeight: '800',
-    color: '#FFFFFF',
-    letterSpacing: 0.5,
-  },
   urgentTitle: {
-    fontSize: 16,
+    fontSize: 17,
+    lineHeight: 22,
     fontWeight: '800',
     color: '#FFFFFF',
-    marginBottom: 2,
     letterSpacing: -0.2,
   },
-  urgentSub: {
-    fontSize: 12,
-    color: '#FEE2E2',
-    fontWeight: '500',
-  },
-  urgentTimerBox: {
+  heroSubtitleRow: {
+    flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: 'rgba(0, 0, 0, 0.25)',
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderRadius: 12,
+    gap: 4,
   },
-  urgentTimerText: {
-    fontSize: 13,
-    fontWeight: '800',
-    color: '#FFFFFF',
-  },
-  urgentTimerLabel: {
-    fontSize: 8,
-    fontWeight: '700',
-    color: '#FECACA',
-    letterSpacing: 0.5,
-    marginTop: 2,
+  urgentSub: {
+    flex: 1,
+    fontSize: 12.5,
+    color: 'rgba(255, 255, 255, 0.92)',
+    fontWeight: '600',
   },
   aiCard: {
     backgroundColor: '#FFFFFF',
@@ -654,118 +846,162 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     paddingHorizontal: Spacing.md,
-    paddingVertical: Spacing.sm,
+    paddingVertical: 10,
     backgroundColor: Colors.surfaceMuted,
     borderBottomWidth: 1,
     borderBottomColor: Colors.border,
+    gap: 8,
   },
   aiHeaderLeft: {
+    flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-  },
-  redDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
-    backgroundColor: Colors.danger,
   },
   aiHeaderText: {
     fontSize: 11,
-    fontWeight: '700',
-    color: Colors.textSecondary,
-    letterSpacing: 0.5,
+    fontWeight: '800',
+    color: Colors.heroSurface,
+    letterSpacing: 0.6,
   },
-  aiHeaderRight: {
+  aiStatusPill: {
+    flexShrink: 0,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
+    gap: 5,
+    backgroundColor: '#E0F2FE',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
   },
-  greenDot: {
+  aiStatusPillMuted: {
+    backgroundColor: '#E2E8F0',
+  },
+  aiStatusDot: {
     width: 6,
     height: 6,
     borderRadius: 3,
-    backgroundColor: '#24A148',
   },
   aiStatusText: {
     fontSize: 11,
-    fontWeight: '600',
-    color: '#166534',
+    fontWeight: '700',
+    color: '#075985',
   },
-  videoBox: {
-    height: VIDEO_H,
-    backgroundColor: '#0A0F1D',
+  aiStatusTextMuted: {
+    color: '#475569',
+  },
+  previewStage: {
+    backgroundColor: '#0F172A',
     justifyContent: 'center',
     alignItems: 'center',
+    paddingHorizontal: Spacing.lg,
     position: 'relative',
   },
-  boundingBox: {
-    width: VIDEO_H * 0.75,
-    height: VIDEO_H * 0.58,
-    borderWidth: 2,
-    borderColor: Colors.danger,
-    borderRadius: 10,
-    position: 'relative',
-    justifyContent: 'center',
-    alignItems: 'center',
+  previewStageMuted: {
+    backgroundColor: '#1E293B',
   },
-  boundingTag: {
+  bracket: {
     position: 'absolute',
-    top: -12,
-    left: 8,
-    backgroundColor: Colors.danger,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
+    width: 18,
+    height: 18,
+    borderColor: 'rgba(125, 211, 252, 0.55)',
   },
-  boundingTagText: {
-    fontSize: 9,
+  bracketTopLeft: {
+    top: 14,
+    left: 14,
+    borderTopWidth: 2.5,
+    borderLeftWidth: 2.5,
+    borderTopLeftRadius: 6,
+  },
+  bracketTopRight: {
+    top: 14,
+    right: 14,
+    borderTopWidth: 2.5,
+    borderRightWidth: 2.5,
+    borderTopRightRadius: 6,
+  },
+  bracketBottomLeft: {
+    bottom: 14,
+    left: 14,
+    borderBottomWidth: 2.5,
+    borderLeftWidth: 2.5,
+    borderBottomLeftRadius: 6,
+  },
+  bracketBottomRight: {
+    bottom: 14,
+    right: 14,
+    borderBottomWidth: 2.5,
+    borderRightWidth: 2.5,
+    borderBottomRightRadius: 6,
+  },
+  previewBadgeChip: {
+    position: 'absolute',
+    top: 12,
+    left: 22,
+    backgroundColor: 'rgba(220, 38, 38, 0.92)',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  previewBadgeText: {
+    fontSize: 10,
     fontWeight: '800',
     color: '#FFFFFF',
+    letterSpacing: 0.3,
   },
-  fallenPersonSilhouette: {
-    flexDirection: 'row',
+  previewLaunchCircle: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: Colors.actionSurface,
+    borderWidth: 2,
+    borderColor: 'rgba(125, 211, 252, 0.65)',
     alignItems: 'center',
-    gap: 6,
+    justifyContent: 'center',
+    marginBottom: 10,
+    marginTop: 8,
   },
-  headSilhouette: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    backgroundColor: 'rgba(239, 68, 68, 0.4)',
-    borderWidth: 1.5,
-    borderColor: Colors.danger,
+  previewLaunchCircleMuted: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: 'rgba(148, 163, 184, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(148, 163, 184, 0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 10,
+    marginTop: 8,
   },
-  bodySilhouette: {
-    width: 58,
-    height: 18,
-    borderRadius: 6,
-    backgroundColor: 'rgba(239, 68, 68, 0.4)',
-    borderWidth: 1.5,
-    borderColor: Colors.danger,
-  },
-  recTag: {
-    position: 'absolute',
-    bottom: 8,
-    left: 10,
-    backgroundColor: 'rgba(0,0,0,0.6)',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
-  },
-  recText: {
-    fontSize: 9,
+  previewTitle: {
+    fontSize: 14,
     fontWeight: '700',
-    color: Colors.danger,
+    color: '#F8FAFC',
+    textAlign: 'center',
+  },
+  previewTitleMuted: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#CBD5E1',
+    textAlign: 'center',
+  },
+  previewSub: {
+    fontSize: 12,
+    color: '#94A3B8',
+    marginTop: 3,
+    textAlign: 'center',
   },
   metricsRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-around',
-    paddingVertical: Spacing.md,
+    paddingVertical: 12,
+    paddingHorizontal: 8,
     backgroundColor: '#FFFFFF',
   },
   metricCol: {
+    flex: 1,
+    paddingHorizontal: 6,
     alignItems: 'center',
   },
   metricLabel: {
@@ -776,31 +1012,37 @@ const styles = StyleSheet.create({
     marginBottom: 2,
   },
   metricVal: {
-    fontSize: 12,
+    fontSize: 12.5,
     fontWeight: '700',
     color: Colors.textPrimary,
+    textAlign: 'center',
   },
   metricDivider: {
     width: 1,
-    height: 20,
+    height: 22,
     backgroundColor: Colors.border,
   },
-  actionButtonGroup: {
-    marginBottom: Spacing.md,
-    gap: 10,
-  },
-  acknowledgeBtn: {
+  locationSummaryBanner: {
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: Colors.danger,
-    borderRadius: 16,
-    height: 52,
-    gap: Spacing.xs + 2,
-    ...Shadows.button,
+    alignItems: 'flex-start',
+    gap: 8,
+    backgroundColor: '#F0F9FF',
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#BAE6FD',
+    marginBottom: Spacing.md,
   },
-  acknowledgeBtnDone: {
-    backgroundColor: Colors.actionSurface,
+  locationSummaryText: {
+    flex: 1,
+    fontSize: 12.5,
+    color: '#0369A1',
+    fontWeight: '700',
+    lineHeight: 18,
+  },
+  actionButtonGroup: {
+    marginBottom: Spacing.md + 2,
+    gap: 10,
   },
   directCallBtn: {
     height: 52,
@@ -813,22 +1055,87 @@ const styles = StyleSheet.create({
     ...Shadows.button,
   },
   directCallBtnText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
+  mapRouteBtn: {
+    height: 50,
+    borderRadius: 16,
+    backgroundColor: '#0284C7',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    ...Shadows.button,
+  },
+  confirmDangerBtn: {
+    height: 48,
+    borderRadius: 14,
+    backgroundColor: Colors.danger,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    ...Shadows.button,
+  },
+  primaryCtaText: {
     fontSize: 14,
     fontWeight: '700',
     color: '#FFFFFF',
   },
-  acknowledgeBtnText: {
-    fontSize: 14,
+  secondaryOutlineBtn: {
+    height: 46,
+    borderRadius: 14,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#BAE6FD',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+  },
+  secondaryOutlineBtnText: {
+    fontSize: 13.5,
     fontWeight: '700',
-    color: '#FFFFFF',
+    color: Colors.actionSurface,
   },
   subActionRow: {
     flexDirection: 'row',
     gap: 10,
-    marginTop: 4,
+  },
+  mapOutlineBtn: {
+    flex: 1.25,
+    height: 46,
+    borderRadius: 14,
+    backgroundColor: '#F0F9FF',
+    borderWidth: 1,
+    borderColor: '#BAE6FD',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+    gap: 6,
+  },
+  mapOutlineBtnFull: {
+    height: 46,
+    borderRadius: 14,
+    backgroundColor: '#F0F9FF',
+    borderWidth: 1,
+    borderColor: '#BAE6FD',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  mapOutlineBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#0369A1',
+    flexShrink: 1,
   },
   falseAlarmBtn: {
-    flex: 1,
+    flex: 0.85,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -836,7 +1143,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#FECACA',
     borderRadius: 14,
-    height: 48,
+    height: 46,
+    paddingHorizontal: 10,
     gap: 6,
   },
   falseAlarmBtnText: {
@@ -845,7 +1153,6 @@ const styles = StyleSheet.create({
     color: Colors.danger,
   },
   resolveBtn: {
-    flex: 1.5,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -853,81 +1160,120 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     height: 48,
     gap: 6,
+    ...Shadows.button,
   },
   resolveBtnText: {
-    fontSize: 13,
+    fontSize: 14,
     fontWeight: '700',
     color: '#FFFFFF',
+  },
+  terminalStatusCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 14,
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+  },
+  terminalStatusText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#334155',
+  },
+  resolvedNoticeBox: {
+    backgroundColor: '#ECFDF5',
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+  },
+  resolvedNoticeTitle: {
+    fontSize: 12.5,
+    color: '#065F46',
+    fontWeight: '700',
+  },
+  resolvedNoticeNote: {
+    fontSize: 12,
+    color: '#047857',
+    marginTop: 4,
+  },
+  permissionHint: {
+    fontSize: 12,
+    color: Colors.textSecondary,
+    fontWeight: '600',
+    lineHeight: 17,
+  },
+  helperCallout: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    backgroundColor: '#EFF6FF',
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+  },
+  helperCalloutText: {
+    flex: 1,
+    fontSize: 12,
+    color: '#1E3A8A',
+    fontWeight: '600',
+    lineHeight: 18,
   },
   sectionTitle: {
     fontSize: 11,
     fontWeight: '700',
     color: Colors.textSecondary,
-    letterSpacing: 0.5,
-    marginBottom: Spacing.xs + 2,
-    marginTop: Spacing.xs,
+    letterSpacing: 0.6,
+    marginBottom: Spacing.xs + 4,
   },
-  eventsList: {
+  detailsCard: {
     backgroundColor: '#FFFFFF',
     borderRadius: 20,
-    padding: Spacing.md,
+    paddingHorizontal: Spacing.md,
+    paddingVertical: Spacing.sm,
     borderWidth: 1,
     borderColor: Colors.border,
-    marginBottom: Spacing.lg,
-    gap: 10,
     ...Shadows.card,
   },
-  eventItem: {
+  detailRow: {
     flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.border,
+    alignItems: 'flex-start',
+    paddingVertical: 10,
+    gap: 12,
   },
-  eventIconCircle: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+  detailIconCircle: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     backgroundColor: Colors.surfaceMuted,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 12,
+    marginTop: 1,
   },
-  eventTextBox: {
+  detailTextBox: {
     flex: 1,
+    minWidth: 0,
+    gap: 2,
   },
-  eventTitle: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: Colors.textPrimary,
-    lineHeight: 18,
-  },
-  eventTime: {
-    fontSize: 11,
+  detailLabel: {
+    fontSize: 10,
+    fontWeight: '700',
     color: Colors.textMuted,
-    marginTop: 2,
+    letterSpacing: 0.5,
   },
-  eventDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    marginLeft: 6,
-  },
-  exitBottomBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: Colors.surfaceMuted,
-    borderRadius: 16,
-    height: 48,
-    gap: 6,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    marginBottom: Spacing.xl,
-  },
-  exitBottomBtnText: {
+  detailValue: {
     fontSize: 13,
     fontWeight: '600',
     color: Colors.textPrimary,
+    lineHeight: 19,
+  },
+  detailDivider: {
+    height: 1,
+    backgroundColor: Colors.border,
   },
 });

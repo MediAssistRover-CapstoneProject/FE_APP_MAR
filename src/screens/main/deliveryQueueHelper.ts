@@ -515,3 +515,294 @@ export function organizeMissionTrackingFeed<
     },
   };
 }
+
+export interface HistoryDeliveryEntry {
+  job: JobResponse;
+  timestampIso: string | null;
+  timeLabel: string;
+}
+
+export interface HistoryDeliveryDayGroup {
+  dateKey: string;
+  monthKey: string;
+  dayNumberLabel: string;
+  weekdayShortLabel: string;
+  title: string;
+  subtitle: string;
+  shortDateLabel: string;
+  isToday: boolean;
+  isYesterday: boolean;
+  totalCount: number;
+  succeededCount: number;
+  cancelledOrFailedCount: number;
+  attentionCount: number;
+  entries: HistoryDeliveryEntry[];
+}
+
+export interface HistoryDeliveryMonthGroup {
+  monthKey: string;
+  monthLabel: string;
+  shortMonthLabel: string;
+  dayCount: number;
+  totalCount: number;
+  succeededCount: number;
+  cancelledOrFailedCount: number;
+  attentionCount: number;
+  days: HistoryDeliveryDayGroup[];
+}
+
+export interface GroupedDeliveryHistoryResult {
+  monthGroups: HistoryDeliveryMonthGroup[];
+  availableMonths: Array<{
+    monthKey: string;
+    monthLabel: string;
+    shortMonthLabel: string;
+    count: number;
+  }>;
+  visibleMonthGroups: HistoryDeliveryMonthGroup[];
+}
+
+interface HistoryDateParts {
+  year: number;
+  month: number;
+  day: number;
+  weekday: number;
+  monthKey: string;
+  dayKey: string;
+  dayNumberLabel: string;
+  weekdayShortLabel: string;
+  monthLabel: string;
+  shortMonthLabel: string;
+  shortDateLabel: string;
+  timeLabel: string;
+}
+
+const HISTORY_WEEKDAY_FULL = [
+  'Chủ nhật',
+  'Thứ 2',
+  'Thứ 3',
+  'Thứ 4',
+  'Thứ 5',
+  'Thứ 6',
+  'Thứ 7',
+];
+
+const HISTORY_WEEKDAY_SHORT = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function getHistoryDateParts(ms: number, tzOffsetMinutes?: number): HistoryDateParts {
+  const useFixedOffset =
+    typeof tzOffsetMinutes === 'number' && Number.isFinite(tzOffsetMinutes);
+  const d = useFixedOffset ? new Date(ms + tzOffsetMinutes * 60_000) : new Date(ms);
+
+  const year = useFixedOffset ? d.getUTCFullYear() : d.getFullYear();
+  const month = (useFixedOffset ? d.getUTCMonth() : d.getMonth()) + 1;
+  const day = useFixedOffset ? d.getUTCDate() : d.getDate();
+  const weekday = useFixedOffset ? d.getUTCDay() : d.getDay();
+  const hours = useFixedOffset ? d.getUTCHours() : d.getHours();
+  const minutes = useFixedOffset ? d.getUTCMinutes() : d.getMinutes();
+
+  const monthKey = `${year}-${pad2(month)}`;
+  const dayNumberLabel = pad2(day);
+  const dayKey = `${monthKey}-${dayNumberLabel}`;
+  const mm = pad2(month);
+
+  return {
+    year,
+    month,
+    day,
+    weekday,
+    monthKey,
+    dayKey,
+    dayNumberLabel,
+    weekdayShortLabel: HISTORY_WEEKDAY_SHORT[weekday] || '--',
+    monthLabel: `Tháng ${mm} / ${year}`,
+    shortMonthLabel: `T${mm}/${year}`,
+    shortDateLabel: `${dayNumberLabel}/${mm}/${year}`,
+    timeLabel: `${pad2(hours)}:${pad2(minutes)}`,
+  };
+}
+
+function dayDiffUtc(todayParts: HistoryDateParts, targetParts: HistoryDateParts): number {
+  const todayUtc = Date.UTC(todayParts.year, todayParts.month - 1, todayParts.day);
+  const targetUtc = Date.UTC(targetParts.year, targetParts.month - 1, targetParts.day);
+  return Math.round((todayUtc - targetUtc) / 86_400_000);
+}
+
+function compareGroupKeyDesc(a: string, b: string): number {
+  if (a === 'unknown' && b === 'unknown') return 0;
+  if (a === 'unknown') return 1;
+  if (b === 'unknown') return -1;
+  return b.localeCompare(a);
+}
+
+export function groupDeliveryHistoryByMonthAndDay(
+  jobs: JobResponse[],
+  options?: {
+    nowMs?: number;
+    tzOffsetMinutes?: number;
+    selectedMonthKey?: string | null;
+  }
+): GroupedDeliveryHistoryResult {
+  const nowMs =
+    typeof options?.nowMs === 'number' && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : Date.now();
+  const tzOffsetMinutes = options?.tzOffsetMinutes;
+  const todayParts = getHistoryDateParts(nowMs, tzOffsetMinutes);
+
+  const monthBuckets = new Map<
+    string,
+    {
+      monthKey: string;
+      monthLabel: string;
+      shortMonthLabel: string;
+      dayBuckets: Map<string, HistoryDeliveryDayGroup>;
+    }
+  >();
+
+  for (const job of jobs) {
+    if (!job?.jobId) continue;
+    const timestampIso = job.endedAt || job.startedAt || job.queuedAt || null;
+    const ms = parseTimestampMs(timestampIso);
+    const parts = Number.isFinite(ms) ? getHistoryDateParts(ms, tzOffsetMinutes) : null;
+
+    let monthKey = 'unknown';
+    let monthLabel = 'Chưa rõ thời gian';
+    let shortMonthLabel = 'Khác';
+    let dateKey = 'unknown';
+    let dayNumberLabel = '--';
+    let weekdayShortLabel = '--';
+    let title = 'Chưa rõ ngày';
+    let subtitle = 'Chưa có mốc giờ từ máy chủ';
+    let shortDateLabel = '--';
+    let isToday = false;
+    let isYesterday = false;
+    let timeLabel = '';
+
+    if (parts) {
+      monthKey = parts.monthKey;
+      monthLabel = parts.monthLabel;
+      shortMonthLabel = parts.shortMonthLabel;
+      dateKey = parts.dayKey;
+      dayNumberLabel = parts.dayNumberLabel;
+      weekdayShortLabel = parts.weekdayShortLabel;
+      shortDateLabel = parts.shortDateLabel;
+      timeLabel = parts.timeLabel;
+
+      const weekdayFull = HISTORY_WEEKDAY_FULL[parts.weekday] || 'Ngày';
+      const diffDays = dayDiffUtc(todayParts, parts);
+      if (diffDays === 0) {
+        isToday = true;
+        title = 'Hôm nay';
+        subtitle = `${weekdayFull} · ${shortDateLabel}`;
+      } else if (diffDays === 1) {
+        isYesterday = true;
+        title = 'Hôm qua';
+        subtitle = `${weekdayFull} · ${shortDateLabel}`;
+      } else {
+        title = `${weekdayFull}, ${shortDateLabel}`;
+        subtitle = diffDays > 1 ? `${diffDays} ngày trước` : shortDateLabel;
+      }
+    }
+
+    let monthBucket = monthBuckets.get(monthKey);
+    if (!monthBucket) {
+      monthBucket = {
+        monthKey,
+        monthLabel,
+        shortMonthLabel,
+        dayBuckets: new Map<string, HistoryDeliveryDayGroup>(),
+      };
+      monthBuckets.set(monthKey, monthBucket);
+    }
+
+    let dayGroup = monthBucket.dayBuckets.get(dateKey);
+    if (!dayGroup) {
+      dayGroup = {
+        dateKey,
+        monthKey,
+        dayNumberLabel,
+        weekdayShortLabel,
+        title,
+        subtitle,
+        shortDateLabel,
+        isToday,
+        isYesterday,
+        totalCount: 0,
+        succeededCount: 0,
+        cancelledOrFailedCount: 0,
+        attentionCount: 0,
+        entries: [],
+      };
+      monthBucket.dayBuckets.set(dateKey, dayGroup);
+    }
+
+    dayGroup.entries.push({ job, timestampIso, timeLabel });
+    dayGroup.totalCount += 1;
+    if (job.status === 'SUCCEEDED') {
+      dayGroup.succeededCount += 1;
+    } else if (job.status === 'RECOVERY_REQUIRED') {
+      dayGroup.attentionCount += 1;
+    } else if (job.status === 'CANCELLED' || job.status === 'FAILED') {
+      dayGroup.cancelledOrFailedCount += 1;
+    }
+  }
+
+  const monthGroups: HistoryDeliveryMonthGroup[] = Array.from(monthBuckets.values())
+    .sort((a, b) => compareGroupKeyDesc(a.monthKey, b.monthKey))
+    .map((m) => {
+      const days = Array.from(m.dayBuckets.values())
+        .sort((a, b) => compareGroupKeyDesc(a.dateKey, b.dateKey))
+        .map((day) => ({
+          ...day,
+          entries: [...day.entries].sort((a, b) => compareHistoryDesc(a.job, b.job)),
+        }));
+
+      let totalCount = 0;
+      let succeededCount = 0;
+      let cancelledOrFailedCount = 0;
+      let attentionCount = 0;
+      for (const d of days) {
+        totalCount += d.totalCount;
+        succeededCount += d.succeededCount;
+        cancelledOrFailedCount += d.cancelledOrFailedCount;
+        attentionCount += d.attentionCount;
+      }
+
+      return {
+        monthKey: m.monthKey,
+        monthLabel: m.monthLabel,
+        shortMonthLabel: m.shortMonthLabel,
+        dayCount: days.length,
+        totalCount,
+        succeededCount,
+        cancelledOrFailedCount,
+        attentionCount,
+        days,
+      };
+    });
+
+  const availableMonths = monthGroups.map((m) => ({
+    monthKey: m.monthKey,
+    monthLabel: m.monthLabel,
+    shortMonthLabel: m.shortMonthLabel,
+    count: m.totalCount,
+  }));
+
+  const selectedKey = options?.selectedMonthKey;
+  const matchedMonth =
+    selectedKey && selectedKey !== 'ALL'
+      ? monthGroups.find((m) => m.monthKey === selectedKey)
+      : undefined;
+  const visibleMonthGroups = matchedMonth ? [matchedMonth] : monthGroups;
+
+  return {
+    monthGroups,
+    availableMonths,
+    visibleMonthGroups,
+  };
+}

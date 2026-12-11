@@ -764,7 +764,7 @@ export function organizeNormalStaffDeliveryFeed(params: {
         badgeLabel = 'Lệnh treo · Đã khóa';
         lockedActionLabel = 'Lệnh lỗi · Đã khóa';
         lockReason =
-          'Không tìm thấy đơn giao hàng hợp lệ trên máy chủ (phát sinh do test lỗi). Hệ thống đã tự động khóa.';
+          'Không tìm thấy đơn giao hàng trên hệ thống. Thông báo nhận hàng đã khóa.';
       } else if (jobStatusUpper === 'RECOVERY_REQUIRED') {
         badgeLabel = 'Treo · Đã khóa';
         lockedActionLabel = 'Đơn treo · Đã khóa';
@@ -777,7 +777,7 @@ export function organizeNormalStaffDeliveryFeed(params: {
           ? `Đơn gặp lỗi: ${job.failureReason} · Đã tự động khóa.`
           : job?.errorCode
           ? `Đơn gặp lỗi (${job.errorCode}) · Đã tự động khóa.`
-          : 'Đơn giao hàng gặp lỗi khi vận hành hoặc kiểm thử và đã được tự động khóa.';
+          : 'Đơn giao hàng gặp lỗi. Hệ thống đã khóa thao tác nhận hàng.';
       }
       message = lockReason;
     } else if (

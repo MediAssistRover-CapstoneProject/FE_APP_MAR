@@ -6,7 +6,6 @@ import {
   TouchableOpacity,
   ScrollView,
   ActivityIndicator,
-  Animated,
   AppState,
   AppStateStatus,
   Modal,
@@ -31,14 +30,10 @@ import {
   Navigation,
   Clock,
   MapPin,
-  Package,
   PackageCheck,
-  Truck,
   Bell,
   BatteryLow,
-  ArrowRight,
   Lock,
-  Calendar,
 } from 'lucide-react-native';
 import { useIsFocused, useNavigation } from '@react-navigation/native';
 import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
@@ -47,6 +42,10 @@ import { StaffHeader } from '../../components/common/StaffHeader';
 import { SwipeableOverlaySheet } from '../../components/common/SwipeableOverlaySheet';
 import { incidentApi } from '../../api/modules/incident.api';
 import { alertApi, isRestrictedIntrusion } from '../../api/modules/alert.api';
+import { StaffDeliveryInbox } from '../../components/alerts/StaffDeliveryInbox';
+import { NotificationHeaderMenu } from '../../components/alerts/NotificationHeaderMenu';
+import { SosInboxTabs, SosFeedFilter } from '../../components/alerts/SosInboxControls';
+import { EmergencyAlertSummary, emergencySummaryStatus } from '../../components/alerts/EmergencyAlertSummary';
 import { SosNotificationTimeline } from '../../components/alerts/SosNotificationTimeline';
 import { DeliverySosHandoverCard } from '../../components/delivery/DeliverySosHandoverCard';
 import { MobileBottomSheet } from '../../components/common/MobileBottomSheet';
@@ -58,7 +57,10 @@ import { mediaSessionApi, MediaSessionMode } from '../../api/modules/mediaSessio
 import { getAlertPollingPlan } from '../../api/pollingPolicy';
 import { apiClient } from '../../api/client';
 import { userMessage } from '../../api/userMessage';
-import { IncidentResponse, AlertResponse, JobResponse } from '../../api/types';
+import { IncidentResponse, AlertResponse, JobResponse, type EndpointResponse } from '../../api/types';
+import { facilityApi } from '../../api/modules/facility.api';
+import { robotApi } from '../../api/modules/robot.api';
+import { DeliveryNoticeRow } from '../../components/alerts/DeliveryNoticeRow';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useStaffProfileStore } from '../../store/useStaffProfileStore';
 import { useSosDutyStore } from '../../store/useSosDutyStore';
@@ -79,14 +81,13 @@ import {
   saveLockedDeliveryNotificationKeys,
 } from './deliveryNotificationStorage';
 import {
-  filterOrganizedDeliveryFeed,
   isPastCalendarDay,
   organizeNormalStaffDeliveryFeed,
-  type DeliveryFeedFilterTab,
   type OrganizedDeliveryNotificationItem,
 } from './deliveryNotificationOrganizer';
 import {
   buildDeliveryReadKey,
+  buildSosReadKey,
   buildSosUnifiedFacebookFeed,
   collectStaffBellCandidateIds,
   formatFacebookRelativeTime,
@@ -105,7 +106,6 @@ import {
 import {
   activeRestrictedAlertShift,
   buildNormalStaffDeliveryFeed,
-  DeliveryAlertTone,
   evaluateStaffSosDutyAccess,
   extractServiceRequestIdFromAlert,
   isDeliveryNotificationAlert,
@@ -209,15 +209,6 @@ function getSosRoutingStatusLabel(status?: string): string | null {
   }
 }
 
-function RefreshFeedButton({ busy, onPress }: { busy: boolean; onPress: () => void }) {
-  return (
-    <TouchableOpacity accessibilityRole="button" accessibilityLabel="Tải lại thông báo"
-      style={styles.fbCircleIconBtn} onPress={onPress} disabled={busy}>
-      {busy ? <ActivityIndicator size="small" color={Colors.primary} /> : <RefreshCw size={17} color={Colors.primary} />}
-    </TouchableOpacity>
-  );
-}
-
 export const AlertScreen: React.FC = () => {
   const navigation = useNavigation<BottomTabNavigationProp<MainTabParamList>>();
   const [showSOSCall, setShowSOSCall] = useState(false);
@@ -239,7 +230,7 @@ export const AlertScreen: React.FC = () => {
   }, []);
   const [isRetryingCamera, setIsRetryingCamera] = useState(false);
   const [decisionInFlightIncidentId, setDecisionInFlightIncidentId] = useState<string | null>(null);
-  const [recentFocusedIncidentId, setRecentFocusedIncidentId] = useState<string | null>(null);
+  const [expandedEmergencyKey, setExpandedEmergencyKey] = useState<string | null>(null);
   const scrollViewRef = useRef<React.ElementRef<typeof ScrollView> | null>(null);
   const alertCardPositions = useRef<Record<string, number>>({});
   const inFlightDecisionSetRef = useRef<Set<string>>(new Set());
@@ -304,6 +295,8 @@ export const AlertScreen: React.FC = () => {
     liveAlertsRef.current = liveAlerts;
   }, [liveAlerts]);
   const [isLoadingAlerts, setIsLoadingAlerts] = useState(false);
+  const [alertsLoadFailed, setAlertsLoadFailed] = useState(false);
+  const alertRequestVersion = useRef(0);
   const [selectedAlert, setSelectedAlert] = useState<AlertResponse | null>(null);
   const [resolvingAlertId, setResolvingAlertId] = useState<string | null>(null);
 
@@ -357,18 +350,38 @@ export const AlertScreen: React.FC = () => {
   const [missingAlertDeliveryIds, setMissingAlertDeliveryIds] = useState<Record<string, true>>({});
   const [busyDeliveryAlertId, setBusyDeliveryAlertId] = useState<string | null>(null);
   const [isManualRefreshingDelivery, setIsManualRefreshingDelivery] = useState(false);
-  const [deliveryFilterTab, setDeliveryFilterTab] = useState<DeliveryFeedFilterTab>('all');
-  const [normalUnreadOnly, setNormalUnreadOnly] = useState(false);
   const [sosSubView, setSosSubView] = useState<'fb_feed' | 'emergency'>('fb_feed');
   const [sosFeedFilter, setSosFeedFilter] = useState<SosFeedFilterTab>('all');
   const [openHandover, setOpenHandover] = useState<{ scope: string; jobId: string } | null>(null);
   const pendingAlertScrollKey = useRef<string | null>(null);
-  const [selectedDeliveryMonth, setSelectedDeliveryMonth] = useState<string>('ALL');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const deliveryScopeKey = buildDeliveryNotificationScopeKey(
     currentServerUrl,
     currentUser?.accountId
   );
+  const [noticeCatalog, setNoticeCatalog] = useState<{
+    scope: string;
+    robotNames: Record<string, string>;
+    endpoints: Record<string, EndpointResponse>;
+  } | null>(null);
+  useEffect(() => {
+    if (!isFocused || !deliveryScopeKey) return;
+    let current = true;
+    void Promise.allSettled([robotApi.getAllRobots(), facilityApi.getAllEndpoints()]).then(([robots, endpoints]) => {
+      if (!current) return;
+      setNoticeCatalog(previous => ({
+        scope: deliveryScopeKey,
+        robotNames: robots.status === 'fulfilled'
+          ? Object.fromEntries(robots.value.map(r => [r.robotId.toLowerCase(), r.robotCode || r.robotName]))
+          : previous?.scope === deliveryScopeKey ? previous.robotNames : {},
+        endpoints: endpoints.status === 'fulfilled'
+          ? Object.fromEntries(endpoints.value.map(e => [e.endpointId.toLowerCase(), e]))
+          : previous?.scope === deliveryScopeKey ? previous.endpoints : {},
+      }));
+    });
+    return () => { current = false; };
+  }, [isFocused, deliveryScopeKey]);
+  const catalog = noticeCatalog?.scope === deliveryScopeKey ? noticeCatalog : null;
   const bellReadKeys = useNotificationBellStore((s) => s.readKeys);
   const hydrateBellScope = useNotificationBellStore((s) => s.hydrateScope);
   const syncBellCandidates = useNotificationBellStore((s) => s.syncCandidates);
@@ -586,21 +599,6 @@ export const AlertScreen: React.FC = () => {
     },
     [getAlertKind]
   );
-
-  // Badge nhấp nháy animation cho cảnh báo khẩn cấp (chỉ chạy ở chế độ trực SOS)
-  const flashAnim = useRef(new Animated.Value(1)).current;
-  const hasUrgent =
-    isSosDuty &&
-    liveAlerts.some((a) => {
-      if (a.status !== 'OPEN' || isBatteryAlert(a)) return false;
-      const kind = getAlertKind(a);
-      return (
-        a.severity === 'CRITICAL' ||
-        kind === 'AUTO_FALL' ||
-        kind === 'AUTO_GESTURE_SOS' ||
-        kind === 'BUTTON_SOS'
-      );
-    });
 
   const fetchIncidentLocationSummary = useCallback(async (incidentId: string) => {
     if (!incidentId) return;
@@ -1222,22 +1220,27 @@ export const AlertScreen: React.FC = () => {
   );
 
   const fetchAlerts = useCallback(async (forAccountId?: string, size = 30): Promise<AlertResponse[]> => {
+    const version = ++alertRequestVersion.current;
+    const account = forAccountId ?? userAccountIdRef.current;
+    const server = apiClient.getBaseUrl();
+    const isCurrent = () => version === alertRequestVersion.current &&
+      userAccountIdRef.current === account && apiClient.getBaseUrl() === server;
     setIsLoadingAlerts(true);
     try {
       const page = await alertApi.getAlerts({ page: 0, size });
+      if (!isCurrent()) return [];
       const result = (page?.content || []).filter(a => !isRestrictedIntrusion(a));
-      if (forAccountId && userAccountIdRef.current !== forAccountId) return [];
       liveAlertsRef.current = result;
       setLiveAlerts(result);
+      setAlertsLoadFailed(false);
       return result;
-    } catch (err) {
-        console.warn('Unable to refresh live alerts.');
+    } catch {
+      if (isCurrent()) setAlertsLoadFailed(true);
       return [];
     } finally {
-      setIsLoadingAlerts(false);
+      if (isCurrent()) setIsLoadingAlerts(false);
     }
   }, []);
-
   const lastBatchProgressSyncAtRef = useRef(0);
   const lastNormalBgPollAtRef = useRef(0);
   const lastIdleMediaSessionPollAtRef = useRef(0);
@@ -1572,18 +1575,19 @@ export const AlertScreen: React.FC = () => {
     missingAlertDeliveryIdsRef.current.clear();
     setMissingAlertJobIds({});
     setMissingAlertDeliveryIds({});
-    setDeliveryFilterTab('all');
-    setNormalUnreadOnly(false);
     setSosSubView('fb_feed');
     setSosFeedFilter('all');
     pendingAlertScrollKey.current = null;
+    setExpandedEmergencyKey(null);
     alertCardPositions.current = {};
-    setSelectedDeliveryMonth('ALL');
     incidentLookupCooldownRef.current = {};
     liveAlertsRef.current = [];
     liveIncidentsRef.current = [];
     alertJobsByIdRef.current = {};
     alertDeliveriesByRequestIdRef.current = {};
+    alertRequestVersion.current += 1;
+    setAlertsLoadFailed(false);
+    setIsLoadingAlerts(false);
     setLiveAlerts([]);
     setLiveIncidents([]);
     setAlertJobsById({});
@@ -1830,6 +1834,7 @@ export const AlertScreen: React.FC = () => {
   // Nếu tài khoản đang là nhân viên bình thường (không trực SOS), dọn sạch mọi modal SOS nếu có
   useEffect(() => {
     if (isSosDuty) return;
+    setExpandedEmergencyKey(null);
     setShowSOSCall(false);
     setShowSOSStream(false);
     setShowFallDetail(false);
@@ -2016,7 +2021,8 @@ export const AlertScreen: React.FC = () => {
               return next;
             });
           }
-          setRecentFocusedIncidentId(outcome.record.incidentId);
+          setExpandedEmergencyKey(`incident:${outcome.record.incidentId}`);
+          setSosSubView('emergency');
           const targetY = alertCardPositions.current[`incident:${outcome.record.incidentId}`];
           if (typeof targetY === 'number') {
             setTimeout(() => {
@@ -2030,7 +2036,8 @@ export const AlertScreen: React.FC = () => {
           outcome.kind === 'EXPIRED' ||
           outcome.kind === 'FAILED'
         ) {
-          setRecentFocusedIncidentId(activeContext.incidentId);
+          setExpandedEmergencyKey(`incident:${activeContext.incidentId}`);
+          setSosSubView('emergency');
           setCallFeedbackByIncident((prev) => ({
             ...prev,
             [activeContext.incidentId]: outcome.message,
@@ -2495,27 +2502,37 @@ export const AlertScreen: React.FC = () => {
     return result;
   }, [liveAlerts]);
 
-  const activeAlertCount = React.useMemo(() => {
-    const unacknowledgedAlerts = displayAlerts.filter((a) => a.status === 'OPEN').length;
-    const unacknowledgedIncidents = liveIncidents.filter((i) => i.status === 'OPEN').length;
-    return Math.max(unacknowledgedAlerts, unacknowledgedIncidents);
+  const emergencyCards = React.useMemo(() => {
+    const incidents = new Map(liveIncidents.map(incident => [incident.incidentId, incident]));
+    return displayAlerts.map(alertItem => {
+      const batteryAlert = isBatteryAlert(alertItem);
+      const linkedIncident = !batteryAlert && alertItem.incidentId ? incidents.get(alertItem.incidentId) : undefined;
+      const alertKind = classifyEmergencyAlertKind(alertItem, linkedIncident);
+      const summaryStatus = emergencySummaryStatus(alertItem.status, linkedIncident?.status);
+      const isCritical = !batteryAlert && (alertKind !== 'OTHER' || alertItem.severity === 'CRITICAL');
+      const waiting = summaryStatus === 'Chờ tiếp nhận';
+      const rank = waiting && isCritical ? 0 : waiting ? 1 : 2;
+      const timestamp = Date.parse(alertItem.createdAt || '') || 0;
+      return { alertItem, batteryAlert, linkedIncident, alertKind, summaryStatus, isCritical, rank, timestamp };
+    }).sort((a, b) => a.rank - b.rank || b.timestamp - a.timestamp || a.alertItem.alertId.localeCompare(b.alertItem.alertId));
   }, [displayAlerts, liveIncidents]);
+  const activeAlertCount = emergencyCards.filter(card => card.summaryStatus === 'Chờ tiếp nhận').length;
 
   const getAlertTitle = (alertItem?: AlertResponse | null, incident?: IncidentResponse | null) => {
     if (isBatteryAlert(alertItem)) return 'Cảnh báo pin robot';
     const kind = getAlertKind(alertItem, incident);
     if (kind === 'AUTO_FALL') {
-      return 'Cảnh báo AI: Nghi người bị té ngã';
+      return 'Nghi ngờ té ngã';
     }
     if (kind === 'AUTO_GESTURE_SOS') {
-      return 'Cảnh báo AI: Phát hiện tín hiệu SOS tự động';
+      return 'Phát hiện tín hiệu SOS';
     }
     if (kind === 'BUTTON_SOS') {
-      return 'Tín hiệu SOS từ Robot';
+      return 'Yêu cầu SOS từ robot';
     }
     const type = (incident?.incidentType || alertItem?.notificationType || '').toUpperCase();
     if (type.includes('SEIZURE')) {
-      return 'Cảnh báo AI: Nghi chuyển động co giật';
+      return 'Nghi ngờ chuyển động co giật';
     }
     return alertItem?.notificationType || 'Cảnh báo khẩn cấp';
   };
@@ -2523,9 +2540,9 @@ export const AlertScreen: React.FC = () => {
   const getAlertLocation = (alertItem?: AlertResponse | null) => {
     if (!alertItem) return 'Khu vực bệnh viện';
     const data = alertItem.dataJson || {};
-    if (data.map_name) return userMessage(data.map_name, 'Khu vực bệnh viện');
     if (data.location) return userMessage(data.location, 'Khu vực bệnh viện');
     if (data.room) return userMessage(data.room, 'Khu vực bệnh viện');
+    if (data.map_name) return userMessage(data.map_name, 'Khu vực bệnh viện');
     if (alertItem.zoneId) return 'Khu vực bệnh viện';
     return 'Vị trí Robot';
   };
@@ -2540,6 +2557,7 @@ export const AlertScreen: React.FC = () => {
       (typeof data.robot === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,19}$/.test(data.robot)
         ? data.robot
         : null) ||
+      catalog?.robotNames[getRobotIdFromAlert(alertItem)?.toLowerCase() || ''] ||
       'Robot'
     );
   };
@@ -2547,7 +2565,7 @@ export const AlertScreen: React.FC = () => {
   const roomsByIdMap = React.useMemo(() => {
     const map: Record<string, (typeof rooms)[number]> = {};
     for (const r of rooms || []) {
-      if (r?.roomId) map[r.roomId] = r;
+      if (r?.roomId) map[r.roomId.toLowerCase()] = r;
     }
     return map;
   }, [rooms]);
@@ -2676,33 +2694,13 @@ export const AlertScreen: React.FC = () => {
     ]
   );
 
-  useEffect(() => {
-    if (
-      selectedDeliveryMonth !== 'ALL' &&
-      !organizedDeliveryFeed.availableMonths.some(
-        (m) => m.monthKey === selectedDeliveryMonth
-      )
-    ) {
-      setSelectedDeliveryMonth('ALL');
-    }
-  }, [organizedDeliveryFeed.availableMonths, selectedDeliveryMonth]);
-
-  const filteredDeliveryMonthGroups = React.useMemo(
-    () =>
-      filterOrganizedDeliveryFeed(organizedDeliveryFeed, {
-        filterTab: deliveryFilterTab,
-        selectedMonthKey: selectedDeliveryMonth,
-      }),
-    [organizedDeliveryFeed, deliveryFilterTab, selectedDeliveryMonth]
-  );
-
   const fbDeliveryFeed = React.useMemo(
     () =>
       partitionFacebookDeliveryFeed({
-        monthGroups: filteredDeliveryMonthGroups,
+        monthGroups: organizedDeliveryFeed.monthGroups,
         readKeys: bellReadKeys,
       }),
-    [filteredDeliveryMonthGroups, bellReadKeys]
+    [organizedDeliveryFeed.monthGroups, bellReadKeys]
   );
 
   const sosUnifiedFeed = React.useMemo(
@@ -2750,8 +2748,6 @@ export const AlertScreen: React.FC = () => {
     }, 120);
     return () => clearTimeout(timer);
   }, [isSosDuty, sosSubView]);
-
-  const unreadDeliveryCount = organizedDeliveryFeed.counts.unread;
 
   const refreshNormalDeliveryFeed = useCallback(async () => {
     setIsManualRefreshingDelivery(true);
@@ -2963,7 +2959,7 @@ export const AlertScreen: React.FC = () => {
       if (item.isLocked) {
         Alert.alert(
           'Đơn hàng đã khóa',
-          item.lockReason || 'Đơn giao nhận này đã qua ngày hoặc lỗi kiểm thử nên đã tự động khóa.'
+          item.lockReason || 'Đơn giao nhận này đã khóa. Bạn có thể kiểm tra trạng thái trong mục Nhiệm vụ.'
         );
         return;
       }
@@ -3018,9 +3014,7 @@ export const AlertScreen: React.FC = () => {
       pendingAlertScrollKey.current = entry.incidentId
         ? `incident:${entry.incidentId}`
         : `alert:${entry.alertId}`;
-      if (entry.incidentId) {
-        setRecentFocusedIncidentId(entry.incidentId);
-      }
+      setExpandedEmergencyKey(pendingAlertScrollKey.current);
       setSosSubView('emergency');
     },
     [markBellKeysRead, handleOpenDeliveryOrderFromNotification, intrusionScope]
@@ -3031,7 +3025,7 @@ export const AlertScreen: React.FC = () => {
       const displayName = item.itemName || item.title;
       Alert.alert(
         'Khóa lệnh nhận hàng treo',
-        `Bạn có chắc muốn khóa lệnh "${displayName}"? Lệnh bị treo do kiểm thử sẽ được khóa và không cho phép nhận hàng nữa.`,
+        `Khóa thông báo của "${displayName}"? Sau khi khóa, bạn sẽ không thể nhận hàng từ thông báo này.`,
         [
           { text: 'Hủy', style: 'cancel' },
           {
@@ -3050,200 +3044,28 @@ export const AlertScreen: React.FC = () => {
     [markDeliveryNotificationsLocked]
   );
 
-  const getDeliveryTonePalette = (tone: DeliveryAlertTone) => {
-    switch (tone) {
-      case 'emerald':
-        return {
-          iconBg: '#ECFDF5',
-          iconColor: '#059669',
-          badgeBg: '#ECFDF5',
-          badgeText: '#047857',
-          accentColor: '#059669',
-        };
-      case 'teal':
-        return {
-          iconBg: '#CCFBF1',
-          iconColor: '#0D9488',
-          badgeBg: '#F0FDFA',
-          badgeText: '#0F766E',
-          accentColor: '#0D9488',
-        };
-      case 'sky':
-        return {
-          iconBg: '#E0F2FE',
-          iconColor: '#0284C7',
-          badgeBg: '#E0F2FE',
-          badgeText: '#0369A1',
-          accentColor: '#0284C7',
-        };
-      default:
-        return {
-          iconBg: '#F1F5F9',
-          iconColor: '#64748B',
-          badgeBg: '#F1F5F9',
-          badgeText: '#475569',
-          accentColor: '#94A3B8',
-        };
-    }
-  };
-
   const renderFacebookDeliveryRow = (
     item: OrganizedDeliveryNotificationItem,
-    isFbUnread: boolean,
-    options?: { compactOnLocked?: boolean; timeLabel?: string }
+    unread: boolean,
+    options?: { pinned?: boolean; timeLabel?: string }
   ) => {
-    const palette = getDeliveryTonePalette(item.badgeTone);
-    const isBusyThis = busyDeliveryAlertId === item.alertId;
-    const linkedJob = item.jobId ? mergedDeliveryJobsById[item.jobId.toLowerCase()] : undefined;
-    const runningStep = selectedRunningStep(linkedJob || null);
-    const runningStepCode = String(runningStep?.stepCodeSnapshot || '').trim().toUpperCase();
-    const hasPendingClosingStep = Boolean(
-      linkedJob?.status === 'RUNNING' &&
-        deliveryPhase(runningStep) === 'receiver' &&
-        (runningStepCode === 'CLOSE_RECEIVER' ||
-          runningStepCode === 'LOCK_RECEIVER' ||
-          runningStepCode === 'VERIFY_RECEIVER')
-    );
-    const isOrderFullyDone = item.isReceived && item.isCompleted && !hasPendingClosingStep;
-    const displayTitle = item.itemName || item.title;
-    const relativeTime = options?.timeLabel ?? formatFacebookRelativeTime(item.createdAt, nowMs);
+    const job = item.jobId ? mergedDeliveryJobsById[item.jobId.toLowerCase()] : undefined;
+    const delivery = item.serviceRequestId ? mergedDeliveriesByRequestId[item.serviceRequestId.toLowerCase()] : undefined;
+    const endpointId = delivery?.resolvedDeliveryEndpointId || delivery?.deliveryEndpointId || job?.inputJson?.delivery_endpoint_id;
+    const endpoint = typeof endpointId === 'string' ? catalog?.endpoints[endpointId.toLowerCase()] : undefined;
+    const roomId = endpoint?.roomId || delivery?.deliveryRoomId;
+    const destination = (roomId ? roomsByIdMap[roomId.toLowerCase()]?.roomName : undefined) || endpoint?.endpointName;
+    const robotCode = getAlertRobot(item.alert);
+    const robot = (job?.robotId ? catalog?.robotNames[job.robotId.toLowerCase()] : undefined)
+      || (item.alert && robotCode !== 'Robot' ? robotCode : undefined);
     return (
-      <TouchableOpacity
-        key={item.id}
-        style={[
-          styles.fbNotifRow,
-          isFbUnread && !item.isLocked && styles.fbNotifRowUnread,
-          item.isLocked && styles.fbNotifRowLocked,
-        ]}
-        onPress={() => handleOpenDeliveryOrderFromNotification(item)}
-        activeOpacity={0.82}
-        accessibilityRole="button"
-      >
-        <View style={styles.fbAvatarWrap}>
-          <View style={[styles.fbAvatarCircle, { backgroundColor: palette.iconBg }]}>
-            {item.isLocked ? (
-              <Lock size={22} color={palette.iconColor} />
-            ) : item.iconKind === 'arrived' || isOrderFullyDone ? (
-              <PackageCheck size={23} color={palette.iconColor} />
-            ) : item.iconKind === 'approaching' ? (
-              <Truck size={23} color={palette.iconColor} />
-            ) : item.iconKind === 'created' ? (
-              <Package size={23} color={palette.iconColor} />
-            ) : (
-              <Bell size={23} color={palette.iconColor} />
-            )}
-          </View>
-        </View>
-
-        <View style={styles.fbRowContent}>
-          <Text style={styles.fbBoldSpan}>{displayTitle}</Text>
-          <Text style={styles.fbMessageText}>
-            {item.typeLabel}{item.routeSummary ? ` · ${item.routeSummary}` : ''}
-          </Text>
-          <Text style={styles.fbMessageText}>
-            {item.isLocked
-              ? userMessage(item.lockReason || item.message, 'Đơn giao nhận này cần được kiểm tra.')
-              : userMessage(item.message, 'Bạn có cập nhật mới về đơn giao nhận.')}
-          </Text>
-
-          <View style={styles.fbMetaLine}>
-            <Text
-              style={[
-                styles.fbTimeText,
-                isFbUnread && !item.isLocked && styles.fbTimeTextUnread,
-              ]}
-            >
-              {relativeTime}
-            </Text>
-            <View style={[styles.fbInlineStatusPill, { backgroundColor: palette.badgeBg }]}>
-              <Text style={[styles.fbInlineStatusText, { color: palette.badgeText }]}>
-                {item.badgeLabel}
-              </Text>
-            </View>
-            {item.itemQuantityLabel ? (
-              <Text style={styles.fbQtyInline}>· {item.itemQuantityLabel}</Text>
-            ) : null}
-          </View>
-
-          {item.isStaleToday && !item.isLocked && (
-            <View style={styles.fbStaleStrip}>
-              <Clock size={12} color="#92400E" />
-              <Text style={styles.fbStaleStripText}>Đơn đã chờ lâu</Text>
-            </View>
-          )}
-
-          {item.isLocked ? (
-            !options?.compactOnLocked ? (
-              <View style={styles.fbActionRow}>
-                <View style={styles.fbLockedChip}>
-                  <Lock size={12} color="#64748B" />
-                  <Text style={styles.fbLockedChipText}>
-                    {item.lockedActionLabel || 'Đã khóa nhận hàng'}
-                  </Text>
-                </View>
-              </View>
-            ) : null
-          ) : item.isReceived ? (
-            <View style={styles.fbActionRow}>
-              <TouchableOpacity
-                style={[
-                  isOrderFullyDone ? styles.fbDoneBtn : styles.fbCompleteBtn,
-                  isBusyThis && { opacity: 0.65 },
-                ]}
-                onPress={() => void handleCompleteDeliveryOrderFromNotification(item)}
-                disabled={isBusyThis || isOrderFullyDone}
-                activeOpacity={0.85}
-              >
-                {isBusyThis ? (
-                  <ActivityIndicator
-                    size="small"
-                    color={isOrderFullyDone ? '#047857' : '#FFFFFF'}
-                  />
-                ) : (
-                  <>
-                    <CheckCircle2
-                      size={14}
-                      color={isOrderFullyDone ? '#047857' : '#FFFFFF'}
-                    />
-                    <Text
-                      style={
-                        isOrderFullyDone ? styles.fbDoneBtnText : styles.fbPrimaryBtnText
-                      }
-                    >
-                      {isOrderFullyDone ? 'Đã hoàn thành đơn nhận hàng' : item.primaryActionLabel}
-                    </Text>
-                  </>
-                )}
-              </TouchableOpacity>
-            </View>
-          ) : (
-            <View style={styles.fbActionRow}>
-              <TouchableOpacity
-                style={[styles.fbPrimaryBtn, isBusyThis && { opacity: 0.65 }]}
-                onPress={() => handleOpenDeliveryOrderFromNotification(item)}
-                disabled={isBusyThis}
-                activeOpacity={0.85}
-              >
-                <Text style={styles.fbPrimaryBtnText}>{item.primaryActionLabel}</Text>
-                <ArrowRight size={14} color="#FFFFFF" />
-              </TouchableOpacity>
-              {item.isStaleToday && (
-                <TouchableOpacity
-                  style={styles.fbLockStaleBtn}
-                  onPress={() => handleLockStaleDeliveryNotification(item)}
-                  disabled={isBusyThis}
-                  activeOpacity={0.8}
-                >
-                  <Lock size={13} color="#475569" />
-                  <Text style={styles.fbLockStaleBtnText}>Khóa treo</Text>
-                </TouchableOpacity>
-              )}
-            </View>
-          )}
-        </View>
-
-        {isFbUnread && !item.isLocked && <View style={styles.fbUnreadDot} />}
-      </TouchableOpacity>
+      <DeliveryNoticeRow key={item.orderKey} item={item} unread={unread} pinned={options?.pinned}
+        time={options?.timeLabel || formatFacebookRelativeTime(item.createdAt, nowMs)}
+        destination={destination} robot={robot} busy={busyDeliveryAlertId === item.alertId}
+        onOpen={() => handleOpenDeliveryOrderFromNotification(item)}
+        onFinish={() => { void handleCompleteDeliveryOrderFromNotification(item); }}
+        onLock={() => handleLockStaleDeliveryNotification(item)}
+      />
     );
   };
 
@@ -3262,8 +3084,9 @@ export const AlertScreen: React.FC = () => {
           <Icon size={23} color={color} />
         </View>
         <View style={styles.fbRowContent}>
-          <Text style={styles.fbMessageText} numberOfLines={3}>
-            <Text style={styles.fbBoldSpan}>{entry.title}</Text>{' — '}{entry.subtitle}
+          <Text style={styles.fbBoldSpan}>{entry.title}</Text>
+          <Text style={styles.fbMessageText} numberOfLines={2}>
+            {entry.alertItem ? [getAlertLocation(entry.alertItem), getAlertRobot(entry.alertItem)].filter(Boolean).join(' · ') : entry.subtitle}
           </Text>
           <View style={styles.fbMetaLine}>
             {!!time && <Text style={[styles.fbTimeText, entry.isUnread && styles.fbTimeTextUnread]}>{time}</Text>}
@@ -3277,312 +3100,35 @@ export const AlertScreen: React.FC = () => {
     );
   };
 
+  const refreshSosInbox = () => {
+    if (sosSubView === 'fb_feed') {
+      void refreshNormalDeliveryFeed();
+      if (intrusionScope) void refreshIntrusions();
+    } else {
+      void fetchAlerts(userAccountIdRef.current);
+    }
+    void fetchIncidents(userAccountIdRef.current);
+  };
+
   if (!isSosDuty) {
     return (
-      <View style={styles.fbContainer}>
-        <StaffHeader
-          title="Thông báo"
-          subtitle="Giao nhận robot"
-          rightAction={<RefreshFeedButton busy={isLoadingAlerts || isManualRefreshingDelivery}
-            onPress={() => void refreshNormalDeliveryFeed()} />}
-        />
-
-        <ScrollView
-          accessibilityLabel="Thông báo nhận hàng"
-          showsVerticalScrollIndicator={false}
-          contentContainerStyle={styles.fbScrollContent}
-          refreshControl={
-            <RefreshControl
-              refreshing={isManualRefreshingDelivery}
-              onRefresh={() => {
-                void refreshNormalDeliveryFeed();
-              }}
-              tintColor={Colors.primary}
-              colors={[Colors.primary]}
-            />
-          }
-        >
-          <View style={styles.fbHeaderCard}>
-            <View style={styles.fbHeaderTop}>
-              <View style={styles.fbSummaryChipBlue}>
-                <Text style={styles.fbSummaryChipBlueText}>
-                  {fbDeliveryFeed.unreadCount > 0 ? `${fbDeliveryFeed.unreadCount} mới` : 'Đã xem hết'}
-                </Text>
-              </View>
-              <View style={styles.fbHeaderActions}>
-                {fbDeliveryFeed.unreadCount > 0 && (
-                  <TouchableOpacity
-                    style={styles.fbMarkAllReadBtn}
-                    onPress={() => {
-                      const keys = fbDeliveryFeed.newItems
-                        .map((i) => buildDeliveryReadKey(i.alertId))
-                        .filter(Boolean);
-                      if (keys.length > 0) markAllBellKeysRead(keys);
-                    }}
-                    activeOpacity={0.8}
-                  >
-                    <Check size={14} color={Colors.primary} />
-                    <Text style={styles.fbMarkAllReadText}>Đọc tất cả</Text>
-                  </TouchableOpacity>
-                )}
-              </View>
-            </View>
-          </View>
-
-          <View style={styles.deliveryFilterSection}>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.deliveryFilterRow}
-            >
-              <TouchableOpacity
-                style={[
-                  styles.fbFilterPill,
-                  !normalUnreadOnly && deliveryFilterTab === 'all' && styles.fbFilterPillActive,
-                ]}
-                onPress={() => {
-                  setNormalUnreadOnly(false);
-                  setDeliveryFilterTab('all');
-                }}
-                activeOpacity={0.8}
-              >
-                <Text
-                  style={[
-                    styles.fbFilterPillText,
-                    !normalUnreadOnly &&
-                      deliveryFilterTab === 'all' &&
-                      styles.fbFilterPillTextActive,
-                  ]}
-                >
-                  Tất cả ({organizedDeliveryFeed.counts.total})
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={[styles.fbFilterPill, normalUnreadOnly && styles.fbFilterPillActive]}
-                onPress={() => {
-                  setDeliveryFilterTab('all');
-                  setNormalUnreadOnly(true);
-                }}
-                activeOpacity={0.8}
-              >
-                <Text
-                  style={[
-                    styles.fbFilterPillText,
-                    normalUnreadOnly && styles.fbFilterPillTextActive,
-                  ]}
-                >
-                  Chưa đọc ({fbDeliveryFeed.unreadCount})
-                </Text>
-              </TouchableOpacity>
-
-              {(
-                [
-                  {
-                    id: 'actionable',
-                    label: 'Cần nhận',
-                    count: organizedDeliveryFeed.counts.actionable,
-                  },
-                  {
-                    id: 'completed',
-                    label: 'Hoàn thành',
-                    count: organizedDeliveryFeed.counts.completed,
-                  },
-                  {
-                    id: 'locked',
-                    label: 'Đã khóa',
-                    count: organizedDeliveryFeed.counts.locked,
-                  },
-                ] as const
-              ).map((tab) => {
-                const active = !normalUnreadOnly && deliveryFilterTab === tab.id;
-                return (
-                  <TouchableOpacity
-                    key={tab.id}
-                    style={[styles.fbFilterPill, active && styles.fbFilterPillActive]}
-                    onPress={() => {
-                      setNormalUnreadOnly(false);
-                      setDeliveryFilterTab(tab.id);
-                    }}
-                    activeOpacity={0.8}
-                  >
-                    <Text
-                      style={[styles.fbFilterPillText, active && styles.fbFilterPillTextActive]}
-                    >
-                      {tab.label} ({tab.count})
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-
-            {organizedDeliveryFeed.availableMonths.length > 1 && (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.deliveryMonthFilterRow}
-              >
-                <TouchableOpacity
-                  style={[
-                    styles.deliveryMonthPill,
-                    selectedDeliveryMonth === 'ALL' && styles.deliveryMonthPillActive,
-                  ]}
-                  onPress={() => setSelectedDeliveryMonth('ALL')}
-                  activeOpacity={0.8}
-                >
-                  <Text
-                    style={[
-                      styles.deliveryMonthPillText,
-                      selectedDeliveryMonth === 'ALL' && styles.deliveryMonthPillTextActive,
-                    ]}
-                  >
-                    Tất cả tháng
-                  </Text>
-                </TouchableOpacity>
-                {organizedDeliveryFeed.availableMonths.map((monthOpt) => {
-                  const active = selectedDeliveryMonth === monthOpt.monthKey;
-                  return (
-                    <TouchableOpacity
-                      key={monthOpt.monthKey}
-                      style={[
-                        styles.deliveryMonthPill,
-                        active && styles.deliveryMonthPillActive,
-                      ]}
-                      onPress={() => setSelectedDeliveryMonth(monthOpt.monthKey)}
-                      activeOpacity={0.8}
-                    >
-                      <Text
-                        style={[
-                          styles.deliveryMonthPillText,
-                          active && styles.deliveryMonthPillTextActive,
-                        ]}
-                      >
-                        {monthOpt.monthLabel} ({monthOpt.count})
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
-            )}
-          </View>
-
-          {fbDeliveryFeed.newItems.length > 0 && (
-            <View style={styles.fbFeedGroup}>
-              <Text style={styles.fbSectionHeading}>Mới</Text>
-              <View style={styles.fbGroupSurface}>
-                {fbDeliveryFeed.newItems.map((item) => renderFacebookDeliveryRow(item, true))}
-              </View>
-            </View>
-          )}
-
-          {!normalUnreadOnly && fbDeliveryFeed.earlierMonthGroups.length > 0 && (
-            <View style={styles.fbFeedGroup}>
-              {fbDeliveryFeed.newItems.length > 0 && (
-                <Text style={styles.fbSectionHeading}>Trước đó</Text>
-              )}
-              {fbDeliveryFeed.earlierMonthGroups.map((monthGroup) => (
-                <View key={monthGroup.monthKey} style={styles.deliveryMonthSection}>
-                  <View style={styles.deliveryMonthBar}>
-                    <View style={styles.deliveryMonthBarLeft}>
-                      <Calendar size={15} color={Colors.primaryDark} />
-                      <Text style={styles.deliveryMonthTitle}>{monthGroup.monthLabel}</Text>
-                    </View>
-                    <View style={styles.deliveryMonthMetaPill}>
-                      <Text style={styles.deliveryMonthMetaText}>
-                        {monthGroup.totalOrders} đơn
-                        {monthGroup.lockedCount > 0 ? ` · ${monthGroup.lockedCount} đã khóa` : ''}
-                      </Text>
-                    </View>
-                  </View>
-
-                  {monthGroup.days.map((dayGroup) => (
-                    <View key={dayGroup.dateKey} style={styles.deliveryDaySection}>
-                      <View style={styles.deliveryDayHeader}>
-                        <View style={styles.deliveryDayHeaderLeft}>
-                          <View
-                            style={[
-                              styles.deliveryDayAccentDot,
-                              dayGroup.isToday
-                                ? styles.deliveryDayAccentToday
-                                : styles.deliveryDayAccentPast,
-                            ]}
-                          />
-                          <View>
-                            <Text style={styles.deliveryDayTitle}>{dayGroup.title}</Text>
-                            <Text style={styles.deliveryDaySubtitle}>{dayGroup.subtitle}</Text>
-                          </View>
-                        </View>
-
-                        {dayGroup.isPastDay && dayGroup.lockedCount > 0 ? (
-                          <View style={styles.deliveryDayBadgeLocked}>
-                            <Lock size={11} color="#475569" />
-                            <Text style={styles.deliveryDayBadgeLockedText}>Qua ngày · Đã khóa</Text>
-                          </View>
-                        ) : (
-                          <View style={styles.deliveryDayBadgeMuted}>
-                            <Text style={styles.deliveryDayBadgeMutedText}>
-                              {dayGroup.items.length} đơn
-                            </Text>
-                          </View>
-                        )}
-                      </View>
-
-                      <View style={styles.fbGroupSurface}>
-                        {dayGroup.items.map((item) => renderFacebookDeliveryRow(item, false))}
-                      </View>
-                    </View>
-                  ))}
-                </View>
-              ))}
-            </View>
-          )}
-
-          {fbDeliveryFeed.newItems.length === 0 &&
-            (normalUnreadOnly || fbDeliveryFeed.earlierMonthGroups.length === 0) && (
-              <View style={styles.emptyContainer}>
-                <View style={styles.deliveryEmptyCircle}>
-                  <PackageCheck size={36} color="#0D9488" />
-                </View>
-                <Text style={styles.emptyTitle}>
-                  {normalUnreadOnly
-                    ? 'Không có thông báo mới'
-                    : organizedDeliveryFeed.counts.total === 0
-                    ? 'Chưa có thông báo nhận hàng'
-                    : 'Không có đơn trong mục này'}
-                </Text>
-                <Text style={styles.emptySubtitle}>
-                  {normalUnreadOnly
-                    ? 'Bạn đã xem toàn bộ thông báo giao nhận mới.'
-                    : 'Khi có đơn vận chuyển mới hoặc robot mang hàng đến phòng của bạn, thông báo sẽ hiển thị tại đây.'}
-                </Text>
-                {normalUnreadOnly || organizedDeliveryFeed.counts.total > 0 ? (
-                  <TouchableOpacity
-                    style={styles.deliveryEmptyRefreshBtn}
-                    onPress={() => {
-                      setNormalUnreadOnly(false);
-                      setDeliveryFilterTab('all');
-                      setSelectedDeliveryMonth('ALL');
-                    }}
-                    activeOpacity={0.8}
-                  >
-                    <Text style={styles.deliveryEmptyRefreshText}>Xem tất cả thông báo</Text>
-                  </TouchableOpacity>
-                ) : (
-                  <TouchableOpacity
-                    style={styles.deliveryEmptyRefreshBtn}
-                    onPress={() => {
-                      void refreshNormalDeliveryFeed();
-                    }}
-                    activeOpacity={0.8}
-                  >
-                    <RefreshCw size={14} color="#0369A1" />
-                    <Text style={styles.deliveryEmptyRefreshText}>Cập nhật lại</Text>
-                  </TouchableOpacity>
-                )}
-              </View>
-            )}
-        </ScrollView>
-      </View>
+      <StaffDeliveryInbox
+        key={deliveryScopeKey}
+        accessibilityLabel="Thông báo nhận hàng"
+        feed={organizedDeliveryFeed}
+        unreadItems={fbDeliveryFeed.newItems}
+        loadFailed={alertsLoadFailed}
+        loading={isLoadingAlerts}
+        refreshing={isManualRefreshingDelivery}
+        onRefresh={() => void refreshNormalDeliveryFeed()}
+        onMarkAllRead={() => {
+          const keys = fbDeliveryFeed.newItems.flatMap(item =>
+            [item.alertId, ...item.siblingAlertIds].map(buildDeliveryReadKey).filter(Boolean)
+          );
+          if (keys.length) markAllBellKeysRead(keys);
+        }}
+        renderRow={renderFacebookDeliveryRow}
+      />
     );
   }
 
@@ -3591,16 +3137,10 @@ export const AlertScreen: React.FC = () => {
       <StaffHeader
         title="Cảnh báo"
         subtitle="Trực SOS"
-        rightAction={<RefreshFeedButton busy={isLoadingAlerts || isLoadingIncidents || isManualRefreshingDelivery}
-          onPress={() => {
-            if (sosSubView === 'fb_feed') {
-              void refreshNormalDeliveryFeed();
-              if (intrusionScope) void refreshIntrusions();
-            } else {
-              void fetchAlerts();
-            }
-            void fetchIncidents();
-          }} />}
+        rightAction={<NotificationHeaderMenu refreshing={isLoadingAlerts || isLoadingIncidents || isManualRefreshingDelivery}
+          unreadCount={sosUnifiedFeed.unreadCount + unreadZoneIds.size}
+          onMarkAllRead={() => markAllBellKeysRead(bellCandidateIds)}
+          onRefresh={refreshSosInbox} />}
       />
 
       {isFocused && appState === 'active' && openHandover && openHandover.scope === intrusionScope && (
@@ -3610,53 +3150,8 @@ export const AlertScreen: React.FC = () => {
             </ScrollView>}
           </MobileBottomSheet>
       )}
-      <View style={styles.sosSubTabBar}>
-        <TouchableOpacity
-          accessibilityRole="tab"
-          style={[styles.sosSubTabBtn, sosSubView === 'fb_feed' && styles.sosSubTabBtnActiveBlue]}
-          accessibilityState={{ selected: sosSubView === 'fb_feed' }}
-          onPress={() => setSosSubView('fb_feed')}
-          activeOpacity={0.82}
-        >
-          <Bell size={15} color={sosSubView === 'fb_feed' ? Colors.primary : '#475569'} />
-          <Text
-            style={[
-              styles.sosSubTabText,
-              sosSubView === 'fb_feed' && styles.sosSubTabTextActiveBlue,
-            ]}
-          >
-            Thông báo
-          </Text>
-          {sosUnifiedFeed.unreadCount + unreadZoneIds.size > 0 && (
-            <View style={styles.sosSubTabCountBlue}>
-              <Text style={styles.sosSubTabCountText}>{sosUnifiedFeed.unreadCount + unreadZoneIds.size}</Text>
-            </View>
-          )}
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          accessibilityRole="tab"
-          style={[styles.sosSubTabBtn, sosSubView === 'emergency' && styles.sosSubTabBtnActiveRed]}
-          accessibilityState={{ selected: sosSubView === 'emergency' }}
-          onPress={() => setSosSubView('emergency')}
-          activeOpacity={0.82}
-        >
-          <ShieldAlert size={15} color={sosSubView === 'emergency' ? '#DC2626' : '#475569'} />
-          <Text
-            style={[
-              styles.sosSubTabText,
-              sosSubView === 'emergency' && styles.sosSubTabTextActiveRed,
-            ]}
-          >
-            Cảnh báo khẩn cấp
-          </Text>
-          {activeAlertCount > 0 && (
-            <View style={styles.sosSubTabCountRed}>
-              <Text style={styles.sosSubTabCountText}>{activeAlertCount}</Text>
-            </View>
-          )}
-        </TouchableOpacity>
-      </View>
+      <SosInboxTabs value={sosSubView} onChange={setSosSubView}
+        unread={sosUnifiedFeed.unreadCount + unreadZoneIds.size} waiting={activeAlertCount} />
 
       {sosSubView === 'fb_feed' ? (
         <ScrollView
@@ -3665,72 +3160,15 @@ export const AlertScreen: React.FC = () => {
           refreshControl={
             <RefreshControl
               refreshing={isManualRefreshingDelivery}
-              onRefresh={() => {
-                void refreshNormalDeliveryFeed();
-                if (intrusionScope) void refreshIntrusions();
-                void fetchIncidents();
-              }}
+              onRefresh={refreshSosInbox}
               tintColor={Colors.primary}
               colors={[Colors.primary]}
             />
           }
         >
-          <View style={styles.fbHeaderCard}>
-            <View style={styles.fbHeaderTop}>
-              <View style={styles.fbSummaryChipBlue}>
-                <Text style={styles.fbSummaryChipBlueText}>
-                  {sosUnifiedFeed.unreadCount + unreadZoneIds.size > 0
-                    ? `${sosUnifiedFeed.unreadCount + unreadZoneIds.size} mới` : 'Đã xem hết'}
-                </Text>
-              </View>
-              <View style={styles.fbHeaderActions}>
-                {sosUnifiedFeed.unreadCount + unreadZoneIds.size > 0 && (
-                  <TouchableOpacity
-                    style={styles.fbMarkAllReadBtn}
-                    onPress={() => {
-                      const keys = sosUnifiedFeed.newEntries.map((e) => e.id).concat(intrusionKeys).filter(Boolean);
-                      if (keys.length > 0) markAllBellKeysRead(keys);
-                    }}
-                    activeOpacity={0.8}
-                  >
-                    <Check size={14} color={Colors.primary} />
-                    <Text style={styles.fbMarkAllReadText}>Đọc tất cả</Text>
-                  </TouchableOpacity>
-                )}
-              </View>
-            </View>
-
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={[styles.deliveryFilterRow, { marginTop: 10 }]}
-            >
-              {(
-                [
-                  { id: 'all', label: `Tất cả (${sosUnifiedFeed.totalCount + intrusions.length})` },
-                  { id: 'unread', label: `Mới (${sosUnifiedFeed.unreadCount + unreadZoneIds.size})` },
-                  { id: 'sos', label: `Khẩn cấp SOS (${sosUnifiedFeed.sosCount})` },
-                  { id: 'delivery', label: `Giao nhận hàng (${sosUnifiedFeed.deliveryCount})` },
-                ] as const
-              ).map((tab) => {
-                const active = sosFeedFilter === tab.id;
-                return (
-                  <TouchableOpacity
-                    key={tab.id}
-                    style={[styles.fbFilterPill, active && styles.fbFilterPillActive]}
-                    onPress={() => setSosFeedFilter(tab.id)}
-                    activeOpacity={0.8}
-                  >
-                    <Text
-                      style={[styles.fbFilterPillText, active && styles.fbFilterPillTextActive]}
-                    >
-                      {tab.label}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-          </View>
+          {isFocused && appState === 'active' && <SosFeedFilter value={sosFeedFilter} onChange={setSosFeedFilter}
+            counts={{ all: sosUnifiedFeed.totalCount + intrusions.length, unread: sosUnifiedFeed.unreadCount + unreadZoneIds.size,
+              sos: sosUnifiedFeed.sosCount, delivery: sosUnifiedFeed.deliveryCount }} />}
 
           {isFocused && appState === 'active' && (
             <SosNotificationTimeline
@@ -3746,8 +3184,11 @@ export const AlertScreen: React.FC = () => {
               unreadIds={sosFeedFilter === 'unread' ? unreadZoneIds : undefined}
               emptyState={
                 <View style={styles.emptyContainer}>
-                  <View style={styles.emptyIconCircle}><Bell size={34} color={Colors.primary} /></View>
-                  <Text style={styles.emptyTitle}>{sosFeedFilter === 'unread' ? 'Đã đọc hết thông báo' : 'Chưa có thông báo'}</Text>
+                  <View style={styles.emptyIconCircle}><Bell size={28} color={Colors.primary} /></View>
+                  <Text style={styles.emptyTitle}>{alertsLoadFailed ? 'Chưa tải được thông báo' :
+                    sosFeedFilter === 'unread' ? 'Đã đọc hết thông báo' : 'Chưa có thông báo'}</Text>
+                  {alertsLoadFailed && <TouchableOpacity accessibilityRole="button" style={styles.emptyRefreshBtn}
+                    onPress={refreshSosInbox}><Text style={styles.emptyRefreshText}>Thử lại</Text></TouchableOpacity>}
                 </View>
               }
             />
@@ -3758,26 +3199,11 @@ export const AlertScreen: React.FC = () => {
           ref={scrollViewRef}
           showsVerticalScrollIndicator={false}
           contentContainerStyle={styles.scrollContent}
+          refreshControl={<RefreshControl refreshing={isLoadingAlerts} onRefresh={refreshSosInbox}
+            tintColor={Colors.primary} colors={[Colors.primary]} />}
         >
-        <View style={styles.pageHeader}>
-          <View style={styles.titleRow}>
-            <Text style={styles.pageTitle}>Sự kiện khẩn cấp</Text>
-            {activeAlertCount > 0 && (
-              <Animated.View style={[styles.activeAlertBadge, { opacity: hasUrgent ? flashAnim : 1 }]}>
-                <View style={styles.alertDot} />
-                <Text style={styles.activeAlertText}>{activeAlertCount} chờ tiếp nhận</Text>
-              </Animated.View>
-            )}
-          </View>
-        </View>
-
-        {displayAlerts.length > 0 ? (
-          displayAlerts.map((alertItem) => {
-            const batteryAlert = isBatteryAlert(alertItem);
-            const linkedIncident = !batteryAlert && alertItem.incidentId
-              ? liveIncidents.find((i) => i.incidentId === alertItem.incidentId)
-              : undefined;
-            const alertKind = classifyEmergencyAlertKind(alertItem, linkedIncident);
+        {emergencyCards.length > 0 ? (
+          emergencyCards.map(({ alertItem, batteryAlert, linkedIncident, alertKind, summaryStatus, isCritical }) => {
             const isFall = alertKind === 'AUTO_FALL';
             const isAutoGestureSos = alertKind === 'AUTO_GESTURE_SOS';
             const isCameraViewOnly = isFall || isAutoGestureSos;
@@ -3798,7 +3224,10 @@ export const AlertScreen: React.FC = () => {
               (alertItem.status === 'ACKNOWLEDGED' || incidentStatus === 'ACKNOWLEDGED');
             const isOpen =
               !isFinalClosedOrFalseAlarm && !isResolvedPendingClose && alertItem.status === 'OPEN';
-            const isCritical = !batteryAlert && (alertItem.severity === 'CRITICAL' || isFall || isAutoGestureSos);
+            const cardKey = !batteryAlert && alertItem.incidentId ? `incident:${alertItem.incidentId}` : `alert:${alertItem.alertId}`;
+            const expanded = expandedEmergencyKey === cardKey;
+            const relativeTime = alertItem.createdAt ? formatFacebookRelativeTime(alertItem.createdAt, nowMs) : '';
+
             const isResolvingThis = resolvingAlertId === alertItem.alertId;
             const data = alertItem.dataJson || {};
             const metrics = data.metrics || {};
@@ -3834,97 +3263,28 @@ export const AlertScreen: React.FC = () => {
               <View
                 key={alertItem.alertId}
                 onLayout={(ev) => {
-                  const key = !batteryAlert && alertItem.incidentId
-                    ? `incident:${alertItem.incidentId}`
-                    : `alert:${alertItem.alertId}`;
-                  alertCardPositions.current[key] = ev.nativeEvent.layout.y;
+                  alertCardPositions.current[cardKey] = ev.nativeEvent.layout.y;
                 }}
-                style={[
-                  isCritical && isOpen ? styles.cardAlertRed : styles.cardNormal,
-                  Boolean(alertItem.incidentId) &&
-                    recentFocusedIncidentId === alertItem.incidentId && {
-                      borderColor: '#0284C7',
-                      borderWidth: 2,
-                    },
-                  (isResolvedPendingClose || isFinalClosedOrFalseAlarm) && { opacity: 0.92 },
-                ]}
+                style={[styles.emergencyCard, isCritical && summaryStatus === 'Chờ tiếp nhận' && styles.emergencyCardUrgent]}
               >
-                <View style={styles.cardHeader}>
-                  <View style={isCritical ? styles.cardIconBoxRed : styles.cardIconBoxOrange}>
-                    {batteryAlert ? <BatteryLow size={18} color={Colors.warning} /> :
-                      <ShieldAlert size={19} color={isCritical ? Colors.danger : Colors.warning} />}
-                  </View>
-                  <View style={styles.cardTitleBox}>
-                    <Text style={styles.cardTitle}>{getAlertTitle(alertItem, linkedIncident)}</Text>
-                    {batteryAlert && typeof batteryPercent === 'number' &&
-                      batteryPercent >= 0 && batteryPercent <= 100 && (
-                        <Text style={styles.fallSubBadge}>Pin lúc cảnh báo {Math.round(batteryPercent)}%</Text>
-                    )}
-                    {isCameraViewOnly && (data.source || data.detection_kind) ? (
-                      <Text style={styles.fallSubBadge}>
-                        {data.source === 'PATROL_VISION_AI'
-                          ? 'Tuần tra tự động'
-                          : data.source === 'CONTINUOUS_VISION_AI'
-                          ? 'Camera liên tục'
-                          : 'Cảnh báo tự động'}
-                        {typeof data.confidence === 'number'
-                          ? ` · Độ tin cậy ${(data.confidence * 100).toFixed(1)}%`
-                          : ''}
-                      </Text>
-                    ) : null}
-                  </View>
-                  <View
-                    style={
-                      isFalseAlarm
-                        ? styles.statusTagGray
-                        : isOpen
-                        ? styles.statusTagRed
-                        : isConfirmedInProgress || isAcknowledged
-                        ? styles.statusTagBlue
-                        : isResolvedPendingClose
-                        ? styles.statusTagGreen
-                        : styles.statusTagGray
-                    }
-                  >
-                    <Text style={[styles.statusTagText, (isFalseAlarm || (!isOpen && !isConfirmedInProgress && !isAcknowledged && !isResolvedPendingClose)) && { color: Colors.textSecondary }]}>
-                      {isFalseAlarm
-                        ? 'Báo nhầm'
-                        : isOpen
-                        ? 'Đang xảy ra'
-                        : isConfirmedInProgress
-                        ? 'Đang xử lý'
-                        : isAcknowledged
-                        ? 'Đã tiếp nhận'
-                        : isResolvedPendingClose
-                        ? 'Đã giải quyết'
-                        : 'Đã đóng'}
+                <EmergencyAlertSummary status={summaryStatus} urgent={isCritical} battery={batteryAlert}
+                  title={getAlertTitle(alertItem, linkedIncident)} location={getAlertLocation(alertItem)} robot={getAlertRobot(alertItem)}
+                  time={/^\d+ (phút|giờ|ngày)$/.test(relativeTime) ? `${relativeTime} trước` : relativeTime}
+                  expanded={expanded} onToggle={() => {
+                    setExpandedEmergencyKey(expanded ? null : cardKey);
+                    if (!expanded) markBellKeysRead([buildSosReadKey(alertItem.alertId)]);
+                  }} />
+                {expanded && <View style={styles.emergencyDetails}>
+                  {batteryAlert && typeof batteryPercent === 'number' && batteryPercent >= 0 && batteryPercent <= 100 && (
+                    <Text style={styles.fallSubBadge}>Pin lúc cảnh báo {Math.round(batteryPercent)}%</Text>
+                  )}
+                  {isCameraViewOnly && (data.source || data.detection_kind) ? (
+                    <Text style={styles.fallSubBadge}>
+                      {data.source === 'PATROL_VISION_AI' ? 'Tuần tra tự động' :
+                        data.source === 'CONTINUOUS_VISION_AI' ? 'Camera liên tục' : 'Cảnh báo tự động'}
+                      {typeof data.confidence === 'number' ? ` · Độ tin cậy ${(data.confidence * 100).toFixed(1)}%` : ''}
                     </Text>
-                  </View>
-                </View>
-
-                <View style={styles.metaRow}>
-                  <View style={styles.metaCol}>
-                    <Text style={styles.metaLabel}>BẢN ĐỒ / KHU VỰC</Text>
-                    <Text style={styles.metaVal} numberOfLines={1}>
-                      {getAlertLocation(alertItem)}
-                    </Text>
-                  </View>
-                  <View style={styles.metaCol}>
-                    <Text style={styles.metaLabel}>ROBOT</Text>
-                    <Text style={styles.metaVal}>{getAlertRobot(alertItem)}</Text>
-                  </View>
-                  <View style={styles.metaCol}>
-                    <Text style={styles.metaLabel}>GIỜ</Text>
-                    <Text style={styles.metaVal}>
-                      {alertItem.createdAt
-                        ? new Date(alertItem.createdAt).toLocaleTimeString('vi-VN', {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })
-                        : 'Vừa xong'}
-                    </Text>
-                  </View>
-                </View>
+                  ) : null}
 
                 <Text style={styles.cardDesc}>
                   {userMessage(
@@ -4180,7 +3540,7 @@ export const AlertScreen: React.FC = () => {
                                   <>
                                     <Eye size={16} color="#FFFFFF" />
                                     <Text style={styles.cameraCheckBtnText}>
-                                      {completedCall ? 'Xem lại camera robot' : 'Xem camera robot'}
+                                      {completedCall && isFall && sosPermission?.allowed ? 'Mở lại camera để xác nhận' : completedCall ? 'Xem lại camera robot' : 'Xem camera robot'}
                                     </Text>
                                   </>
                                 )}
@@ -4204,7 +3564,8 @@ export const AlertScreen: React.FC = () => {
 
                             {alertItem.incidentId ? (
                               <TouchableOpacity
-                                style={styles.tealBtn}
+                                style={styles.viewRouteBtn}
+                                accessibilityRole="button"
                                 onPress={() => handleOpenSosRouteOnMap(alertItem.incidentId!)}
                                 activeOpacity={0.8}
                               >
@@ -4253,63 +3614,34 @@ export const AlertScreen: React.FC = () => {
                           });
                           return (
                             <View style={styles.sosDecisionBox}>
-                              <Text style={styles.sosDecisionHeader}>
-                                {completedCall
-                                  ? isCameraViewOnly
-                                    ? 'Đã kết thúc xem camera robot'
-                                    : 'Cuộc gọi hỗ trợ đã kết thúc'
-                                  : 'Bấm "Xem camera robot" rồi bấm "Xác nhận sự cố" hoặc "Báo nhầm" ngay khi đang xem camera.'}
-                              </Text>
-                              {fallActionState.helperMessage ? (
-                                <Text style={styles.sosPermissionHint}>
+                              {completedCall && (
+                                <Text style={styles.sosDecisionHeader}>
+                                  {isCameraViewOnly ? 'Đã kết thúc xem camera robot' : 'Cuộc gọi hỗ trợ đã kết thúc'}
+                                </Text>
+                              )}
+                              {sosPermission?.allowed && fallActionState.helperMessage ? (                                <Text style={styles.sosPermissionHint}>
                                   {fallActionState.helperMessage}
                                 </Text>
                               ) : null}
                               {sosPermission?.allowed ? (
                                 <View style={styles.btnRow}>
-                                  <TouchableOpacity
-                                    style={[
-                                      fallActionState.requiresCameraReopen
-                                        ? [styles.cameraCheckBtn, { flex: 1.25, height: 44 }]
-                                        : styles.confirmSosBtn,
-                                      (isSubmittingDecision || inFlightAlertId === alertItem.alertId) && {
-                                        opacity: 0.6,
-                                      },
-                                    ]}
-                                    onPress={() => {
-                                      if (fallActionState.requiresCameraReopen) {
-                                        void openViewOnlyCameraForAlert(alertItem);
-                                      } else {
-                                        void handleConfirmRealSos(linkedIncident, {
-                                          alertItem,
-                                          alertKind,
-                                        });
-                                      }
-                                    }}
-                                    disabled={
-                                      isSubmittingDecision || inFlightAlertId === alertItem.alertId
-                                    }
+                                  {fallActionState.canSubmitConfirmDirectly && <TouchableOpacity
+                                    style={[styles.confirmSosBtn, (isSubmittingDecision || inFlightAlertId === alertItem.alertId) && { opacity: 0.6 }]}
+                                    accessibilityRole="button"
+                                    onPress={() => void handleConfirmRealSos(linkedIncident, { alertItem, alertKind })}
+                                    disabled={isSubmittingDecision || inFlightAlertId === alertItem.alertId}
                                     activeOpacity={0.85}
                                   >
-                                    {isSubmittingDecision || inFlightAlertId === alertItem.alertId ? (
-                                      <ActivityIndicator size="small" color="#FFFFFF" />
-                                    ) : (
-                                      <>
-                                        {fallActionState.requiresCameraReopen ? (
-                                          <Video size={16} color="#FFFFFF" />
-                                        ) : (
-                                          <CheckCircle2 size={16} color="#FFFFFF" />
-                                        )}
-                                        <Text style={styles.confirmSosBtnText}>
-                                          {fallActionState.primaryActionLabel}
-                                        </Text>
-                                      </>
-                                    )}
-                                  </TouchableOpacity>
+                                    {isSubmittingDecision ? <ActivityIndicator size="small" color="#FFFFFF" /> : <>
+                                      <CheckCircle2 size={16} color="#FFFFFF" />
+                                      <Text style={styles.confirmSosBtnText}>{fallActionState.primaryActionLabel}</Text>
+                                    </>}
+                                  </TouchableOpacity>}
 
                                   <TouchableOpacity
                                     style={[
                                       styles.falseAlarmBtn,
+                                      !fallActionState.canSubmitConfirmDirectly && { flex: 1 },
                                       isSubmittingDecision && { opacity: 0.6 },
                                     ]}
                                     onPress={() => handleOpenFalseAlarmModal(linkedIncident, alertItem)}
@@ -4374,24 +3706,21 @@ export const AlertScreen: React.FC = () => {
                     </Text>
                   </TouchableOpacity>
                 )}
+                </View>}
               </View>
             );
           })
+        ) : isLoadingAlerts && !liveAlerts.length ? (
+          <ActivityIndicator style={{ marginTop: 28 }} accessibilityLabel="Đang tải cảnh báo" color={Colors.primary} />
         ) : (
           <View style={styles.emptyContainer}>
             <View style={styles.emptyIconCircle}>
-              <ShieldAlert size={36} color="#10B981" />
+              <ShieldAlert size={28} color={Colors.textSecondary} />
             </View>
-            <Text style={styles.emptyTitle}>Khu vực an toàn</Text>
-            <Text style={styles.emptySubtitle}>
-              Hiện không có cảnh báo khẩn cấp hoặc sự cố té ngã nào. Hệ thống sẵn sàng tiếp nhận khi có tín hiệu từ robot.
-            </Text>
+            <Text style={styles.emptyTitle}>{alertsLoadFailed ? 'Chưa tải được cảnh báo khẩn cấp' : 'Chưa có cảnh báo khẩn cấp'}</Text>
             <TouchableOpacity
               style={styles.emptyRefreshBtn}
-              onPress={() => {
-                fetchIncidents();
-                fetchAlerts();
-              }}
+              onPress={refreshSosInbox} accessibilityRole="button"
               activeOpacity={0.8}
             >
               <RefreshCw size={14} color={Colors.primary} />
@@ -4848,10 +4177,10 @@ export const AlertScreen: React.FC = () => {
 };
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: Colors.background,
-  },
+  container: { flex: 1, backgroundColor: Colors.surface },
+  emergencyCard: { padding: 16, marginBottom: 12, borderRadius: 14, borderWidth: 1, borderColor: Colors.border, backgroundColor: Colors.surface },
+  emergencyCardUrgent: { borderColor: '#DC9FA9', backgroundColor: '#FFFAFA' },
+  emergencyDetails: { marginTop: 14, paddingTop: 14, borderTopWidth: StyleSheet.hairlineWidth, borderColor: Colors.border },
   scrollContent: {
     padding: Spacing.md,
     paddingBottom: 20,
@@ -5097,13 +4426,6 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: Colors.textPrimary,
     marginBottom: 6,
-  },
-  emptySubtitle: {
-    fontSize: 13,
-    color: Colors.textSecondary,
-    textAlign: 'center',
-    lineHeight: 19,
-    marginBottom: 18,
   },
   emptyRefreshBtn: {
     flexDirection: 'row',
@@ -5499,14 +4821,6 @@ const styles = StyleSheet.create({
     fontWeight: '500',
     color: '#D1E1EA',
   },
-  deliveryFilterSection: {
-    marginBottom: 14,
-    gap: 8,
-  },
-  deliveryFilterRow: {
-    flexDirection: 'row', alignItems: 'stretch', gap: 2, padding: 3,
-    backgroundColor: '#EAF0F3', borderColor: Colors.border, borderWidth: 1, borderRadius: 10,
-  },
   deliveryFilterPill: {
     paddingHorizontal: 14,
     paddingVertical: 8,
@@ -5527,108 +4841,6 @@ const styles = StyleSheet.create({
   deliveryFilterPillTextActive: {
     color: '#FFFFFF',
   },
-  deliveryMonthFilterRow: {
-    gap: 8,
-    paddingRight: 8,
-  },
-  deliveryMonthPill: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 12,
-    backgroundColor: '#F8FAFC',
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-  },
-  deliveryMonthPillActive: {
-    backgroundColor: '#E0F2FE',
-    borderColor: '#7DD3FC',
-  },
-  deliveryMonthPillText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#475569',
-  },
-  deliveryMonthPillTextActive: {
-    color: '#0369A1',
-    fontWeight: '700',
-  },
-  deliveryMonthSection: {
-    marginBottom: 16,
-  },
-  deliveryMonthBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: '#EAF4FA',
-    borderWidth: 1,
-    borderColor: '#CFE4F2',
-    borderRadius: 14,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    marginBottom: 10,
-  },
-  deliveryMonthBarLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 7,
-  },
-  deliveryMonthTitle: {
-    fontSize: 13.5,
-    fontWeight: '800',
-    color: '#0B3851',
-    letterSpacing: -0.1,
-  },
-  deliveryMonthMetaPill: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 999,
-    paddingHorizontal: 9,
-    paddingVertical: 3,
-    borderWidth: 1,
-    borderColor: '#DCECF5',
-  },
-  deliveryMonthMetaText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#0369A1',
-  },
-  deliveryDaySection: {
-    marginBottom: 8,
-  },
-  deliveryDayHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 4,
-    marginBottom: 8,
-    marginTop: 2,
-  },
-  deliveryDayHeaderLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  deliveryDayAccentDot: {
-    width: 8,
-    height: 24,
-    borderRadius: 4,
-  },
-  deliveryDayAccentToday: {
-    backgroundColor: '#0D9488',
-  },
-  deliveryDayAccentPast: {
-    backgroundColor: '#94A3B8',
-  },
-  deliveryDayTitle: {
-    fontSize: 14.5,
-    fontWeight: '800',
-    color: '#132D41',
-  },
-  deliveryDaySubtitle: {
-    fontSize: 11.5,
-    fontWeight: '500',
-    color: '#64748B',
-    marginTop: 1,
-  },
   deliveryDayBadgeToday: {
     backgroundColor: '#ECFDF5',
     borderWidth: 1,
@@ -5641,33 +4853,6 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
     color: '#047857',
-  },
-  deliveryDayBadgeLocked: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: '#F1F5F9',
-    borderWidth: 1,
-    borderColor: '#CBD5E1',
-    borderRadius: 999,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-  },
-  deliveryDayBadgeLockedText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#475569',
-  },
-  deliveryDayBadgeMuted: {
-    backgroundColor: '#F1F5F9',
-    borderRadius: 999,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-  },
-  deliveryDayBadgeMutedText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#475569',
   },
   deliveryCard: {
     position: 'relative',
@@ -5919,108 +5104,15 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#047857',
   },
-  deliveryEmptyCircle: {
-    width: 72,
-    height: 72,
-    borderRadius: 36,
-    backgroundColor: '#CCFBF1',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 14,
-  },
-  deliveryEmptyRefreshBtn: {
-    marginTop: 14,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: '#E0F2FE',
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 999,
-  },
-  deliveryEmptyRefreshText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#0369A1',
-  },
   flexOne: {
     flex: 1,
-  },
-  fbContainer: {
-    flex: 1,
-    backgroundColor: Colors.background,
   },
   fbScrollContent: {
     paddingHorizontal: 16, paddingTop: 12, paddingBottom: 20,
   },
-  fbHeaderCard: {
-    marginBottom: 10,
-  },
-  fbHeaderTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
-  },
-  fbHeaderActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  fbMarkAllReadBtn: {
-    flexDirection: 'row', alignItems: 'center', gap: 5, borderWidth: 1,
-    borderColor: Colors.border, backgroundColor: Colors.surface, minHeight: 44,
-    paddingHorizontal: 10, borderRadius: 9,
-  },
-  fbMarkAllReadText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: Colors.primary,
-  },
   fbCircleIconBtn: {
     width: 44, height: 44, borderRadius: 10, backgroundColor: Colors.surface,
     borderWidth: 1, borderColor: Colors.border, alignItems: 'center', justifyContent: 'center',
-  },
-  fbSummaryChipBlue: {
-    backgroundColor: Colors.primaryLight,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 999,
-  },
-  fbSummaryChipBlueText: {
-    fontSize: 11,
-    fontWeight: '800',
-    color: Colors.primary,
-  },
-  fbFilterPill: {
-    minHeight: 40, paddingVertical: 5, paddingHorizontal: 8,
-    justifyContent: 'center', alignItems: 'center', borderRadius: 7,
-  },
-  fbFilterPillActive: {
-    backgroundColor: Colors.surface,
-  },
-  fbFilterPillText: {
-    color: Colors.textSecondary, fontSize: 12, fontWeight: '600',
-  },
-  fbFilterPillTextActive: {
-    color: Colors.primary,
-  },
-  fbFeedGroup: {
-    marginBottom: 14,
-  },
-  fbSectionHeading: {
-    fontSize: 16,
-    fontWeight: '800',
-    color: Colors.textPrimary,
-    marginBottom: 8,
-    paddingHorizontal: 2,
-  },
-  fbGroupSurface: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 16,
-    overflow: 'hidden',
-    borderWidth: 1,
-    borderColor: Colors.border,
   },
   fbNotifRow: {
     flexDirection: 'row', alignItems: 'flex-start', gap: 9, padding: 12,
@@ -6072,101 +5164,6 @@ const styles = StyleSheet.create({
     fontSize: 10.5,
     fontWeight: '700',
   },
-  fbQtyInline: {
-    fontSize: 11.5,
-    fontWeight: '600',
-    color: Colors.textSecondary,
-  },
-  fbStaleStrip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: '#FFFBEB',
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
-    alignSelf: 'flex-start',
-  },
-  fbStaleStripText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: '#92400E',
-  },
-  fbActionRow: {
-    flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginTop: 3,
-  },
-  fbPrimaryBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    minHeight: 44,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-    backgroundColor: Colors.primary,
-  },
-  fbCompleteBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    minHeight: 44,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-    backgroundColor: '#059669',
-  },
-  fbPrimaryBtnText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#FFFFFF',
-  },
-  fbDoneBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    minHeight: 36,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-    backgroundColor: '#ECFDF5',
-    borderWidth: 1,
-    borderColor: '#A7F3D0',
-  },
-  fbDoneBtnText: {
-    fontSize: 12.5,
-    fontWeight: '700',
-    color: '#047857',
-  },
-  fbLockStaleBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    minHeight: 36,
-    paddingHorizontal: 11,
-    borderRadius: 10,
-    backgroundColor: '#F1F5F9',
-    borderWidth: 1,
-    borderColor: '#CBD5E1',
-  },
-  fbLockStaleBtnText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#475569',
-  },
-  fbLockedChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 8,
-    backgroundColor: '#E2E8F0',
-  },
-  fbLockedChipText: {
-    fontSize: 11.5,
-    fontWeight: '700',
-    color: '#475569',
-  },
   fbUnreadDot: {
     width: 10,
     height: 10,
@@ -6174,50 +5171,5 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.primary,
     flexShrink: 0,
   },
-  sosSubTabBar: {
-    flexDirection: 'row', gap: 3, padding: 3, marginHorizontal: 16, marginTop: 12,
-    borderRadius: 11, borderWidth: 1, borderColor: Colors.border, backgroundColor: '#EAF0F3',
-  },
-  sosSubTabBtn: {
-    flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
-    gap: 5, minHeight: 42, paddingHorizontal: 4, borderRadius: 8,
-  },
-  sosSubTabBtnActiveBlue: {
-    backgroundColor: Colors.surface,
-  },
-  sosSubTabBtnActiveRed: {
-    backgroundColor: Colors.surface,
-  },
-  sosSubTabText: {
-    flexShrink: 1, textAlign: 'center', fontSize: 12, fontWeight: '600', color: Colors.textSecondary,
-  },
-  sosSubTabTextActiveBlue: {
-    color: Colors.primary,
-  },
-  sosSubTabTextActiveRed: {
-    color: '#DC2626',
-  },
-  sosSubTabCountBlue: {
-    minWidth: 20,
-    height: 20,
-    borderRadius: 10,
-    paddingHorizontal: 6,
-    backgroundColor: Colors.primary,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  sosSubTabCountRed: {
-    minWidth: 20,
-    height: 20,
-    borderRadius: 10,
-    paddingHorizontal: 6,
-    backgroundColor: '#DC2626',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  sosSubTabCountText: {
-    color: '#FFFFFF',
-    fontSize: 10.5,
-    fontWeight: '800',
-  },
+
 });

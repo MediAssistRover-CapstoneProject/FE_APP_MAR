@@ -597,11 +597,9 @@ test('MainNavigator, AlertScreen, ShiftScreen, and MissionScreen wire SOS-duty g
   assert.equal(alertSrc.includes('evaluateStaffSosDutyAccess'), true);
   assert.equal(alertSrc.includes('buildNormalStaffDeliveryFeed'), true);
   assert.equal(alertSrc.includes('Thông báo nhận hàng'), true);
-  assert.equal(alertSrc.includes('primaryActionLabel'), true);
   assert.equal(alertSrc.includes('handleOpenDeliveryOrderFromNotification'), true);
   assert.equal(alertSrc.includes('handleCompleteDeliveryOrderFromNotification'), true);
   assert.equal(alertSrc.includes('Xác nhận đã xem'), false);
-  assert.equal(alertSrc.includes('Mở đơn nhận hàng'), false);
   assert.equal(dutySrc.includes("'Đã nhận hàng'"), true);
   assert.equal(dutySrc.includes("'Lấy hàng'"), true);
   assert.equal(dutySrc.includes("'Hoàn thành đơn nhận hàng'"), true);
@@ -623,6 +621,44 @@ test('MainNavigator, AlertScreen, ShiftScreen, and MissionScreen wire SOS-duty g
   // Shift check-in/out refreshes SOS room cache, and MissionScreen focuses incoming delivery jobId
   assert.equal(shiftSrc.includes('useSosDutyStore'), true);
   assert.equal(missionSrc.includes('focusJobId'), true);
+});
+
+test('notification actions open the arriving order and reserve completion for a pending handoff', () => {
+  const { DeliveryNoticeRow } = loadTsModule('src/components/alerts/DeliveryNoticeRow.tsx', {
+    react: require('react'),
+    'react-native': { ActivityIndicator: 'spinner', StyleSheet: { create: s => s }, Text: 'text', TouchableOpacity: 'button', View: 'view' },
+    'lucide-react-native': {},
+    '../../constants/theme': { Colors: {} },
+  });
+  const actions = [];
+  function presses(state, pinned, locked = false) {
+    const item = { lifecycleState: state, isLocked: locked, badgeLabel: 'Đã khóa', primaryActionLabel: 'Hoàn thành đơn nhận hàng' };
+    const root = DeliveryNoticeRow({
+      item, pinned, time: '', unread: false, busy: false,
+      onOpen: () => actions.push('open'), onFinish: () => actions.push('finish'), onLock: () => actions.push('lock'),
+    });
+    const buttons = [];
+    const visit = node => {
+      if (Array.isArray(node)) { node.forEach(visit); return; }
+      if (!node?.props) return;
+      if (node.type === 'button') buttons.push(node.props);
+      visit(node.props.children);
+    };
+    visit(root);
+    return buttons;
+  }
+  const arrival = presses('ARRIVED_ACTIONABLE', true);
+  assert.equal(arrival.length, 1);
+  assert.equal(arrival[0].children[0].props.children, 'Mở đơn nhận hàng');
+  arrival[0].onPress();
+  presses('APPROACHING_ACTIONABLE', false)[0].onPress();
+  presses('RECEIVED_PENDING_FINISH', true).at(-1).onPress();
+  for (const state of ['COMPLETED', 'EXPIRED_LOCKED']) {
+    const buttons = presses(state, false, state === 'EXPIRED_LOCKED');
+    assert.equal(buttons.length, 1);
+    buttons[0].onPress();
+  }
+  assert.deepEqual(actions, ['open', 'open', 'finish', 'open', 'open']);
 });
 
 test('resolveDeliveryAlertServerAction, requireAck:false OPEN delivery feed, and persisted completedKeys prevent BE resolveAlert 400 error', () => {
@@ -744,7 +780,8 @@ test('resolveDeliveryAlertServerAction, requireAck:false OPEN delivery feed, and
   assert.equal(alertSrc.includes('resolveDeliveryAlertServerAction'), true);
   assert.equal(alertSrc.includes('saveCompletedDeliveryNotificationKeys'), true);
   assert.equal(alertSrc.includes('completedKeys: completedDeliveryKeys'), true);
-  assert.equal(alertSrc.includes('item.isReceived && item.isCompleted && !hasPendingClosingStep'), true);
+  const organizerSrc = readWorkspaceFile('src/screens/main/deliveryNotificationOrganizer.ts');
+  assert.match(organizerSrc, /anyIsReceived && anyIsCompleted && !hasPendingClosingStep/);
   assert.equal(
     /if\s*\(\s*item\.status\s*!==\s*'RESOLVED'\s*&&\s*item\.status\s*!==\s*'CLOSED'\s*\)\s*\{\s*await\s+alertApi\.resolveAlert/.test(
       alertSrc

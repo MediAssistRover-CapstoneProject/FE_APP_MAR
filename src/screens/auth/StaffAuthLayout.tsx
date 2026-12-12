@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
 import {
-  ActivityIndicator, Image, KeyboardAvoidingView, Platform, ScrollView,
+  ActivityIndicator, KeyboardAvoidingView, Platform, ScrollView,
   StyleSheet, Text, TextInput, TouchableOpacity, View,
-  type TextInputProps,
+  type TextInputInstance, type TextInputProps,
 } from 'react-native';
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -12,7 +12,7 @@ import { Colors } from '../../constants/theme';
 interface AuthLayoutProps {
   title: string;
   description: string;
-  onBack?: () => void;
+  onBack: () => void;
   children: React.ReactNode;
 }
 
@@ -34,16 +34,10 @@ export function StaffAuthLayout({ title, description, onBack, children }: AuthLa
       <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}
         contentContainerStyle={[styles.content, { paddingBottom: Math.max(24, bottom + 12) }]}>
         <View style={styles.brand}>
-          {onBack ? (
-            <TouchableOpacity accessibilityRole="button" accessibilityLabel="Quay lại"
-              style={styles.brandMark} onPress={onBack}>
-              <ArrowLeft size={20} color={Colors.primary} />
-            </TouchableOpacity>
-          ) : (
-            <View style={styles.brandMark}>
-              <Image source={require('../../../assets/icon.png')} resizeMode="contain" style={styles.logo} />
-            </View>
-          )}
+          <TouchableOpacity accessibilityRole="button" accessibilityLabel="Quay lại"
+            style={styles.brandMark} onPress={onBack}>
+            <ArrowLeft size={20} color={Colors.primary} />
+          </TouchableOpacity>
           <Text style={styles.wordmark}>MediAssist Staff</Text>
         </View>
         <Text accessibilityRole="header" style={styles.title}>{title}</Text>
@@ -54,29 +48,35 @@ export function StaffAuthLayout({ title, description, onBack, children }: AuthLa
   );
 }
 
-interface AuthFieldProps extends Pick<TextInputProps, 'value' | 'onChangeText' | 'placeholder' | 'autoComplete' | 'returnKeyType' | 'onSubmitEditing'> {
+interface AuthFieldProps extends Pick<TextInputProps,
+  'value' | 'onChangeText' | 'placeholder' | 'autoComplete' | 'returnKeyType' | 'onSubmitEditing' | 'submitBehavior' | 'editable'> {
+  ref?: React.Ref<TextInputInstance>;
   label: string;
   password?: boolean;
   error?: string;
   icon?: LucideIcon;
+  large?: boolean;
 }
 
-export function AuthField({ label, password, error, icon: Icon, ...inputProps }: AuthFieldProps) {
+export function AuthField({ label, password, error, icon: Icon, large, ...inputProps }: AuthFieldProps) {
   const [focused, setFocused] = useState(false);
   const [hidden, setHidden] = useState(true);
+  const iconColor = error ? Colors.danger : focused ? Colors.primary : Colors.textMuted;
   return (
-    <View style={styles.field}>
-      <Text style={styles.label}>{label}</Text>
-      <View style={[styles.inputBox, focused && styles.inputFocused, !!error && styles.inputInvalid]}>
-        <TextInput {...inputProps} accessibilityLabel={label} style={styles.input}
+    <View style={[styles.field, large && styles.largeField]}>
+      <Text style={[styles.label, large && styles.largeLabel]}>{label}</Text>
+      <View style={[styles.inputBox, large && styles.largeBox, focused && !error && styles.inputFocused, !!error && styles.inputInvalid]}>
+        {Icon && <Icon size={large ? 20 : 18} color={iconColor} />}
+        <TextInput {...inputProps} accessibilityLabel={label} style={[styles.input, large && styles.largeInput]}
+          selectionColor={Colors.primary} underlineColorAndroid="transparent"
           placeholderTextColor={Colors.textMuted} autoCapitalize="none" autoCorrect={false}
           onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} secureTextEntry={password && hidden} />
-        {password ? (
+        {password && (
           <TouchableOpacity accessibilityRole="button" accessibilityLabel={hidden ? 'Hiện mật khẩu' : 'Ẩn mật khẩu'}
-            style={styles.eye} onPress={() => setHidden((wasHidden) => !wasHidden)}>
-            {hidden ? <Eye size={18} color={Colors.textSecondary} /> : <EyeOff size={18} color={Colors.textSecondary} />}
+            disabled={inputProps.editable === false} style={styles.eye} onPress={() => setHidden((wasHidden) => !wasHidden)}>
+            {hidden ? <Eye size={20} color={Colors.textSecondary} /> : <EyeOff size={20} color={Colors.textSecondary} />}
           </TouchableOpacity>
-        ) : Icon ? <Icon size={18} color={Colors.textSecondary} /> : null}
+        )}
       </View>
       {!!error && <Text accessibilityLiveRegion="polite" style={styles.fieldError}>{error}</Text>}
     </View>
@@ -120,16 +120,23 @@ const styles = StyleSheet.create({
   content: { width: '100%', maxWidth: 500, alignSelf: 'center', paddingHorizontal: 22, paddingTop: 32, gap: 12 },
   brand: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 12 },
   brandMark: { width: 44, height: 44, borderRadius: 12, backgroundColor: Colors.surface, borderWidth: 1, borderColor: Colors.border, alignItems: 'center', justifyContent: 'center' },
-  logo: { width: 38, height: 38 },
   wordmark: { fontSize: 15, fontWeight: '700', color: Colors.primary },
   title: { fontSize: 29, lineHeight: 36, letterSpacing: -0.7, fontWeight: '700', color: Colors.textPrimary },
   intro: { fontSize: 14, lineHeight: 21, marginTop: -6, marginBottom: 6, color: Colors.textSecondary },
   field: { gap: 5 },
+  largeField: { gap: 8 },
   label: { color: Colors.textPrimary, fontWeight: '600', fontSize: 13 },
+  largeLabel: { fontSize: 14, lineHeight: 20 },
   inputBox: { minHeight: 46, borderRadius: 10, borderWidth: 1, borderColor: Colors.inputBorder, backgroundColor: Colors.surface, paddingHorizontal: 10, flexDirection: 'row', alignItems: 'center', gap: 6 },
-  inputFocused: { borderColor: Colors.primary },
-  inputInvalid: { borderColor: Colors.danger },
-  input: { flex: 1, minWidth: 0, height: 44, fontSize: 16, color: Colors.textPrimary },
+  largeBox: { borderRadius: 14, paddingHorizontal: 14, gap: 10, backgroundColor: Colors.surfaceSubtle },
+  inputFocused: { borderColor: Colors.primary, backgroundColor: Colors.surface, boxShadow: '0 0 0 3px #DFF2F2' },
+  inputInvalid: { borderColor: Colors.danger, backgroundColor: Colors.surface },
+  input: {
+    flex: 1, minWidth: 0, height: 44, fontSize: 16, color: Colors.textPrimary,
+    // Chromium paints its "auto" outline even at zero width. The wrapper shows focus.
+    outlineStyle: 'solid', outlineWidth: 0,
+  },
+  largeInput: { minHeight: 52, height: 'auto', paddingVertical: 12 },
   eye: { width: 44, height: 44, marginRight: -8, alignItems: 'center', justifyContent: 'center' },
   fieldError: { color: Colors.danger, fontSize: 12, lineHeight: 17 },
   action: { minHeight: 46, borderRadius: 10, padding: 10, backgroundColor: Colors.actionSurface, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 8 },

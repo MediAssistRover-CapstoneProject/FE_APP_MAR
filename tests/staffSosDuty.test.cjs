@@ -797,3 +797,16 @@ test('Nút Camera ở màn hình bản đồ chính chỉ hiện với Staff SOS
   assert.match(mapSrc, /visible=\{canViewRobotCamera && showRobotMonitor\}/);
   assert.equal(mapSrc.includes('Nav2 SLAM'), false);
 });
+
+test('Tab Sự cố và IncidentScreen chỉ hiện với tài khoản có quyền trực SOS', () => {
+  const navSrc = readWorkspaceFile('src/navigation/MainNavigator.tsx');
+  const incidentSrc = readWorkspaceFile('src/screens/main/IncidentScreen.tsx');
+
+  assert.match(
+    navSrc,
+    /\{sosDuty\.isSosDuty && \(\s*<Tab\.Screen[\s\S]*?name="Errors"[\s\S]*?component=\{IncidentScreen\}[\s\S]*?tabBarLabel:\s*'Sự cố'[\s\S]*?\)\}/
+  );
+  assert.match(incidentSrc, /evaluateStaffSosDutyAccess\(/);
+  assert.match(incidentSrc, /if\s*\(!isSosDuty\)\s*\{\s*setIncidents\(\[\]\);[\s\S]*?return;\s*\}/);
+  assert.match(incidentSrc, /if\s*\(!isSosDuty\)\s*\{\s*return null;\s*\}/);
+});

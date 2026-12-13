@@ -160,13 +160,15 @@ export function MainNavigator() {
             tabBarLabel: 'Ca trực',
           }}
         />
-        <Tab.Screen
-          name="Errors"
-          component={IncidentScreen}
-          options={{
-            tabBarLabel: 'Sự cố',
-          }}
-        />
+        {sosDuty.isSosDuty && (
+          <Tab.Screen
+            name="Errors"
+            component={IncidentScreen}
+            options={{
+              tabBarLabel: 'Sự cố',
+            }}
+          />
+        )}
       </Tab.Navigator>
     </>
   );

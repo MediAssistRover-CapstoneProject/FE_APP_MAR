@@ -20,14 +20,39 @@ import { incidentApi } from '../../api/modules/incident.api';
 import { alertApi, isRestrictedIntrusion } from '../../api/modules/alert.api';
 import { userMessage } from '../../api/userMessage';
 import { IncidentResponse } from '../../api/types';
+import { useAuthStore } from '../../store/useAuthStore';
+import { useStaffProfileStore } from '../../store/useStaffProfileStore';
+import { useSosDutyStore } from '../../store/useSosDutyStore';
+import { evaluateStaffSosDutyAccess } from './staffSosDuty';
 
 export const IncidentScreen: React.FC = () => {
+  const user = useAuthStore((s) => s.user);
+  const staffMe = useStaffProfileStore((s) => s.staffMe);
+  const shifts = useStaffProfileStore((s) => s.shifts);
+  const rooms = useSosDutyStore((s) => s.rooms);
+
+  const isSosDuty = useMemo(
+    () =>
+      evaluateStaffSosDutyAccess({
+        user,
+        staffMe: staffMe?.account.accountId === user?.accountId ? staffMe : null,
+        shifts: staffMe && staffMe.account.accountId === user?.accountId ? shifts : [],
+        rooms,
+      }).isSosDuty,
+    [user, staffMe, shifts, rooms]
+  );
+
   const [filter, setFilter] = useState<'all' | 'pending' | 'resolved'>('all');
   const [incidents, setIncidents] = useState<IncidentResponse[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const fetchIncidents = useCallback(async () => {
+    if (!isSosDuty) {
+      setIncidents([]);
+      setLoadError(null);
+      return;
+    }
     setIsLoading(true);
     setLoadError(null);
     try {
@@ -71,11 +96,16 @@ export const IncidentScreen: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [isSosDuty]);
 
   useEffect(() => {
+    if (!isSosDuty) {
+      setIncidents([]);
+      setLoadError(null);
+      return;
+    }
     fetchIncidents();
-  }, [fetchIncidents]);
+  }, [isSosDuty, fetchIncidents]);
 
   const filteredIncidents = useMemo(
     () =>
@@ -110,6 +140,10 @@ export const IncidentScreen: React.FC = () => {
         return type || 'Sự cố robot';
     }
   };
+
+  if (!isSosDuty) {
+    return null;
+  }
 
   return (
     <View style={styles.container}>

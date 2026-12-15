@@ -73,6 +73,7 @@ export function useRestrictedIntrusions(scope: string, intervalMs: number) {
   return {
     alerts: snapshot?.scope === scope ? snapshot.alerts : EMPTY,
     error: snapshot?.scope === scope ? snapshot.error : undefined,
+    loaded: Boolean(scope && snapshot?.scope === scope),
     refresh,
     update,
   };

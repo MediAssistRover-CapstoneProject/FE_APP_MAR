@@ -5,6 +5,7 @@ const COMPLETED_STORAGE_KEY_PREFIX = 'mar.delivery.completed.v1:';
 const LOCKED_STORAGE_KEY_PREFIX = 'mar.delivery.locked.v1:';
 const BELL_SEEN_STORAGE_KEY_PREFIX = 'mar.bell.seen.v1:';
 const FB_READ_STORAGE_KEY_PREFIX = 'mar.fb.notif.read.v1:';
+const SOS_ALERT_SIGNALED_STORAGE_KEY_PREFIX = 'mar.sos.alert.signaled.v1:';
 const MAX_STORED_COMPLETED_KEYS = 300;
 const MAX_STORED_BELL_KEYS = 400;
 
@@ -124,4 +125,20 @@ export async function saveReadNotificationKeys(
   keys: string[]
 ): Promise<void> {
   return saveScopedKeyList(FB_READ_STORAGE_KEY_PREFIX, scopeKey, keys, MAX_STORED_BELL_KEYS);
+}
+
+export async function loadSosAlertSignaledKeys(scopeKey: string): Promise<string[]> {
+  return loadScopedKeyList(SOS_ALERT_SIGNALED_STORAGE_KEY_PREFIX, scopeKey);
+}
+
+export async function saveSosAlertSignaledKeys(
+  scopeKey: string,
+  keys: string[]
+): Promise<void> {
+  return saveScopedKeyList(
+    SOS_ALERT_SIGNALED_STORAGE_KEY_PREFIX,
+    scopeKey,
+    keys,
+    MAX_STORED_BELL_KEYS
+  );
 }

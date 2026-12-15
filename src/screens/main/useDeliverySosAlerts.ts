@@ -62,5 +62,8 @@ export function useDeliverySosAlerts(scope: string, active: boolean, baseUrl: st
     const poll = setInterval(refresh, 20_000);
     return () => { controller.abort(); clearTimeout(reconnect); clearInterval(poll); };
   }, [scope, active, baseUrl, token]);
-  return scope && token && result?.scope === scope ? result.rows : empty;
+  return {
+    alerts: scope && token && result?.scope === scope ? result.rows : empty,
+    loaded: Boolean(scope && token && result?.scope === scope),
+  };
 }

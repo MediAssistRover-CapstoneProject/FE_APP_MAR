@@ -13,6 +13,11 @@ import { Phone, PhoneOff, MapPin, Siren } from 'lucide-react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Colors } from '../../constants/theme';
 import { alertApi } from '../../api/modules/alert.api';
+import {
+  SOS_CALL_RING_INTERVAL_MS,
+  stopSosAlertSignal,
+  triggerSosAlertSignal,
+} from '../../screens/main/sosAlertSignal';
 
 interface SOSCallModalProps {
   visible: boolean;
@@ -60,6 +65,18 @@ export const SOSCallModal: React.FC<SOSCallModalProps> = ({
         loop2.stop();
       };
     }
+  }, [visible]);
+
+  useEffect(() => {
+    if (!visible) return;
+    void triggerSosAlertSignal('emergency');
+    const ringTimer = setInterval(() => {
+      void triggerSosAlertSignal('emergency');
+    }, SOS_CALL_RING_INTERVAL_MS);
+    return () => {
+      clearInterval(ringTimer);
+      stopSosAlertSignal();
+    };
   }, [visible]);
 
   return (
@@ -110,7 +127,10 @@ export const SOSCallModal: React.FC<SOSCallModalProps> = ({
             <TouchableOpacity
               accessibilityRole="button"
               style={styles.declineBtn}
-              onPress={onDecline}
+              onPress={() => {
+                stopSosAlertSignal();
+                onDecline();
+              }}
               activeOpacity={0.8}
               disabled={isAccepting}
             >
@@ -122,6 +142,7 @@ export const SOSCallModal: React.FC<SOSCallModalProps> = ({
               accessibilityRole="button"
               style={styles.acceptBtn}
               onPress={async () => {
+                stopSosAlertSignal();
                 if (alertId) {
                   setIsAccepting(true);
                   try {

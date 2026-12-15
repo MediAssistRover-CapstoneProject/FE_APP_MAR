@@ -77,9 +77,21 @@ import {
 import {
   loadCompletedDeliveryNotificationKeys,
   loadLockedDeliveryNotificationKeys,
+  loadSosAlertSignaledKeys,
   saveCompletedDeliveryNotificationKeys,
   saveLockedDeliveryNotificationKeys,
+  saveSosAlertSignaledKeys,
 } from './deliveryNotificationStorage';
+import {
+  armSosAlertWebAudio,
+  collectSosAlertSignalCandidates,
+  evaluateSosAlertSignal,
+  MAX_SOS_ALERT_SIGNALED_KEYS,
+  preloadSosAlertAudio,
+  stopSosAlertSignal,
+  triggerSosAlertSignal,
+  type SosAlertSignalSeverity,
+} from './sosAlertSignal';
 import {
   isPastCalendarDay,
   organizeNormalStaffDeliveryFeed,
@@ -269,10 +281,24 @@ export const AlertScreen: React.FC = () => {
     showFallDetailRef.current = showFallDetail;
   }, [showFallDetail]);
 
+  const showSOSCallOpeningRef = useRef(false);
   const showSOSCallRef = useRef(showSOSCall);
   useEffect(() => {
     showSOSCallRef.current = showSOSCall;
+    if (showSOSCall) {
+      showSOSCallOpeningRef.current = false;
+    }
   }, [showSOSCall]);
+
+  const lastAlertsFetchOkRef = useRef(false);
+  const sosSignaledKeysRef = useRef<Set<string>>(new Set());
+  const sosSourceHydratedRef = useRef({
+    alerts: false,
+    intrusions: false,
+    handover: false,
+  });
+  const [sosSignalStorageLoadedScope, setSosSignalStorageLoadedScope] = useState('');
+  const [sosAlertsLoadedScope, setSosAlertsLoadedScope] = useState('');
 
   useEffect(() => {
     return () => {
@@ -1232,9 +1258,11 @@ export const AlertScreen: React.FC = () => {
       const result = (page?.content || []).filter(a => !isRestrictedIntrusion(a));
       liveAlertsRef.current = result;
       setLiveAlerts(result);
+      lastAlertsFetchOkRef.current = true;
       setAlertsLoadFailed(false);
       return result;
     } catch {
+      lastAlertsFetchOkRef.current = false;
       if (isCurrent()) setAlertsLoadFailed(true);
       return [];
     } finally {
@@ -1669,6 +1697,7 @@ export const AlertScreen: React.FC = () => {
             // Cảnh báo AI té ngã / GESTURE_SOS không bao giờ tự mở đàm thoại 2 chiều ASSIST
             setShowFallDetail(true);
           } else if (match.kind === 'BUTTON_SOS') {
+            showSOSCallOpeningRef.current = true;
             setShowSOSCall(true);
           }
         }
@@ -1681,7 +1710,7 @@ export const AlertScreen: React.FC = () => {
   const alertPollingPlan = getAlertPollingPlan({ isFocused, appState });
   const zoneShift = signedIn ? activeRestrictedAlertShift(currentUser, staffMe, rooms) : undefined;
   const intrusionScope = zoneShift ? deliveryScopeKey + ':' + zoneShift.shiftId : '';
-  const sosAlerts = useDeliverySosAlerts(intrusionScope, appState === 'active', currentServerUrl, token);
+  const { alerts: sosAlerts, loaded: sosAlertsLoaded } = useDeliverySosAlerts(intrusionScope, appState === 'active', currentServerUrl, token);
   const handoverAlerts = React.useMemo(() => sosAlerts.filter(alert =>
     !!alert.dataJson?.job_id && alertRecipientsIncludesAccount(alert, currentUser?.accountId)
   ), [sosAlerts, currentUser?.accountId]);
@@ -1691,8 +1720,13 @@ export const AlertScreen: React.FC = () => {
     const timer = setTimeout(() => setNowMs(Date.now()), Math.max(0, Date.parse(shiftEndsAt) - Date.now()));
     return () => clearTimeout(timer);
   }, [shiftEndsAt]);
-  const { alerts: intrusions, error: intrusionError, refresh: refreshIntrusions, update: updateIntrusion } =
-    useRestrictedIntrusions(intrusionScope, alertPollingPlan.intervalMs);
+  const {
+    alerts: intrusions,
+    error: intrusionError,
+    loaded: intrusionsLoaded,
+    refresh: refreshIntrusions,
+    update: updateIntrusion,
+  } = useRestrictedIntrusions(intrusionScope, alertPollingPlan.intervalMs);
 
   const pollAll = useCallback(async () => {
     if (alertPollingPlan.mode === 'PAUSED' || appStateRef.current !== 'active') return;
@@ -1754,6 +1788,9 @@ export const AlertScreen: React.FC = () => {
           syncDeliveryNotifications().catch(() => []),
         ]);
         if (accountAtStart && userAccountIdRef.current !== accountAtStart) return;
+        if (lastAlertsFetchOkRef.current && deliveryScopeKey) {
+          setSosAlertsLoadedScope(deliveryScopeKey);
+        }
         await Promise.all([
           fetchMediaSessions(accountAtStart),
           (freshAlerts || liveAlertsRef.current).some(isDeliveryNotificationAlert)
@@ -1783,6 +1820,9 @@ export const AlertScreen: React.FC = () => {
           await fetchIncidents(accountAtStart, 20);
         }
         if (accountAtStart && userAccountIdRef.current !== accountAtStart) return;
+        if (deliveryScopeKey) {
+          setSosAlertsLoadedScope(deliveryScopeKey);
+        }
 
         const hasActiveEmergencyOpen = openAlerts.some(
           (a) => !isDeliveryNotificationAlert(a) && !isDeliverySosArrival(a) && !isBatteryAlert(a)
@@ -1801,6 +1841,7 @@ export const AlertScreen: React.FC = () => {
   }, [
     isSosDuty,
     isFocused,
+    deliveryScopeKey,
     alertPollingPlan.mode,
     alertPollingPlan.pageSize,
     fetchIncidents,
@@ -1890,6 +1931,7 @@ export const AlertScreen: React.FC = () => {
     if (kind === 'AUTO_FALL' || kind === 'AUTO_GESTURE_SOS') {
       setShowFallDetail(true);
     } else if (kind === 'BUTTON_SOS') {
+      showSOSCallOpeningRef.current = true;
       setShowSOSCall(true);
     }
   }, [
@@ -2734,6 +2776,171 @@ export const AlertScreen: React.FC = () => {
   useEffect(() => {
     syncBellCandidates(bellCandidateIds);
   }, [bellCandidateIds, syncBellCandidates]);
+
+  useEffect(() => {
+    sosSignaledKeysRef.current = new Set();
+    sosSourceHydratedRef.current = { alerts: false, intrusions: false, handover: false };
+    setSosSignalStorageLoadedScope('');
+    setSosAlertsLoadedScope('');
+
+    if (!isSosDuty || !deliveryScopeKey) {
+      stopSosAlertSignal();
+      return;
+    }
+
+    preloadSosAlertAudio();
+    armSosAlertWebAudio();
+
+    let cancelled = false;
+    void loadSosAlertSignaledKeys(deliveryScopeKey).then((keys) => {
+      if (cancelled) return;
+      const next = new Set<string>();
+      for (const rawKey of keys) {
+        const trimmed = typeof rawKey === 'string' ? rawKey.trim().toLowerCase() : '';
+        if (trimmed) next.add(trimmed);
+      }
+      sosSignaledKeysRef.current = next;
+      setSosSignalStorageLoadedScope(deliveryScopeKey);
+    });
+
+    return () => {
+      cancelled = true;
+      stopSosAlertSignal();
+    };
+  }, [isSosDuty, deliveryScopeKey]);
+
+  useEffect(() => {
+    if (isSosDuty && activeCall) {
+      stopSosAlertSignal();
+    }
+  }, [isSosDuty, activeCall]);
+
+  useEffect(() => {
+    if (!intrusionScope) {
+      sosSourceHydratedRef.current.intrusions = false;
+      sosSourceHydratedRef.current.handover = false;
+    }
+  }, [intrusionScope]);
+
+  useEffect(() => {
+    if (
+      !isSosDuty ||
+      appState !== 'active' ||
+      !deliveryScopeKey ||
+      sosSignalStorageLoadedScope !== deliveryScopeKey
+    ) {
+      return;
+    }
+
+    const workingSet = new Set<string>(sosSignaledKeysRef.current);
+    const activeKeysNow = new Set<string>();
+    let anyKeysChanged = false;
+    let highestSeverity: SosAlertSignalSeverity | null = null;
+    const nowTimestamp = Date.now();
+
+    const runSource = (
+      source: 'alerts' | 'intrusions' | 'handover',
+      candidates: ReturnType<typeof collectSosAlertSignalCandidates>
+    ) => {
+      for (const candidate of candidates) {
+        const k = candidate.key.trim().toLowerCase();
+        if (k) activeKeysNow.add(k);
+      }
+      const evalResult = evaluateSosAlertSignal({
+        candidates,
+        seenKeys: workingSet,
+        sourceHydrated: sosSourceHydratedRef.current[source],
+        nowMs: nowTimestamp,
+      });
+      sosSourceHydratedRef.current[source] = evalResult.nextSourceHydrated;
+
+      if (evalResult.seenKeysChanged) {
+        for (const k of evalResult.nextSeenKeys) {
+          workingSet.add(k);
+        }
+        anyKeysChanged = true;
+      }
+
+      if (evalResult.shouldSignal && evalResult.highestSeverity) {
+        if (highestSeverity !== 'emergency') {
+          highestSeverity = evalResult.highestSeverity;
+        }
+      }
+    };
+
+    if (sosAlertsLoadedScope === deliveryScopeKey) {
+      runSource(
+        'alerts',
+        collectSosAlertSignalCandidates({
+          source: 'alerts',
+          alerts: displayAlerts,
+          incidents: liveIncidents,
+        })
+      );
+    }
+
+    if (intrusionScope && intrusionsLoaded) {
+      runSource(
+        'intrusions',
+        collectSosAlertSignalCandidates({
+          source: 'intrusions',
+          alerts: intrusions,
+        })
+      );
+    }
+
+    if (intrusionScope && sosAlertsLoaded) {
+      runSource(
+        'handover',
+        collectSosAlertSignalCandidates({
+          source: 'handover',
+          alerts: handoverAlerts,
+        })
+      );
+    }
+
+    let cappedKeys: string[];
+    if (workingSet.size > MAX_SOS_ALERT_SIGNALED_KEYS) {
+      const allKeys = Array.from(workingSet);
+      const active = allKeys.filter((k) => activeKeysNow.has(k));
+      const inactive = allKeys.filter((k) => !activeKeysNow.has(k));
+      cappedKeys =
+        active.length >= MAX_SOS_ALERT_SIGNALED_KEYS
+          ? active.slice(-MAX_SOS_ALERT_SIGNALED_KEYS)
+          : [
+              ...inactive.slice(-(MAX_SOS_ALERT_SIGNALED_KEYS - active.length)),
+              ...active,
+            ];
+    } else {
+      cappedKeys = Array.from(workingSet);
+    }
+
+    sosSignaledKeysRef.current = new Set(cappedKeys);
+
+    if (anyKeysChanged) {
+      void saveSosAlertSignaledKeys(deliveryScopeKey, cappedKeys);
+    }
+
+    const isSosModalOpening = showSOSCall || showSOSCallOpeningRef.current;
+    if (highestSeverity && !isSosModalOpening) {
+      void triggerSosAlertSignal(highestSeverity, { suppressAudio: Boolean(activeCall) });
+    }
+  }, [
+    isSosDuty,
+    appState,
+    deliveryScopeKey,
+    sosSignalStorageLoadedScope,
+    sosAlertsLoadedScope,
+    intrusionScope,
+    intrusionsLoaded,
+    sosAlertsLoaded,
+    displayAlerts,
+    liveIncidents,
+    intrusions,
+    handoverAlerts,
+    showSOSCall,
+    activeCall,
+  ]);
 
   useEffect(() => {
     if (!isSosDuty || sosSubView !== 'emergency') return;

@@ -49,47 +49,7 @@ function createMediaSessionModule(postImpl) {
 }
 
 function loadMediaCallModalModule() {
-  const noop = () => null;
-  const reactStub = {
-    __esModule: true,
-    default: { createElement: noop },
-    createElement: noop,
-    useCallback: (fn) => fn,
-    useEffect: () => {},
-    useRef: (v) => ({ current: v }),
-    useState: (v) => [v, () => {}],
-  };
-  const rnStub = {
-    ActivityIndicator: noop,
-    Alert: { alert: () => {} },
-    Animated: {
-      Value: function Value() {},
-      View: noop,
-      loop: () => ({ start: () => {}, stop: () => {} }),
-      sequence: () => ({}),
-      timing: () => ({}),
-    },
-    Dimensions: { get: () => ({ width: 400, height: 800 }) },
-    Modal: noop,
-    StyleSheet: { create: (s) => s },
-    Text: noop,
-    TouchableOpacity: noop,
-    View: noop,
-  };
-  const iconsProxy = new Proxy({}, { get: () => noop });
-  return loadTsModule('src/components/media/MediaCallModal.tsx', {
-    react: reactStub,
-    'react-native': rnStub,
-    '../common/AppAlert': { Alert: rnStub.Alert },
-    'lucide-react-native': iconsProxy,
-    'react-native-webview': { default: noop },
-    '../../constants/theme': { Colors: { primary: '#0284C7' } },
-    '../../api/client': {
-      apiClient: { getBaseUrl: () => 'https://example.test/api/v1', getToken: () => '' },
-    },
-    '../../api/modules/mediaSession.api': { mediaSessionApi: {} },
-    '../../api/userMessage': { userMessage: (_value, fallback) => fallback },
-  });
+  return loadTsModule('src/components/media/nativeMediaHtml.ts');
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -499,8 +459,15 @@ test('Contract checks across BackendRobotMonitorModal, AlertScreen, and MediaCal
   assert.doesNotMatch(callSrc, /\/observer-token/);
   assert.doesNotMatch(callSrc, /\/join-token/);
   assert.doesNotMatch(callSrc, /apiClient|Authorization/);
-  assert.match(callSrc, /originWhitelist=\{\['https:\/\/\*', 'http:\/\/\*', 'about:blank'\]\}/);
-  assert.match(callSrc, /Boolean\(livekitUrl && livekitToken\)/);
+  const nativePlayer = readWorkspaceFile('src/components/media/MediaPlayer.tsx');
+  const html = readWorkspaceFile('src/components/media/nativeMediaHtml.ts');
+  const webPlayer = readWorkspaceFile('src/components/media/MediaPlayer.web.tsx');
+  assert.match(nativePlayer, /originWhitelist=\{\['https:\/\/\*', 'http:\/\/\*', 'about:blank'\]\}/);
+  assert.match(callSrc, /!!livekitUrl && !!livekitToken/);
+  assert.match(callSrc, /<MediaPlayer\s/);
+  assert.match(webPlayer, /<video\s/);
+  assert.doesNotMatch(webPlayer, /react-native-webview|nativeMediaHtml/);
+  assert.doesNotMatch(nativePlayer + webPlayer + html, /apiClient|Authorization/);
   assert.match(callSrc, /if \(mode === 'MONITOR' && !incidentId\)/);
-  assert.match(callSrc, /attachRobotVideoTrack/);
+  assert.match(html, /attachRobotVideoTrack/);
 });

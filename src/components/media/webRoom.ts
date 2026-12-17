@@ -1,0 +1,242 @@
+import {
+  DisconnectReason, LogLevel, Room, RoomEvent, Track, setLogLevel,
+  type RemoteParticipant, type RemoteTrack, type RemoteTrackPublication,
+} from 'livekit-client';
+import type { CallStatus, MediaPlayerEvent, MediaPlayerProps } from './mediaPlayerTypes';
+
+interface WebRoomOptions extends MediaPlayerProps {
+  video: HTMLVideoElement;
+  audio: HTMLAudioElement | null;
+}
+
+export function startWebRoom({
+  robotId, existingSessionId, mode, livekitUrl, livekitToken, video, audio, onEvent,
+}: WebRoomOptions) {
+  const assist = mode === 'ASSIST';
+  const identity = 'robot-' + robotId;
+  // The SDK can include signaling URLs in debug logs. Only send generic errors to the UI.
+  setLogLevel(LogLevel.silent);
+  const room = new Room({ adaptiveStream: true, dynacast: true });
+  let closed = false;
+  let connected = false;
+  let micBusy = false;
+  let speakerMuted = false;
+  let audioBlocked = false;
+  let videoTrack: RemoteTrack | undefined;
+  let audioTrack: RemoteTrack | undefined;
+  let phase: CallStatus = 'INIT';
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+
+  function emit(event: MediaPlayerEvent) {
+    if (!closed) onEvent({ ...event, sessionId: existingSessionId });
+  }
+
+  function status(next: CallStatus, error?: string) {
+    if (closed || next === phase) return;
+    phase = next;
+    emit({ type: 'status', status: next, error });
+  }
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(watchdog);
+    video.removeEventListener('playing', firstFrame);
+    video.removeEventListener('loadeddata', firstFrame);
+    video.removeEventListener('timeupdate', firstFrame);
+    videoTrack?.detach(video);
+    if (audio) audioTrack?.detach(audio);
+    room.removeAllListeners();
+    void room.disconnect(true).catch(() => {});
+  }
+
+  function fail(message: string) {
+    status('ERROR', message);
+    close();
+  }
+
+  function waitForVideo() {
+    if (closed || !connected) return;
+    status('ROOM_CONNECTED');
+    clearTimeout(watchdog);
+    // Start even when the Pi never publishes a camera track.
+    watchdog = setTimeout(() => {
+      status('TIMEOUT', 'Đã vào phòng nhưng chưa nhận được hình ảnh từ robot. Hãy thử kết nối lại.');
+      if (!assist) close();
+    }, 15000);
+  }
+
+  function firstFrame() {
+    if (!connected || !videoTrack || videoTrack.isMuted || !video.srcObject ||
+        video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+    clearTimeout(watchdog);
+    status('CONNECTED');
+  }
+
+  function reportSpeaker(blocked: boolean) {
+    if (!assist || !audio || closed) return;
+    audioBlocked = blocked;
+    emit({
+      type: 'audio',
+      muted: speakerMuted || blocked,
+      error: blocked && !speakerMuted ? 'Trình duyệt đang chặn âm thanh. Nhấn Bật loa để nghe robot.' : undefined,
+    });
+  }
+
+  function attachSpeaker() {
+    if (!audio || !audioTrack || speakerMuted || closed) return;
+    const track = audioTrack;
+    audio.muted = false;
+    track.attach(audio);
+    void audio.play().then(() => {
+      if (track === audioTrack && !speakerMuted) reportSpeaker(false);
+    }).catch(() => {
+      if (track === audioTrack && !speakerMuted) reportSpeaker(true);
+    });
+  }
+
+  function toggleAudio() {
+    if (!assist || !audio || closed || !connected) return;
+    if (speakerMuted || audioBlocked) {
+      speakerMuted = false;
+      attachSpeaker();
+      // Safari and Chrome may require startAudio in the original button handler.
+      void room.startAudio().then(() => reportSpeaker(!room.canPlaybackAudio))
+        .catch(() => reportSpeaker(true));
+    } else {
+      speakerMuted = true;
+      audio.muted = true;
+      audioTrack?.detach(audio);
+      reportSpeaker(false);
+    }
+  }
+
+  async function toggleMic() {
+    if (closed || !assist || !connected || micBusy) return;
+    micBusy = true;
+    const local = room.localParticipant;
+    try {
+      const publication = await local.setMicrophoneEnabled(!local.isMicrophoneEnabled, {
+        echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+      }, { stopMicTrackOnMute: true });
+      // Permission can resolve after navigating away.
+      if (closed) {
+        publication?.track?.stop();
+        return;
+      }
+      emit({ type: 'mic', enabled: local.isMicrophoneEnabled });
+    } catch {
+      emit({
+        type: 'mic', enabled: local.isMicrophoneEnabled,
+        error: 'Không thể đổi trạng thái micro. Kiểm tra quyền micro của trang rồi thử lại.',
+      });
+    } finally {
+      micBusy = false;
+    }
+  }
+
+  function wanted(pub: RemoteTrackPublication, participant: RemoteParticipant) {
+    return participant.identity === identity && (
+      (pub.kind === Track.Kind.Video && pub.source === Track.Source.Camera) ||
+      (assist && pub.kind === Track.Kind.Audio && pub.source === Track.Source.Microphone)
+    );
+  }
+
+  function attach(track: RemoteTrack, pub: RemoteTrackPublication, participant: RemoteParticipant) {
+    if (closed || !wanted(pub, participant) || track.kind !== pub.kind) return;
+    if (track.kind === Track.Kind.Video) {
+      if (videoTrack === track && video.srcObject) return;
+      videoTrack?.detach(video);
+      videoTrack = track;
+      video.muted = true;
+      track.attach(video);
+      void video.play().catch(() => {}); // A rejected play is bounded by the first-frame timeout.
+    } else if (assist && audio && audioTrack !== track) {
+      audioTrack?.detach(audio);
+      audioTrack = track;
+      attachSpeaker();
+    }
+  }
+
+  function subscribe(pub: RemoteTrackPublication, participant: RemoteParticipant) {
+    if (closed) return;
+    if (!wanted(pub, participant)) {
+      if (pub.isSubscribed) pub.setSubscribed(false);
+      return;
+    }
+    if (!pub.isSubscribed) pub.setSubscribed(true);
+    if (pub.track) attach(pub.track, pub, participant);
+  }
+
+  function joined() {
+    if (closed) return;
+    connected = true;
+    waitForVideo();
+    room.remoteParticipants.forEach(participant => {
+      participant.trackPublications.forEach(pub => subscribe(pub, participant));
+    });
+  }
+
+  video.addEventListener('playing', firstFrame);
+  video.addEventListener('loadeddata', firstFrame);
+  video.addEventListener('timeupdate', firstFrame);
+  room.on(RoomEvent.TrackPublished, subscribe);
+  room.on(RoomEvent.TrackSubscribed, attach);
+  room.on(RoomEvent.TrackUnsubscribed, track => {
+    if (track === videoTrack) {
+      track.detach(video);
+      videoTrack = undefined;
+      waitForVideo();
+    } else if (track === audioTrack && audio) {
+      track.detach(audio);
+      audioTrack = undefined;
+    }
+  });
+  room.on(RoomEvent.TrackMuted, pub => {
+    if (videoTrack && pub.track === videoTrack) waitForVideo();
+  });
+  room.on(RoomEvent.AudioPlaybackStatusChanged, () => reportSpeaker(!room.canPlaybackAudio));
+  room.on(RoomEvent.Reconnecting, () => {
+    connected = false;
+    status('CONNECTING');
+    clearTimeout(watchdog);
+    watchdog = setTimeout(() => fail('Kết nối lại quá lâu. Hãy thử lại.'), 25000);
+  });
+  room.on(RoomEvent.Reconnected, joined);
+  room.on(RoomEvent.Disconnected, reason => {
+    if (!connected && phase === 'INIT') return;
+    if (reason === DisconnectReason.DUPLICATE_IDENTITY) {
+      fail('Phiên này đã được mở trên thiết bị khác.');
+    } else {
+      status('DISCONNECTED', 'Đã ngắt kết nối với robot.');
+      close();
+    }
+  });
+
+  async function connect() {
+    try {
+      const url = new URL(livekitUrl);
+      if (!robotId || !livekitToken || url.protocol !== 'wss:' || url.username || url.password ||
+          url.search || url.hash || url.pathname !== '/') {
+        fail('Thông tin kết nối camera chưa hợp lệ.');
+        return;
+      }
+      status('CONNECTING');
+      watchdog = setTimeout(() => fail('Không kết nối được phòng. Kiểm tra mạng và thử lại.'), 25000);
+      await room.connect(livekitUrl, livekitToken, {
+        autoSubscribe: false, maxRetries: 1, peerConnectionTimeout: 10000, websocketTimeout: 10000,
+      });
+      if (closed) {
+        await room.disconnect(true);
+        return;
+      }
+      joined();
+      if (assist) void toggleMic();
+    } catch {
+      fail('Chưa kết nối được với máy chủ camera. Kiểm tra mạng và thử lại.');
+    }
+  }
+
+  void connect();
+  return { close, toggleMic, toggleAudio };
+}

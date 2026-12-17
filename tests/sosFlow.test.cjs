@@ -172,39 +172,7 @@ const sosContextStoreMod = loadTsModule('src/store/useSosContextStore.ts', {
 });
 
 function loadMediaCallModalModule() {
-  const noop = () => null;
-  const reactStub = {
-    __esModule: true,
-    default: { createElement: noop },
-    createElement: noop,
-    useCallback: (fn) => fn,
-    useEffect: () => {},
-    useRef: (v) => ({ current: v }),
-    useState: (v) => [v, () => {}],
-  };
-  const rnStub = {
-    ActivityIndicator: noop,
-    Alert: { alert: () => {} },
-    Animated: { Value: function Value() {}, View: noop, loop: () => ({ start: () => {}, stop: () => {} }), sequence: () => ({}), timing: () => ({}) },
-    Dimensions: { get: () => ({ width: 400, height: 800 }) },
-    Modal: noop,
-    StyleSheet: { create: (s) => s },
-    Text: noop,
-    TouchableOpacity: noop,
-    View: noop,
-  };
-  const iconsProxy = new Proxy({}, { get: () => noop });
-  return loadTsModule('src/components/media/MediaCallModal.tsx', {
-    react: reactStub,
-    'react-native': rnStub,
-    '../common/AppAlert': { Alert: rnStub.Alert },
-    'lucide-react-native': iconsProxy,
-    'react-native-webview': { default: noop },
-    '../../constants/theme': { Colors: { primary: '#0284C7' } },
-    '../../api/client': { apiClient: { getBaseUrl: () => 'https://example.test/api/v1', getToken: () => '' } },
-    '../../api/modules/mediaSession.api': { mediaSessionApi: {} },
-    '../../api/userMessage': { userMessage: (_value, fallback) => fallback },
-  });
+  return loadTsModule('src/components/media/nativeMediaHtml.ts');
 }
 
 function readWorkspaceFile(relativePath) {
@@ -325,9 +293,12 @@ test('AlertScreen, FallDetectionModal, BackendRobotMonitorModal, and MediaCallMo
   assert.equal(callSrc.includes('startIncident'), false);
 
   // MONITOR view denies WebView mic/capture permissions and hides audio/mic buttons
-  assert.equal(callSrc.includes("mediaCapturePermissionGrantType={isAssist ? 'grant' : 'deny'}"), true);
-  assert.equal(monSrc.includes('mediaCapturePermissionGrantType="deny"'), true);
-  assert.equal(callSrc.includes("status: isDuplicate ? 'CAMERA_LOST' : 'DISCONNECTED'"), true);
+  const nativePlayer = readWorkspaceFile('src/components/media/MediaPlayer.tsx');
+  const html = readWorkspaceFile('src/components/media/nativeMediaHtml.ts');
+  assert.match(nativePlayer, /const isAssist = mode === 'ASSIST'/);
+  assert.equal(nativePlayer.includes("mediaCapturePermissionGrantType={isAssist ? 'grant' : 'deny'}"), true);
+  assert.match(monSrc, /<MediaPlayer\s[^>]*mode="MONITOR"/);
+  assert.equal(html.includes("status: isDuplicate ? 'CAMERA_LOST' : 'DISCONNECTED'"), true);
 
   // FallDetectionModal no longer displays talk/mic/speaker labels or calls 2-way talk
   assert.equal(fallSrc.includes('Mic/Loa'), false);

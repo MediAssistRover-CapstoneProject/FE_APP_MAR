@@ -1,22 +1,11 @@
-/**
- * MediaCallModal — Màn hình gọi Camera + Mic + Loa Robot
- *
- * Dùng WebView nhúng media-call.html trên server với auto-login bằng token
- * đã có từ app. Hỗ trợ 2 chế độ:
- *   - MONITOR: Xem camera robot (không mic)
- *   - ASSIST: Xem camera + đàm thoại 2 chiều (mic + loa)
- *
- * Luồng:
- *   1. App truyền accessToken qua postMessage vào WebView
- *   2. WebView tự động login, tạo/nhận phiên, kết nối LiveKit
- *   3. Staff xem camera, bật/tắt mic, kết thúc phiên
- */
+// Shared SOS call and camera controls. Each platform supplies its own media player.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
   Dimensions,
   Modal,
+  Platform,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -41,8 +30,9 @@ import {
   WifiOff,
   XCircle,
 } from 'lucide-react-native';
-import WebView from 'react-native-webview';
-import type { WebViewMessageEvent } from 'react-native-webview';
+import { MediaPlayer } from './MediaPlayer';
+import type { CallStatus, MediaCommand, MediaPlayerEvent, MediaPlayerHandle } from './mediaPlayerTypes';
+export type { CallStatus } from './mediaPlayerTypes';
 import { Colors } from '../../constants/theme';
 import { userMessage } from '../../api/userMessage';
 import {
@@ -116,24 +106,6 @@ interface MediaCallModalProps {
   onSessionEnd?: (payload?: MediaSessionEndPayload) => void;
 }
 
-// ─── Status types from WebView ───────────────────────────────────────────────
-
-export type CallStatus =
-  | 'INIT'
-  | 'LOGGING_IN'
-  | 'CREATING_SESSION'
-  | 'ACCEPTING'
-  | 'CONNECTING'
-  | 'ROOM_CONNECTED'
-  | 'CONNECTED'
-  | 'CAMERA_LOST'
-  | 'DISCONNECTED'
-  | 'TIMEOUT'
-  | 'EXPIRED'
-  | 'FAILED'
-  | 'ENDED'
-  | 'ERROR';
-
 export function statusLabel(s: CallStatus): string {
   switch (s) {
     case 'INIT':
@@ -190,417 +162,6 @@ export function statusColor(s: CallStatus): string {
   }
 }
 
-// ─── Build injectable HTML page ──────────────────────────────────────────────
-
-export function buildMediaCallHtml(params: {
-  livekitUrl?: string;
-  livekitToken?: string;
-  robotId?: string;
-  mode: MediaSessionMode;
-  incidentId?: string;
-  existingSessionId?: string;
-}): string {
-  const { livekitUrl, livekitToken, robotId, mode, incidentId, existingSessionId } = params;
-  const scriptValue = (value: string | undefined) =>
-    JSON.stringify(value || '')
-      .replace(/</g, '\\u003c')
-      .replace(/>/g, '\\u003e')
-      .replace(/\u2028/g, '\\u2028')
-      .replace(/\u2029/g, '\\u2029');
-  const isViewOnly = mode !== 'ASSIST';
-  // LiveKit Client kết nối trực tiếp phòng media.
-  // Chế độ MONITOR (isViewOnly === true): không tạo <audio>, autoSubscribe = false, chỉ subscribe track Video từ đúng robot-<robotId>.
-  // WebView only receives the short-lived, session-scoped LiveKit credentials.
-  return `
-<!DOCTYPE html>
-<html lang="vi">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Camera Robot</title>
-<style>
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; font-family: system-ui, sans-serif; }
-  #video-container {
-    width: 100%; height: 100%;
-    display: flex; align-items: center; justify-content: center;
-    position: relative; background: #111;
-  }
-  video {
-    width: 100%; height: 100%;
-    object-fit: contain; background: #000;
-  }
-  #status-overlay {
-    position: absolute; top: 50%; left: 50%;
-    transform: translate(-50%, -50%);
-    color: #fff; text-align: center;
-    font-size: 14px; padding: 20px;
-    background: rgba(0,0,0,0.7); border-radius: 12px;
-    max-width: 90%;
-  }
-  #status-overlay.hidden { display: none; }
-  .spinner {
-    width: 32px; height: 32px; border: 3px solid rgba(255,255,255,0.3);
-    border-top-color: #fff; border-radius: 50%;
-    animation: spin 0.8s linear infinite; margin: 0 auto 10px;
-  }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  #live-badge {
-    position: absolute; top: 8px; left: 8px;
-    background: #EF4444; color: #fff; padding: 3px 8px;
-    border-radius: 4px; font-size: 11px; font-weight: 700;
-    display: none;
-  }
-  #live-badge.show { display: block; animation: pulse 1.5s ease-in-out infinite; }
-  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.5; } }
-</style>
-</head>
-<body>
-<div id="video-container">
-  <div id="live-badge">● LIVE</div>
-  <div id="status-overlay">
-    <div class="spinner"></div>
-    <div id="status-text">Đang khởi tạo...</div>
-  </div>
-  <video id="remote-video" autoplay muted playsinline webkit-playsinline></video>
-  ${isViewOnly ? '' : '<audio id="remote-audio" autoplay playsinline webkit-playsinline></audio>'}
-</div>
-
-<script src="https://mediassistrover.duckdns.org/vendor/livekit-client.umd.min.js"></script>
-<script>
-(function() {
-  window.onerror = function(msg, url, line) {
-    try {
-      window.ReactNativeWebView.postMessage(JSON.stringify({
-        type: 'status',
-        status: 'ERROR',
-        error: 'Không thể kết nối camera robot.'
-      }));
-    } catch(e) {}
-  };
-  const DIRECT_URL = ${scriptValue(livekitUrl)};
-  const DIRECT_TOKEN = ${scriptValue(livekitToken)};
-  const ROBOT_ID = ${scriptValue(robotId)};
-  const MODE = ${scriptValue(mode)};
-  const IS_VIEW_ONLY = ${isViewOnly ? 'true' : 'false'};
-  const INCIDENT_ID = ${scriptValue(incidentId)};
-  const EXISTING_SESSION = ${scriptValue(existingSessionId)};
-
-  const videoEl = document.getElementById('remote-video');
-  const audioEl = IS_VIEW_ONLY ? null : document.getElementById('remote-audio');
-  const statusOverlay = document.getElementById('status-overlay');
-  const statusText = document.getElementById('status-text');
-  const liveBadge = document.getElementById('live-badge');
-
-  let room = null;
-  let currentSessionId = EXISTING_SESSION || null;
-  let micTrack = null;
-  let isMicEnabled = false;
-  let hasVideoFrame = false;
-  let videoTimeoutTimer = null;
-  let attachedVideoTrack = null;
-
-  function sendToApp(type, data) {
-    try {
-      window.ReactNativeWebView.postMessage(JSON.stringify({ type, ...data }));
-    } catch(e) {}
-  }
-
-  function setStatus(text, isConnected) {
-    statusText.textContent = text;
-    if (isConnected) {
-      statusOverlay.classList.add('hidden');
-      liveBadge.classList.add('show');
-    } else {
-      statusOverlay.classList.remove('hidden');
-      liveBadge.classList.remove('show');
-    }
-  }
-
-  function onFirstFrame() {
-    if (!hasVideoFrame) {
-      hasVideoFrame = true;
-      if (videoTimeoutTimer) {
-        clearTimeout(videoTimeoutTimer);
-        videoTimeoutTimer = null;
-      }
-      sendToApp('status', { status: 'CONNECTED' });
-      setStatus('', true);
-    }
-  }
-
-  videoEl.addEventListener('playing', onFirstFrame);
-  videoEl.addEventListener('loadeddata', onFirstFrame);
-  videoEl.addEventListener('timeupdate', onFirstFrame);
-  if (videoEl.requestVideoFrameCallback) {
-    function rVFC() {
-      onFirstFrame();
-      if (room) videoEl.requestVideoFrameCallback(rVFC);
-    }
-    videoEl.requestVideoFrameCallback(rVFC);
-  }
-
-  async function startCall() {
-    try {
-      const joinUrl = DIRECT_URL;
-      const joinToken = DIRECT_TOKEN;
-      if (!joinUrl || !joinToken) {
-        throw new Error('SESSION_NOT_READY');
-      }
-      if (currentSessionId) {
-        sendToApp('session', { sessionId: currentSessionId });
-      }
-
-      sendToApp('status', { status: 'CONNECTING' });
-      setStatus('Đang kết nối camera robot...', false);
-
-      room = new LivekitClient.Room({
-        adaptiveStream: true,
-        dynacast: true,
-        videoCaptureDefaults: { resolution: LivekitClient.VideoPresets.h720.resolution }
-      });
-
-      function isTargetRobotParticipant(participant) {
-        if (!participant || !participant.identity) return false;
-        if (ROBOT_ID) {
-          return participant.identity === ('robot-' + ROBOT_ID);
-        }
-        return participant.identity.startsWith('robot-');
-      }
-
-      function isVideoPublication(pub) {
-        return Boolean(pub && (pub.kind === LivekitClient.Track.Kind.Video || pub.kind === 'video'));
-      }
-
-      function attachRobotVideoTrack(track) {
-        if (!track || typeof track.attach !== 'function') return;
-        if (attachedVideoTrack === track && videoEl && videoEl.srcObject) {
-          return;
-        }
-        attachedVideoTrack = track;
-        videoEl.muted = true;
-        track.attach(videoEl);
-        videoEl.play().then(function() { onFirstFrame(); }).catch(function() {});
-        setStatus('Đang tải khung hình camera...', false);
-        if (videoTimeoutTimer) clearTimeout(videoTimeoutTimer);
-        videoTimeoutTimer = setTimeout(function() {
-          if (!hasVideoFrame && room) {
-            sendToApp('status', {
-              status: 'TIMEOUT',
-              error: 'Chưa có khung hình từ camera robot. Kiểm tra thiết bị trên robot hoặc thử lại.'
-            });
-            setStatus('Chưa có hình từ camera robot · Kiểm tra thiết bị trên robot', false);
-          }
-        }, 15000);
-      }
-
-      function enforceViewOnlyPublication(pub, participant) {
-        if (!IS_VIEW_ONLY || !pub) return;
-        if (!isTargetRobotParticipant(participant)) {
-          if (typeof pub.setSubscribed === 'function') {
-            try { pub.setSubscribed(false); } catch(e) {}
-          }
-          return;
-        }
-        if (isVideoPublication(pub)) {
-          if (!pub.isSubscribed && typeof pub.setSubscribed === 'function') {
-            try { pub.setSubscribed(true); } catch(e) {}
-          }
-          const existingTrack = pub.track || pub.videoTrack;
-          if (existingTrack && !hasVideoFrame) {
-            attachRobotVideoTrack(existingTrack);
-          }
-        } else if (pub.isSubscribed && typeof pub.setSubscribed === 'function') {
-          try { pub.setSubscribed(false); } catch(e) {}
-        }
-      }
-
-      function syncViewOnlyVideoTracks() {
-        if (!IS_VIEW_ONLY || !room || !room.remoteParticipants) return;
-        room.remoteParticipants.forEach((participant) => {
-          if (!participant || !participant.trackPublications) return;
-          participant.trackPublications.forEach((pub) => {
-            enforceViewOnlyPublication(pub, participant);
-          });
-        });
-      }
-
-      room.on(LivekitClient.RoomEvent.TrackPublished, (pub, participant) => {
-        enforceViewOnlyPublication(pub, participant);
-      });
-
-      room.on(LivekitClient.RoomEvent.ParticipantConnected, (participant) => {
-        if (!IS_VIEW_ONLY || !participant || !participant.trackPublications) return;
-        participant.trackPublications.forEach((pub) => {
-          enforceViewOnlyPublication(pub, participant);
-        });
-      });
-
-      room.on(LivekitClient.RoomEvent.TrackSubscribed, (track, pub, participant) => {
-        // Chỉ nhận luồng từ đúng participant robot-<robotId>
-        if (!isTargetRobotParticipant(participant)) {
-          if (IS_VIEW_ONLY && pub && typeof pub.setSubscribed === 'function') {
-            try { pub.setSubscribed(false); } catch(e) {}
-          }
-          return;
-        }
-
-        if (track.kind === LivekitClient.Track.Kind.Video) {
-          attachRobotVideoTrack(track);
-        } else if (track.kind === LivekitClient.Track.Kind.Audio) {
-          // Chế độ MONITOR / chỉ xem camera tuyệt đối không đăng ký nhận hay phát audio từ robot
-          if (IS_VIEW_ONLY) {
-            if (pub && typeof pub.setSubscribed === 'function') {
-              try { pub.setSubscribed(false); } catch(e) {}
-            }
-            return;
-          }
-          if (audioEl) {
-            try {
-              track.attach(audioEl);
-            } catch(e) {
-              const el = track.attach();
-              el.autoplay = true;
-              document.body.appendChild(el);
-            }
-          }
-        }
-      });
-
-      room.on(LivekitClient.RoomEvent.TrackUnsubscribed, (track) => {
-        track.detach();
-        if (track.kind === LivekitClient.Track.Kind.Video) {
-          hasVideoFrame = false;
-          attachedVideoTrack = null;
-          sendToApp('status', { status: 'CAMERA_LOST', error: 'Đã mất tín hiệu camera robot' });
-          setStatus('Mất tín hiệu camera từ robot...', false);
-          liveBadge.classList.remove('show');
-        }
-      });
-
-      room.on(LivekitClient.RoomEvent.Reconnecting, () => {
-        hasVideoFrame = false;
-        attachedVideoTrack = null;
-        setStatus('Đang kết nối lại camera robot...', false);
-        liveBadge.classList.remove('show');
-      });
-
-      room.on(LivekitClient.RoomEvent.Reconnected, () => {
-        setStatus('Đã kết nối lại · Đang khôi phục camera robot...', false);
-        if (IS_VIEW_ONLY) {
-          syncViewOnlyVideoTracks();
-        }
-      });
-
-      room.on(LivekitClient.RoomEvent.Disconnected, (reason) => {
-        const isDuplicate = LivekitClient.DisconnectReason && reason === LivekitClient.DisconnectReason.DUPLICATE_IDENTITY;
-        sendToApp('status', {
-          status: isDuplicate ? 'CAMERA_LOST' : 'DISCONNECTED',
-          sessionId: currentSessionId,
-          reason: isDuplicate ? 'DUPLICATE_IDENTITY' : reason,
-          error: isDuplicate ? 'Camera đang được mở trên cửa sổ Web Admin · Đang chuyển sang luồng ảnh MQTT' : undefined
-        });
-        setStatus(isDuplicate ? 'Đang chuyển sang luồng ảnh camera MQTT...' : 'Đã ngắt kết nối', false);
-        liveBadge.classList.remove('show');
-      });
-
-      room.on(LivekitClient.RoomEvent.Connected, () => {
-        sendToApp('status', { status: 'ROOM_CONNECTED' });
-        setStatus('Đã vào phòng · Chờ camera robot...', false);
-        if (IS_VIEW_ONLY) {
-          syncViewOnlyVideoTracks();
-        }
-      });
-
-      await room.connect(joinUrl, joinToken, {
-        autoSubscribe: !IS_VIEW_ONLY,
-        maxRetries: 1,
-        peerConnectionTimeout: 10000,
-        websocketTimeout: 10000,
-        rtcConfig: { iceTransportPolicy: 'all' }
-      });
-
-      if (IS_VIEW_ONLY) {
-        syncViewOnlyVideoTracks();
-      } else if (MODE === 'ASSIST') {
-        // Chỉ chế độ ASSIST mới bật mic và loa 2 chiều
-        try {
-          await room.localParticipant.setMicrophoneEnabled(true, {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true
-          });
-          isMicEnabled = true;
-          sendToApp('mic', { enabled: true });
-        } catch(e) {
-          console.warn('Unable to enable microphone.');
-          isMicEnabled = false;
-          sendToApp('mic', { enabled: false, error: 'Chưa thể bật micro. Hãy kiểm tra quyền truy cập.' });
-        }
-
-        // Khởi động phát âm thanh loa từ robot
-        await room.startAudio().catch(() => {});
-      }
-
-    } catch (err) {
-      sendToApp('status', { status: 'ERROR', error: 'Không thể kết nối camera robot.' });
-      setStatus('Không thể kết nối camera robot. Vui lòng thử lại.', false);
-    }
-  }
-
-  function cleanup() {
-    if (room) { room.disconnect(); room = null; }
-  }
-
-  // Handle commands from React Native
-  function handleIncomingCommand(raw) {
-    try {
-      const msg = JSON.parse(raw);
-      if (msg.type === 'toggleMic') {
-        if (!IS_VIEW_ONLY && MODE === 'ASSIST' && room && room.localParticipant) {
-          isMicEnabled = !isMicEnabled;
-          room.localParticipant.setMicrophoneEnabled(isMicEnabled);
-          sendToApp('mic', { enabled: isMicEnabled });
-        }
-      } else if (msg.type === 'leaveRoom') {
-        cleanup();
-      } else if (msg.type === 'endCall') {
-        const reason = msg.reason || (IS_VIEW_ONLY ? 'STAFF_ENDED_VIEW' : 'STAFF_ENDED');
-        cleanup();
-        sendToApp('status', { status: 'ENDED', sessionId: currentSessionId, reason });
-      } else if (msg.type === 'toggleAudio') {
-        if (!IS_VIEW_ONLY && MODE === 'ASSIST' && audioEl) {
-          audioEl.muted = !audioEl.muted;
-          sendToApp('audio', { muted: audioEl.muted });
-        }
-      }
-    } catch(e) {}
-  }
-
-  window.addEventListener('message', (event) => handleIncomingCommand(event.data));
-  document.addEventListener('message', (event) => handleIncomingCommand(event.data));
-
-  // Start with fallback SDK loader
-  if (window.LivekitClient) {
-    startCall();
-  } else {
-    var fb = document.createElement('script');
-    fb.src = 'https://unpkg.com/livekit-client@2.13.5/dist/livekit-client.umd.js';
-    fb.onload = function() { startCall(); };
-    fb.onerror = function() {
-      sendToApp('status', {
-        status: 'ERROR',
-        error: 'Không thể tải thư viện LiveKit WebRTC SDK'
-      });
-    };
-    document.head.appendChild(fb);
-  }
-})();
-</script>
-</body>
-</html>`;
-}
-
 // ─── Component ───────────────────────────────────────────────────────────────
 
 export const MediaCallModal: React.FC<MediaCallModalProps> = ({
@@ -626,13 +187,14 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
   onOpenMapRouteWhileViewing,
   onSessionEnd,
 }) => {
-  const webViewRef = useRef<any>(null);
+  const playerRef = useRef<MediaPlayerHandle>(null);
   const [callStatus, setCallStatus] = useState<CallStatus>('INIT');
   const [micEnabled, setMicEnabled] = useState(false);
   const [audioMuted, setAudioMuted] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(existingSessionId || null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [micError, setMicError] = useState<string | null>(null);
+  const [audioError, setAudioError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const isEndingRef = useRef(false);
   const emittedEndKeysRef = useRef<Set<string>>(new Set());
@@ -654,8 +216,8 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
     }
   }, [callStatus, pulseAnim]);
 
-  // Reset state when modal opens or fresh credentials arrive on retry
-  useEffect(() => {
+  // Reset before the player emits its first connection event.
+  React.useLayoutEffect(() => {
     if (visible) {
       sessionGenerationRef.current += 1;
       emittedEndKeysRef.current.clear();
@@ -664,6 +226,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
       setAudioMuted(false);
       setErrorMsg(null);
       setMicError(null);
+      setAudioError(null);
       setSessionId(existingSessionId || null);
       isEndingRef.current = false;
     } else {
@@ -683,106 +246,101 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
     [onSessionEnd, sessionId, existingSessionId]
   );
 
-  const handleMessage = useCallback((event: WebViewMessageEvent) => {
-    try {
-      const msg = JSON.parse(event.nativeEvent.data);
-      const currentKey = sessionId || existingSessionId;
-      if (msg.sessionId && currentKey && msg.sessionId !== currentKey) {
-        return;
-      }
-      switch (msg.type) {
-        case 'status': {
-          const nextStatus = msg.status as CallStatus;
-          const resolvedSessionId = (msg.sessionId || sessionId || existingSessionId) || undefined;
-          setCallStatus(nextStatus);
-          if (msg.error) {
-            setErrorMsg(userMessage(msg.error, 'Không thể kết nối camera robot.'));
-          }
-
-          if (nextStatus === 'ENDED' && !isEndingRef.current) {
-            emitSessionEndOnce({
-              source: 'WEBVIEW_STATUS',
-              sessionId: resolvedSessionId,
-              incidentId,
-              robotId,
-              uiStatus: 'ENDED',
-              endReason: msg.reason,
-              error: msg.error,
-              backendSession: msg.backendSession || null,
-            });
-          } else if (nextStatus === 'DISCONNECTED' && !isEndingRef.current) {
-            // Đối soát với BE xem LiveKit Disconnected là kết thúc thật (ENDED) hay mất mạng/hết hạn
-            if (resolvedSessionId) {
-              const genAtStart = sessionGenerationRef.current;
-              mediaSessionApi
-                .getSession(resolvedSessionId)
-                .then((srv) => {
-                  if (genAtStart !== sessionGenerationRef.current) return;
-                  if (srv.state === 'ENDED') {
-                    setCallStatus('ENDED');
-                    emitSessionEndOnce({
-                      source: 'WEBVIEW_STATUS',
-                      sessionId: resolvedSessionId,
-                      incidentId,
-                      robotId,
-                      uiStatus: 'ENDED',
-                      endReason: srv.endReason || msg.reason,
-                      backendSession: srv,
-                    });
-                  } else if (srv.state === 'EXPIRED' || srv.state === 'FAILED') {
-                    const sessionLabel = mode === 'ASSIST' ? 'Phiên đàm thoại' : 'Phiên xem camera';
-                    setCallStatus(srv.state);
-                    setErrorMsg(
-                      srv.state === 'EXPIRED'
-                        ? `${sessionLabel} đã hết hạn.`
-                        : `${sessionLabel} gặp lỗi kết nối.`
-                    );
-                  } else {
-                    setCallStatus('ERROR');
-                    setErrorMsg('Mất kết nối WebRTC tạm thời, phiên vẫn chưa kết thúc.');
-                  }
-                })
-                .catch(() => {
-                  if (genAtStart !== sessionGenerationRef.current) return;
-                  setCallStatus('ERROR');
-                  setErrorMsg(
-                    mode === 'ASSIST'
-                      ? 'Mất kết nối cuộc gọi, chưa xác nhận được kết thúc từ máy chủ.'
-                      : 'Mất kết nối xem camera, chưa xác nhận được kết thúc từ máy chủ.'
-                  );
-                });
-            } else {
-              setCallStatus('ERROR');
-              setErrorMsg(
-                mode === 'ASSIST' ? 'Mất kết nối cuộc gọi.' : 'Mất kết nối xem camera robot.'
-              );
-            }
-          }
-          break;
-        }
-        case 'mic':
-          setMicEnabled(!!msg.enabled);
-          if (msg.error) {
-            setMicError(userMessage(msg.error, 'Chưa thể bật micro. Hãy kiểm tra quyền truy cập.'));
-          } else {
-            setMicError(null);
-          }
-          break;
-        case 'audio':
-          setAudioMuted(!!msg.muted);
-          break;
-        case 'session':
-          if (msg.sessionId) setSessionId(msg.sessionId);
-          break;
-      }
-    } catch {
-      // ignore parse errors
+  const handleMessage = useCallback((msg: MediaPlayerEvent) => {
+    const currentKey = sessionId || existingSessionId;
+    if (msg.sessionId && currentKey && msg.sessionId !== currentKey) {
+      return;
     }
-  }, [sessionId, existingSessionId, incidentId, robotId, emitSessionEndOnce]);
+    switch (msg.type) {
+      case 'status': {
+        const nextStatus = msg.status as CallStatus;
+        const resolvedSessionId = (msg.sessionId || sessionId || existingSessionId) || undefined;
+        setCallStatus(nextStatus);
+        if (msg.error) {
+          setErrorMsg(userMessage(msg.error, 'Không thể kết nối camera robot.'));
+        }
 
-  const sendCommand = useCallback((cmd: object) => {
-    const js = `window.dispatchEvent(new MessageEvent('message', { data: '${JSON.stringify(cmd).replace(/'/g, "\\'")}' })); true;`;
-    webViewRef.current?.injectJavaScript?.(js);
+        if (nextStatus === 'ENDED' && !isEndingRef.current) {
+          emitSessionEndOnce({
+            source: 'WEBVIEW_STATUS',
+            sessionId: resolvedSessionId,
+            incidentId,
+            robotId,
+            uiStatus: 'ENDED',
+            endReason: msg.reason,
+            error: msg.error,
+            backendSession: msg.backendSession || null,
+          });
+        } else if (nextStatus === 'DISCONNECTED' && !isEndingRef.current) {
+          // Đối soát với BE xem LiveKit Disconnected là kết thúc thật (ENDED) hay mất mạng/hết hạn
+          if (resolvedSessionId) {
+            const genAtStart = sessionGenerationRef.current;
+            mediaSessionApi
+              .getSession(resolvedSessionId)
+              .then((srv) => {
+                if (genAtStart !== sessionGenerationRef.current) return;
+                if (srv.state === 'ENDED') {
+                  setCallStatus('ENDED');
+                  emitSessionEndOnce({
+                    source: 'WEBVIEW_STATUS',
+                    sessionId: resolvedSessionId,
+                    incidentId,
+                    robotId,
+                    uiStatus: 'ENDED',
+                    endReason: srv.endReason || msg.reason,
+                    backendSession: srv,
+                  });
+                } else if (srv.state === 'EXPIRED' || srv.state === 'FAILED') {
+                  const sessionLabel = mode === 'ASSIST' ? 'Phiên đàm thoại' : 'Phiên xem camera';
+                  setCallStatus(srv.state);
+                  setErrorMsg(
+                    srv.state === 'EXPIRED'
+                      ? `${sessionLabel} đã hết hạn.`
+                      : `${sessionLabel} gặp lỗi kết nối.`
+                  );
+                } else {
+                  setCallStatus('ERROR');
+                  setErrorMsg('Mất kết nối WebRTC tạm thời, phiên vẫn chưa kết thúc.');
+                }
+              })
+              .catch(() => {
+                if (genAtStart !== sessionGenerationRef.current) return;
+                setCallStatus('ERROR');
+                setErrorMsg(
+                  mode === 'ASSIST'
+                    ? 'Mất kết nối cuộc gọi, chưa xác nhận được kết thúc từ máy chủ.'
+                    : 'Mất kết nối xem camera, chưa xác nhận được kết thúc từ máy chủ.'
+                );
+              });
+          } else {
+            setCallStatus('ERROR');
+            setErrorMsg(
+              mode === 'ASSIST' ? 'Mất kết nối cuộc gọi.' : 'Mất kết nối xem camera robot.'
+            );
+          }
+        }
+        break;
+      }
+      case 'mic':
+        setMicEnabled(!!msg.enabled);
+        if (msg.error) {
+          setMicError(userMessage(msg.error, 'Chưa thể bật micro. Hãy kiểm tra quyền truy cập.'));
+        } else {
+          setMicError(null);
+        }
+        break;
+      case 'audio':
+        setAudioMuted(!!msg.muted);
+        setAudioError(msg.error || null);
+        break;
+      case 'session':
+        if (msg.sessionId) setSessionId(msg.sessionId);
+        break;
+    }
+  }, [sessionId, existingSessionId, incidentId, robotId, mode, emitSessionEndOnce]);
+
+  const sendCommand = useCallback((cmd: MediaCommand) => {
+    playerRef.current?.send(cmd);
   }, []);
 
   const handleToggleMic = useCallback(() => {
@@ -795,10 +353,12 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
 
   const isConnected = callStatus === 'CONNECTED';
   const isAssist = mode === 'ASSIST';
+  const voiceOnly = Platform.OS === 'web' && isAssist && callStatus === 'TIMEOUT';
+  const canControlAudio = isConnected || voiceOnly || (Platform.OS === 'web' && callStatus === 'ROOM_CONNECTED');
   const isErrorState =
     Boolean(externalError) ||
     callStatus === 'ERROR' ||
-    callStatus === 'TIMEOUT' ||
+    (callStatus === 'TIMEOUT' && !voiceOnly) ||
     callStatus === 'CAMERA_LOST' ||
     callStatus === 'EXPIRED' ||
     callStatus === 'FAILED';
@@ -914,7 +474,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
     if (isRetrying) return;
     setCallStatus('INIT');
     setErrorMsg(null);
-    setReloadNonce((prev) => prev + 1);
+    if (Platform.OS !== 'web' || !onRetryCamera) setReloadNonce((prev) => prev + 1);
     if (onRetryCamera) {
       await onRetryCamera();
     }
@@ -945,7 +505,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
   }, [mode, isErrorState, performEndCall]);
 
   const handleClose = useCallback(() => {
-    if (callStatus === 'CONNECTED' || callStatus === 'ROOM_CONNECTED' || callStatus === 'CONNECTING') {
+    if (voiceOnly || callStatus === 'CONNECTED' || callStatus === 'ROOM_CONNECTED' || callStatus === 'CONNECTING') {
       const isAssistMode = mode === 'ASSIST';
       Alert.alert(
         isAssistMode ? 'Đóng cửa sổ cuộc gọi' : 'Đóng cửa sổ xem camera',
@@ -971,17 +531,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
       // Đóng cửa sổ khi lỗi / timeout / chưa kết thúc không phát sự kiện ENDED
       handleDismissOnly();
     }
-  }, [callStatus, mode, handleDismissOnly, performEndCall]);
-
-  // Build the HTML
-  const htmlContent = buildMediaCallHtml({
-    livekitUrl,
-    livekitToken,
-    robotId,
-    mode,
-    incidentId,
-    existingSessionId,
-  });
+  }, [callStatus, mode, voiceOnly, handleDismissOnly, performEndCall]);
 
   const displayErrorText = userMessage(
     externalError || errorMsg,
@@ -1020,7 +570,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
               </Text>
             </View>
             <Text style={[styles.headerStatus, { color: externalError ? '#EF4444' : statusColor(callStatus) }]}>
-              {externalError ? '❌ Camera chưa khả dụng' : statusLabel(callStatus)}
+              {externalError ? '❌ Camera chưa khả dụng' : voiceOnly ? 'Chưa có hình' : statusLabel(callStatus)}
             </Text>
           </View>
 
@@ -1034,33 +584,28 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
           </View>
         </View>
 
-        {/* WebView */}
         <View style={styles.webviewContainer}>
-          {visible && !externalError && Boolean(livekitUrl && livekitToken) && (
-            <WebView
+          {visible && !externalError && !!livekitUrl && !!livekitToken && (
+            <MediaPlayer
+              ref={playerRef}
               key={`${existingSessionId || robotId || 'cam'}-${mode}-${reloadNonce}`}
-              ref={webViewRef}
-              source={{ html: htmlContent, baseUrl: 'https://mediassistrover.duckdns.org' }}
-              style={styles.webview}
-              originWhitelist={['https://*', 'http://*', 'about:blank']}
-              javaScriptEnabled
-              domStorageEnabled
-              mediaPlaybackRequiresUserAction={false}
-              allowsInlineMediaPlayback
-              mediaCapturePermissionGrantType={isAssist ? 'grant' : 'deny'}
-              onMessage={handleMessage}
-              onError={() => {
-                setCallStatus('ERROR');
-                setErrorMsg('Không thể kết nối camera robot. Vui lòng thử lại.');
-              }}
+              mode={mode}
+              robotId={robotId}
+              existingSessionId={existingSessionId}
+              incidentId={incidentId}
+              livekitUrl={livekitUrl}
+              livekitToken={livekitToken}
+              onEvent={handleMessage}
             />
           )}
 
           {/* Loading overlay when connecting */}
           {!isConnected && !isErrorState && callStatus !== 'ENDED' && (
             <View style={styles.loadingOverlay}>
-              <ActivityIndicator size="large" color="#fff" />
-              <Text style={styles.loadingText}>{statusLabel(callStatus)}</Text>
+              {!voiceOnly && <ActivityIndicator size="large" color="#fff" />}
+              <Text style={styles.loadingText}>
+                {voiceOnly ? 'Chưa có hình từ robot. Cuộc gọi vẫn đang mở.' : statusLabel(callStatus)}
+              </Text>
             </View>
           )}
 
@@ -1172,6 +717,13 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
           </View>
         )}
 
+        {Platform.OS === 'web' && isAssist && (micError || audioError) && (
+          <View style={styles.audioNotice} accessibilityRole="alert">
+            {!!micError && <Text style={styles.noticeText}>{micError}</Text>}
+            {!!audioError && <Text style={styles.noticeText}>{audioError}</Text>}
+          </View>
+        )}
+
         {/* Control bar */}
         <View style={styles.controlBar}>
           {/* Audio toggle (only in ASSIST mode) */}
@@ -1179,7 +731,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
             <TouchableOpacity
               style={[styles.controlBtn, audioMuted && styles.controlBtnActive]}
               onPress={handleToggleAudio}
-              disabled={!isConnected}
+              disabled={!canControlAudio}
             >
               {audioMuted ? (
                 <VolumeX size={22} color="#fff" />
@@ -1187,7 +739,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
                 <Volume2 size={22} color="#fff" />
               )}
               <Text style={styles.controlLabel}>
-                {audioMuted ? 'Tắt loa' : 'Loa'}
+                {audioMuted ? 'Bật loa' : 'Loa'}
               </Text>
             </TouchableOpacity>
           )}
@@ -1200,7 +752,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
                 micEnabled ? styles.micBtnActive : styles.micBtnInactive,
               ]}
               onPress={handleToggleMic}
-              disabled={!isConnected}
+              disabled={!canControlAudio}
             >
               {micEnabled ? (
                 <Mic size={22} color="#fff" />
@@ -1299,10 +851,8 @@ const styles = StyleSheet.create({
     flex: 1,
     position: 'relative',
   },
-  webview: {
-    flex: 1,
-    backgroundColor: '#000',
-  },
+  audioNotice: { backgroundColor: '#302618', paddingVertical: 8, paddingHorizontal: 16, gap: 4 },
+  noticeText: { color: '#FDE68A', fontSize: 13, textAlign: 'center' },
   loadingOverlay: {
     position: 'absolute' as const,
     top: 0, left: 0, right: 0, bottom: 0,

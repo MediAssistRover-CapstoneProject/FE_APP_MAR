@@ -54,6 +54,7 @@ import { useRestrictedIntrusions } from './useRestrictedIntrusions';
 import { deliveryApi, type DeliveryResponse } from '../../api/modules/delivery.api';
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import { mediaSessionApi, MediaSessionMode } from '../../api/modules/mediaSession.api';
+import { waitForWebAssistCredentials } from './webAssistCredentials';
 import { getAlertPollingPlan } from '../../api/pollingPolicy';
 import { apiClient } from '../../api/client';
 import { userMessage } from '../../api/userMessage';
@@ -489,6 +490,29 @@ export const AlertScreen: React.FC = () => {
     [currentUser, staffMe, shifts, rooms, liveIncidents]
   );
   const isSosDuty = sosDutyAccess.isSosDuty;
+  const webAssistRef = useRef<AbortController | null>(null);
+  const [waitingForRobotStop, setWaitingForRobotStop] = useState(false);
+  const cancelWebAssist = useCallback(() => {
+    if (!webAssistRef.current) return;
+    webAssistRef.current.abort();
+    webAssistRef.current = null;
+    setWaitingForRobotStop(false);
+    setInFlightAlertId(null);
+  }, [setInFlightAlertId]);
+
+  // A ticket arriving after leaving the screen must never activate the microphone.
+  useEffect(() => {
+    if (Platform.OS !== 'web') return;
+    const removeBlur = navigation.addListener('blur', cancelWebAssist);
+    const subscription = AppState.addEventListener('change', state => {
+      if (state !== 'active') cancelWebAssist();
+    });
+    return () => {
+      removeBlur();
+      subscription.remove();
+      cancelWebAssist();
+    };
+  }, [navigation, cancelWebAssist, currentAccountKey, signedIn, currentServerUrl, isSosDuty]);
 
   useEffect(() => {
     void hydrateBellScope(deliveryScopeKey);
@@ -540,13 +564,14 @@ export const AlertScreen: React.FC = () => {
     if (!inFlightAlertId) return;
     const timer = setTimeout(() => {
       if (inFlightAlertIdRef.current === inFlightAlertId) {
+        cancelWebAssist();
         inFlightAlertIdRef.current = null;
         setInFlightAlertIdState(null);
         setIsRetryingCamera(false);
       }
     }, 30_000);
     return () => clearTimeout(timer);
-  }, [inFlightAlertId]);
+  }, [inFlightAlertId, cancelWebAssist]);
 
   // Dọn sạch lớp phủ Modal native bị kẹt: khi toàn bộ modal SOS đã đóng ổn định, remount các Modal
   // (đổi key) để iOS hủy mọi ViewController phủ còn sót lại sau các lần chuyển modal liên tiếp.
@@ -846,7 +871,13 @@ export const AlertScreen: React.FC = () => {
       let livekitUrl: string | undefined;
       let livekitToken: string | undefined;
       try {
-        const joinRes = await mediaSessionApi.waitForObserverToken(targetSession.sessionId);
+        const joinRes = await mediaSessionApi.waitForObserverToken(targetSession.sessionId,
+          Platform.OS === 'web' ? { timeoutMs: 20_000 } : undefined);
+        if (Platform.OS === 'web' && joinRes.session &&
+            (joinRes.session.mode !== 'MONITOR' || joinRes.session.robotId !== targetRobotId ||
+             joinRes.session.sessionId !== targetSession.sessionId)) {
+          throw new Error('Vé xem camera không khớp với phiên của robot này.');
+        }
         livekitUrl = joinRes?.url;
         livekitToken = joinRes?.token;
       } catch (tokenErr: any) {
@@ -942,6 +973,15 @@ export const AlertScreen: React.FC = () => {
   // Tiếp nhận SOS bấm nút: Mở phiên ASSIST, lấy LiveKit join token và hiển thị đàm thoại 2 chiều
   const handleAcceptSosCall = async (alertItem: AlertResponse) => {
     if (isBatteryAlert(alertItem) || inFlightAlertIdRef.current) return;
+    const webAssist = Platform.OS === 'web' ? new AbortController() : null;
+    const accountId = currentUser?.accountId ?? '';
+    const isStale = () => webAssist !== null && (
+      webAssist.signal.aborted || !accountId || !useAuthStore.getState().token ||
+      useAuthStore.getState().user?.accountId !== accountId ||
+      apiClient.getBaseUrl() !== currentServerUrl || appStateRef.current !== 'active'
+    );
+    if (isStale()) return;
+    webAssistRef.current = webAssist;
     setInFlightAlertId(alertItem.alertId);
     setShowFallDetail(false);
     setShowSOSCall(false);
@@ -969,9 +1009,11 @@ export const AlertScreen: React.FC = () => {
         }
       }
 
+      if (isStale()) return;
       // Bảo vệ: Nếu phát hiện thực tế là cảnh báo AI té ngã hoặc SOS tự động (GESTURE_SOS), chuyển sang luồng MONITOR chỉ xem
       const kind = classifyEmergencyAlertKind(alertItem, currentIncident);
       if (kind === 'AUTO_FALL' || kind === 'AUTO_GESTURE_SOS') {
+        webAssistRef.current = null;
         setInFlightAlertId(null);
         await openViewOnlyCameraForAlert(alertItem);
         return;
@@ -1006,13 +1048,19 @@ export const AlertScreen: React.FC = () => {
         await alertApi.acknowledgeAlert(alertItem.alertId).catch((err) => {
           console.warn('Unable to acknowledge alert before SOS call.');
         });
+        if (isStale()) return;
       }
       if (incidentId && (!currentIncident || currentIncident.status === 'OPEN')) {
         await incidentApi.acknowledgeIncident(incidentId).catch(() => null);
+        if (isStale()) return;
       }
 
       // Tìm phiên ASSIST khớp cả robotId và incidentId
-      const sessions = await mediaSessionApi.getSessions().catch(() => []);
+      const sessions = await mediaSessionApi.getSessions().catch(error => {
+        if (webAssist) throw error;
+        return [];
+      });
+      if (isStale()) return;
       let targetSession = (sessions || []).find(
         (s) =>
           s.robotId === targetRobotId &&
@@ -1024,12 +1072,20 @@ export const AlertScreen: React.FC = () => {
             s.state === 'RECONNECTING')
       );
 
+      const accept = async (expectedId: string) => {
+        const accepted = await mediaSessionApi.acceptSession(expectedId);
+        if (webAssist && accepted?.sessionId !== expectedId) {
+          throw new Error('Phiên đàm thoại đã thay đổi. Vui lòng tải lại cảnh báo.');
+        }
+        return accepted;
+      };
       // Nếu đã có phiên RINGING -> accept
       if (targetSession) {
         if (targetSession.state === 'RINGING') {
           try {
-            targetSession = await mediaSessionApi.acceptSession(targetSession.sessionId);
+            targetSession = await accept(targetSession.sessionId);
           } catch (accErr) {
+            if (webAssist) throw accErr;
             console.warn('Unable to accept existing media session.');
           }
         }
@@ -1041,10 +1097,12 @@ export const AlertScreen: React.FC = () => {
             incidentId,
             mode: 'ASSIST',
           });
+          if (isStale()) return;
           if (targetSession && targetSession.state === 'RINGING') {
-            targetSession = await mediaSessionApi.acceptSession(targetSession.sessionId);
+            targetSession = await accept(targetSession.sessionId);
           }
         } catch (createErr: any) {
+          if (isStale()) return;
           console.warn('Unable to create media session.');
           Alert.alert(
             'Không thể mở phiên đàm thoại',
@@ -1054,6 +1112,7 @@ export const AlertScreen: React.FC = () => {
         }
       }
 
+      if (isStale()) return;
       if (!targetSession?.sessionId) {
         Alert.alert('Lỗi phiên', 'Không thể khởi tạo hoặc tìm thấy phiên đàm thoại hợp lệ.');
         return;
@@ -1063,12 +1122,27 @@ export const AlertScreen: React.FC = () => {
       let livekitUrl: string | undefined = undefined;
       let livekitToken: string | undefined = undefined;
       try {
-        const joinRes = await mediaSessionApi.getJoinToken(targetSession.sessionId);
+        const joinRes = webAssist
+          ? await waitForWebAssistCredentials({
+              session: targetSession,
+              robotId: targetRobotId,
+              incidentId,
+              accountId,
+              getJoinToken: id => {
+                if (isStale()) throw new Error('Phiên đã thay đổi.');
+                return mediaSessionApi.getJoinToken(id);
+              },
+              signal: webAssist.signal,
+              onWaiting: () => setWaitingForRobotStop(true),
+            })
+          : await mediaSessionApi.getJoinToken(targetSession.sessionId);
+        if (isStale()) return;
         if (joinRes && joinRes.token) {
           livekitUrl = joinRes.url;
           livekitToken = joinRes.token;
         }
       } catch (tokenErr) {
+        if (webAssist) throw tokenErr;
         console.warn('Unable to obtain scoped LiveKit credentials.');
       }
 
@@ -1112,12 +1186,24 @@ export const AlertScreen: React.FC = () => {
         });
       }
     } catch (err: any) {
+      if (isStale()) return;
       console.warn('Unable to accept SOS call.');
+      if (webAssist) {
+        const message = err?.status === 409
+          ? 'Robot đang có phiên đàm thoại khác hoặc đã có người tiếp nhận. Hãy tải lại cảnh báo.'
+          : userMessage(err, 'Chưa thể kết nối với robot. Hãy thử vào lại đàm thoại.');
+        Alert.alert('Chưa kết nối đàm thoại', message);
+        return;
+      }
       Alert.alert('Lỗi', userMessage(err, 'Không thể mở cuộc gọi và camera tới robot.'));
     } finally {
-      setInFlightAlertId(null);
-      fetchAlerts();
-      fetchIncidents();
+      if (!webAssist || webAssistRef.current === webAssist) {
+        webAssistRef.current = null;
+        setWaitingForRobotStop(false);
+        setInFlightAlertId(null);
+        fetchAlerts();
+        fetchIncidents();
+      }
     }
   };
 
@@ -3938,6 +4024,21 @@ export const AlertScreen: React.FC = () => {
       </ScrollView>
       )}
 
+      {waitingForRobotStop && (
+        <Modal transparent visible onRequestClose={cancelWebAssist}>
+          <View style={styles.falseAlarmBackdrop}>
+            <View style={styles.sosNoticeBanner}>
+              <ActivityIndicator size="small" color="#92400E" />
+              <Text style={[styles.sosNoticeText, { fontSize: 14, lineHeight: 20 }]}>
+                Đang chờ robot dừng để kết nối đàm thoại…
+              </Text>
+              <TouchableOpacity accessibilityRole="button" onPress={cancelWebAssist} style={{ padding: 10 }}>
+                <Text style={styles.emptyRefreshText}>Dừng chờ</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </Modal>
+      )}
       <SOSCallModal
         key={`sos-call-${modalEpoch}`}
         visible={
@@ -3947,7 +4048,8 @@ export const AlertScreen: React.FC = () => {
           !showFallDetail &&
           showSOSCall
         }
-        alertId={selectedAlert?.alertId}
+        // Web acknowledges once in the guarded handler after checking the alert and account.
+        alertId={Platform.OS === 'web' ? undefined : selectedAlert?.alertId}
         robotName={selectedAlert ? `Robot ${getAlertRobot(selectedAlert)}` : 'Robot'}
         location={getAlertLocation(selectedAlert)}
         timestamp={
@@ -3969,7 +4071,7 @@ export const AlertScreen: React.FC = () => {
               } else {
                 void handleAcceptSosCall(targetAlert);
               }
-            }, hadSosCallModal);
+            }, hadSosCallModal && Platform.OS !== 'web');
           }
         }}
         onDecline={() => {

@@ -1,31 +1,29 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   ActivityIndicator,
   Animated,
   Image,
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
 } from 'react-native';
-import { Alert } from '../common/AppAlert';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   Bot,
   Camera,
   LogOut,
   Video,
-  Mic,
   MicOff,
-  Volume2,
-  VolumeX,
   RefreshCw,
   WifiOff,
   Radio,
 } from 'lucide-react-native';
-import WebView, { WebViewMessageEvent } from 'react-native-webview';
+import { MediaPlayer } from '../media/MediaPlayer';
+import type { MediaPlayerEvent, MediaPlayerHandle } from '../media/mediaPlayerTypes';
 import {
   EndpointResponse,
   JobResponse,
@@ -39,18 +37,15 @@ import { formatJobStatusVi } from '../../screens/main/deliveryQueueHelper';
 import { robotApi } from '../../api/modules/robot.api';
 import { MapPlanPoint, MapRobotPose } from './BackendHospitalMap';
 import {
-  buildMediaCallHtml,
   CallStatus,
   statusLabel,
   statusColor,
 } from '../media/MediaCallModal';
 import { RobotCameraStreamView } from '../camera/RobotCameraStreamView';
-import { apiClient } from '../../api/client';
 import { BATTERY_REFRESH_INTERVAL_MS, MQTT_PREVIEW_POLL_MS } from '../../api/pollingPolicy';
 import {
   isSharedManualMonitorSession,
   mediaSessionApi,
-  MediaSessionMode,
 } from '../../api/modules/mediaSession.api';
 import { normalizeRobotPose } from './robotPose';
 import { formatRobotBatteryDisplay, pickNewerRobotBattery } from './robotBattery';
@@ -108,12 +103,11 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
   activeJobId,
   robotPose,
 }) => {
-  const webViewRef = useRef<any>(null);
+  const playerRef = useRef<MediaPlayerHandle>(null);
   const [cameraTab, setCameraTab] = useState<CameraSourceTab>('webrtc');
-  const [sessionMode, setSessionMode] = useState<MediaSessionMode>('MONITOR');
+  const web = Platform.OS === 'web';
+  const wantsLive = visible && (!web || cameraTab === 'webrtc');
   const [callStatus, setCallStatus] = useState<CallStatus>('INIT');
-  const [micEnabled, setMicEnabled] = useState(false);
-  const [audioMuted, setAudioMuted] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [keyReload, setKeyReload] = useState(0);
   const [polledBattery, setPolledBattery] = useState<RobotBatteryResponse | null>(null);
@@ -123,7 +117,8 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
     url: string;
     token: string;
     sessionId: string;
-    mode: MediaSessionMode;
+    robotId: string;
+    attempt: number;
   } | null>(null);
   const [isNegotiating, setIsNegotiating] = useState(false);
 
@@ -139,8 +134,6 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
   const [mqttPreviewMessage, setMqttPreviewMessage] = useState<string>(
     'Đang chờ khung hình camera từ phiên quét / nhiệm vụ của robot...'
   );
-
-  const viewerTokenRef = useRef<string | null>(null);
 
   // Live dot animation
   const pulseAnim = useRef(new Animated.Value(1)).current;
@@ -160,14 +153,11 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
 
   // 1. Luồng chính: Kết nối WebRTC LiveKit (MONITOR observer nhiều người xem, rời camera không gọi /end)
   useEffect(() => {
-    if (!visible) {
+    if (!wantsLive) {
       setCallStatus('INIT');
-      setSessionMode('MONITOR');
-      setMicEnabled(false);
-      setAudioMuted(false);
       setErrorMsg(null);
       setSessionCredentials(null);
-      setMqttPreviewFrame(null);
+      if (!visible) setMqttPreviewFrame(null);
       setIsNegotiating(false);
       return;
     }
@@ -183,6 +173,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
         return;
       }
 
+      setSessionCredentials(null);
       setIsNegotiating(true);
       setCallStatus('CREATING_SESSION');
       setErrorMsg(null);
@@ -191,7 +182,6 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
         // Lấy token có quyền mở phiên MONITOR & đọc camera-preview.jpg
         const viewerAuth = await mediaSessionApi.acquireCameraViewerAuth();
         if (!isMounted) return;
-        viewerTokenRef.current = viewerAuth.token;
 
         // Bước 1: GET /api/v1/media/configuration
         const config = await mediaSessionApi.getConfiguration(viewerAuth.token);
@@ -216,6 +206,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
 
         const requestObserverCredentials = (sessionId: string) =>
           mediaSessionApi.waitForObserverToken(sessionId, {
+            timeoutMs: web ? 20_000 : undefined,
             customToken: viewerAuth.token,
             signal: abortCtrl?.signal,
             onConnecting: () => {
@@ -293,11 +284,17 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
           throw new Error('Máy chủ chưa cho phép kết nối camera.');
         }
 
+        if (web && (!isSharedManualMonitorSession(activeSession, robot.robotId) ||
+            (creds.session && (creds.session.sessionId !== activeSession.sessionId ||
+              creds.session.robotId !== robot.robotId || creds.session.mode !== 'MONITOR')))) {
+          throw new Error('Thông tin phiên không khớp với camera đã chọn.');
+        }
         setSessionCredentials({
           url: creds.url,
           token: creds.token,
           sessionId: activeSession.sessionId,
-          mode: activeSession.mode || sessionMode,
+          robotId: robot.robotId,
+          attempt: keyReload,
         });
         setCallStatus('CONNECTING');
         setIsNegotiating(false);
@@ -326,7 +323,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
       abortCtrl?.abort();
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [visible, robot?.robotId, sessionMode, keyReload]);
+  }, [visible, wantsLive, web, robot?.robotId, keyReload]);
 
   // 2. Luồng dự phòng & song song: chỉ polling GET /api/v1/jobs/{jobId}/camera-preview.jpg
   // khi Staff thật sự chọn tab Ảnh MQTT (tránh kéo JPEG ngầm mỗi 1.8s lúc đang xem WebRTC)
@@ -376,6 +373,13 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                 ? `Ảnh camera từ phiên quét lúc ${new Date(preview.capturedAt).toLocaleTimeString('vi-VN')}`
                 : 'Đang nhận ảnh từ camera robot'
             );
+          } else if (web) {
+            setMqttPreviewFrame(null);
+            setMqttPreviewMessage(preview.status === 204
+              ? 'Chưa nhận được ảnh mới từ robot.'
+              : preview.status === 404
+              ? 'Nhiệm vụ này chưa có phiên quét bản đồ.'
+              : 'Không tải được ảnh quét. Kiểm tra kết nối và quyền truy cập.');
           } else if (preview.status === 204) {
             setMqttPreviewMessage('Chưa nhận được ảnh mới từ robot.');
           }
@@ -402,56 +406,27 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
     };
   }, [visible, robot?.robotId, cameraTab, activeJobId, activeJob?.jobId, resolvedJobId]);
 
-  const handleMessage = useCallback((event: WebViewMessageEvent) => {
-    try {
-      const msg = JSON.parse(event.nativeEvent.data);
-      switch (msg.type) {
-        case 'status':
-          setCallStatus(msg.status as CallStatus);
-          if (msg.error) setErrorMsg(translateCameraError({ message: msg.error }));
-          break;
-        case 'mic':
-          setMicEnabled(!!msg.enabled);
-          break;
-        case 'audio':
-          setAudioMuted(!!msg.muted);
-          break;
-      }
-    } catch {
-      // ignore
-    }
+  const handleMessage = useCallback((msg: MediaPlayerEvent) => {
+    if (msg.type !== 'status') return;
+    const failed = ['DISCONNECTED', 'FAILED', 'EXPIRED', 'CAMERA_LOST', 'TIMEOUT', 'ERROR'].includes(msg.status);
+    setCallStatus(failed ? 'ERROR' : msg.status);
+    if (msg.error || failed) setErrorMsg(translateCameraError({ message: msg.error }));
   }, []);
-
-  const sendCommand = useCallback((cmd: object) => {
-    const js = `window.dispatchEvent(new MessageEvent('message', { data: '${JSON.stringify(cmd).replace(/'/g, "\\'")}' })); true;`;
-    webViewRef.current?.injectJavaScript?.(js);
-  }, []);
-
-  const handleToggleMic = useCallback(() => {
-    Alert.alert(
-      'Chế độ xem camera (MONITOR)',
-      'Xem camera từ bản đồ chỉ truyền hình ảnh trực tiếp, không bật micro hoặc loa robot để đảm bảo an toàn vận hành. Đàm thoại hai chiều được kích hoạt trong phiên cứu hộ SOS hoặc cảnh báo sự cố.'
-    );
-  }, []);
-
-  const handleToggleAudio = useCallback(() => {
-    sendCommand({ type: 'toggleAudio' });
-  }, [sendCommand]);
 
   const handleReloadCall = useCallback(() => {
+    if (web) setCameraTab('webrtc');
     setCallStatus('INIT');
     setErrorMsg(null);
     setKeyReload((k) => k + 1);
-  }, []);
+  }, [web]);
 
   const handleModalClose = useCallback(() => {
-    sendCommand({ type: 'leaveRoom' });
+    playerRef.current?.send({ type: 'leaveRoom' });
     onClose();
-  }, [sendCommand, onClose]);
+  }, [onClose]);
 
-  const baseUrl = apiClient.getBaseUrl();
   const isWebRtcLive = callStatus === 'CONNECTED';
-  const hasMqttFallbackFrame = Boolean(mqttPreviewFrame?.dataUri);
+  const hasMqttFallbackFrame = Boolean(mqttPreviewFrame?.dataUri) && (!web || cameraTab === 'mqtt_preview');
 
   const hasParentBatterySync = battery !== undefined;
 
@@ -502,18 +477,10 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
   const batteryDisplay = formatRobotBatteryDisplay(effectiveBattery, robot);
   const validPose = normalizeRobotPose(robotPose);
 
-  const htmlContent = useMemo(() => {
-    return buildMediaCallHtml({
-      livekitUrl: sessionCredentials?.url,
-      livekitToken: sessionCredentials?.token,
-      robotId: robot?.robotId,
-      mode: sessionCredentials?.mode || sessionMode,
-      existingSessionId: sessionCredentials?.sessionId,
-    });
-  }, [baseUrl, sessionCredentials, robot?.robotId, sessionMode]);
-
   const effectiveStatusLabel =
-    isWebRtcLive
+    web && cameraTab === 'mqtt_preview' && !hasMqttFallbackFrame
+      ? 'Chưa có ảnh'
+      : isWebRtcLive
       ? 'Trực tiếp'
       : hasMqttFallbackFrame
         ? 'Ảnh mới nhất'
@@ -639,24 +606,26 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                 </Text>
               </TouchableOpacity>
 
-              <TouchableOpacity
-                style={[
-                  styles.sourceTabBtn,
-                  cameraTab === 'pi_lan' && styles.sourceTabBtnActive,
-                ]}
-                onPress={() => setCameraTab('pi_lan')}
-                activeOpacity={0.8}
-              >
-                <Radio size={12} color={cameraTab === 'pi_lan' ? '#FFFFFF' : '#B4C8D3'} />
-                <Text
+              {!web && (
+                <TouchableOpacity
                   style={[
-                    styles.sourceTabText,
-                    cameraTab === 'pi_lan' && styles.sourceTabTextActive,
+                    styles.sourceTabBtn,
+                    cameraTab === 'pi_lan' && styles.sourceTabBtnActive,
                   ]}
+                  onPress={() => setCameraTab('pi_lan')}
+                  activeOpacity={0.8}
                 >
-                  Mạng nội bộ
-                </Text>
-              </TouchableOpacity>
+                  <Radio size={12} color={cameraTab === 'pi_lan' ? '#FFFFFF' : '#B4C8D3'} />
+                  <Text
+                    style={[
+                      styles.sourceTabText,
+                      cameraTab === 'pi_lan' && styles.sourceTabTextActive,
+                    ]}
+                  >
+                    Mạng nội bộ
+                  </Text>
+                </TouchableOpacity>
+              )}
             </View>
 
             {/* Video Player Container */}
@@ -692,27 +661,19 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
               </View>
             ) : (
               <View style={styles.videoPlayerContainer}>
-                {visible && sessionCredentials && (
-                  <WebView
-                    key={`${sessionCredentials.sessionId}-${sessionCredentials.mode}-${keyReload}`}
-                    ref={webViewRef}
-                    source={{ html: htmlContent, baseUrl: 'https://mediassistrover.duckdns.org' }}
-                    style={styles.videoWebview}
-                    originWhitelist={['*']}
-                    javaScriptEnabled
-                    domStorageEnabled
-                    mediaPlaybackRequiresUserAction={false}
-                    allowsInlineMediaPlayback
-                    mediaCapturePermissionGrantType="deny"
-                    onShouldStartLoadWithRequest={() => true}
-                    onMessage={handleMessage}
-                    onError={(e: any) => {
-                      if (e?.nativeEvent?.code === -999) return;
-                      setCallStatus('ERROR');
-                      setErrorMsg('Chưa thể mở camera. Hãy thử kết nối lại.');
-                    }}
-                  />
-                )}
+                {wantsLive && sessionCredentials && sessionCredentials.robotId === robot?.robotId &&
+                  sessionCredentials.attempt === keyReload && (
+                    <MediaPlayer
+                      key={`${sessionCredentials.sessionId}-${keyReload}`}
+                      ref={playerRef}
+                      mode="MONITOR"
+                      existingSessionId={sessionCredentials.sessionId}
+                      robotId={robot.robotId}
+                      livekitUrl={sessionCredentials.url}
+                      livekitToken={sessionCredentials.token}
+                      onEvent={handleMessage}
+                    />
+                  )}
 
                 {/* Tự động hiển thị ảnh camera-preview.jpg (Fallback giống LiveMapping.jsx) khi WebRTC đang chờ hoặc bận */}
                 {!isWebRtcLive && hasMqttFallbackFrame && mqttPreviewFrame && (
@@ -763,13 +724,15 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
                         <RefreshCw size={14} color="#FFFFFF" />
                         <Text style={styles.retryBtnText}>Kết nối lại</Text>
                       </TouchableOpacity>
-                      <TouchableOpacity
-                        style={[styles.retryBtn, { backgroundColor: '#385665' }]}
-                        onPress={() => setCameraTab('pi_lan')}
-                      >
-                        <Radio size={14} color="#FFFFFF" />
-                        <Text style={styles.retryBtnText}>Mạng nội bộ</Text>
-                      </TouchableOpacity>
+                      {!web && (
+                        <TouchableOpacity
+                          style={[styles.retryBtn, { backgroundColor: '#385665' }]}
+                          onPress={() => setCameraTab('pi_lan')}
+                        >
+                          <Radio size={14} color="#FFFFFF" />
+                          <Text style={styles.retryBtnText}>Mạng nội bộ</Text>
+                        </TouchableOpacity>
+                      )}
                     </View>
                   </View>
                 )}
@@ -947,10 +910,6 @@ const styles = StyleSheet.create({
     height: 250,
     backgroundColor: '#000000',
     position: 'relative',
-  },
-  videoWebview: {
-    flex: 1,
-    backgroundColor: '#000000',
   },
   fallbackPreviewOverlay: {
     position: 'absolute',

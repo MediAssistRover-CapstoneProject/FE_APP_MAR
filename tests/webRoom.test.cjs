@@ -275,6 +275,30 @@ test('a blocked speaker can be enabled by a user gesture', async t => {
   assert.ok(!s.last('audio').error);
 });
 
+test('ASSIST distinguishes video from missing or muted robot audio and clears on recovery', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const s = setup(t, 'ASSIST');
+  await flush();
+  s.deliver(s.camera);
+  s.video.firstFrame();
+  t.mock.timers.tick(5000);
+  assert.equal(s.last('status').status, 'CONNECTED');
+  assert.match(s.last('audio').error, /micro của robot/);
+  const audio = s.deliver(s.mic);
+  await flush();
+  assert.equal(s.last('audio').error, undefined);
+  audio.isMuted = true;
+  s.room.emit(RoomEvent.TrackMuted, s.mic);
+  assert.match(s.last('audio').error, /micro của robot/);
+  audio.isMuted = false;
+  s.room.emit(RoomEvent.TrackUnmuted, s.mic);
+  await flush();
+  assert.equal(s.last('audio').error, undefined);
+  s.room.emit(RoomEvent.TrackUnsubscribed, audio);
+  t.mock.timers.tick(5000);
+  assert.match(s.last('audio').error, /micro của robot/);
+});
+
 test('microphone permission resolving after close immediately stops the new track', async t => {
   const gate = Promise.withResolvers();
   const s = setup(t, 'ASSIST', { microphone: () => gate.promise });

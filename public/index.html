@@ -12,6 +12,10 @@
     <title>Mobile Staff</title>
     <style>
       html, body, #root { height: 100%; }
+      @supports (height: 100dvh) { html, body, #root { height: 100dvh; } }
+      @media (pointer: coarse) {
+        input, textarea, select { font-size: max(16px, 1em) !important; }
+      }
       body { margin: 0; overflow: hidden; }
       #root { display: flex; flex: 1; }
     </style>

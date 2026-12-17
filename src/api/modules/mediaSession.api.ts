@@ -23,6 +23,7 @@ export interface MediaConfigurationResponse {
   recordingEnabled?: boolean;
   internalTls?: boolean;
   monitorMaxViewers?: number;
+  ringTimeoutSec?: number;
 }
 
 /** Khớp record MediaSessionService.View trên BE */
@@ -158,6 +159,7 @@ const MEDIA_ENDPOINTS = {
   CREATE: '/media-sessions',
   DETAIL: (id: string) => `/media-sessions/${encodeURIComponent(id)}`,
   ACCEPT: (id: string) => `/media-sessions/${encodeURIComponent(id)}/accept`,
+  DECLINE: (id: string) => `/media-sessions/${encodeURIComponent(id)}/decline`,
   JOIN_TOKEN: (id: string) => `/media-sessions/${encodeURIComponent(id)}/join-token`,
   OBSERVER_TOKEN: (id: string) => `/media-sessions/${encodeURIComponent(id)}/observer-token`,
   END: (id: string) => `/media-sessions/${encodeURIComponent(id)}/end`,
@@ -334,6 +336,11 @@ export const mediaSessionApi = {
       {},
       buildAuthHeader(customToken)
     );
+  },
+
+  /** Decline an unanswered call. The incident and alert stay open. */
+  async declineSession(sessionId: string): Promise<MediaSessionResponse> {
+    return apiClient.post<MediaSessionResponse>(MEDIA_ENDPOINTS.DECLINE(sessionId));
   },
 
   /**

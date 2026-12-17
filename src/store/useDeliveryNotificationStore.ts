@@ -1,4 +1,5 @@
-import { AppState } from 'react-native';
+import { AppState, Platform } from 'react-native';
+import { showWebNotice } from './useWebAlertStore';
 import { create } from 'zustand';
 import { apiClient } from '../api/client';
 import { alertApi } from '../api/modules/alert.api';
@@ -40,6 +41,7 @@ export const useDeliveryNotificationStore = create<DeliveryNotificationStoreStat
     saveSeenKeys: saveSeenDeliveryNotificationKeys,
     onSignal: () => {
       triggerNewDeliverySignal();
+      if (Platform.OS === 'web') showWebNotice({ kind: 'delivery' });
     },
     onStateChange: (next) => set(next),
   });

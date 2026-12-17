@@ -12,6 +12,7 @@ import { AlertScreen } from '../screens/main/AlertScreen';
 import { IncidentScreen } from '../screens/main/IncidentScreen';
 import { ShiftScreen } from '../screens/main/ShiftScreen';
 import { DeliveryNotificationMonitor } from '../components/delivery/DeliveryNotificationMonitor';
+import { StaffWebSignals } from '../components/common/StaffWebSignals';
 import { useAuthStore } from '../store/useAuthStore';
 import { useStaffProfileStore } from '../store/useStaffProfileStore';
 import { useSosDutyStore } from '../store/useSosDutyStore';
@@ -36,11 +37,14 @@ const tabIcons = {
   Errors: AlertOctagon,
 };
 
-function StaffTabBar({ state, descriptors, navigation }: BottomTabBarProps) {
+function StaffTabBar({ state, descriptors, navigation, duty }: BottomTabBarProps & { duty: boolean }) {
   const insets = useSafeAreaInsets();
   const unseenBellCount = useNotificationBellStore((s) => s.unseenBellCount);
 
   return (
+    <>
+    <StaffWebSignals duty={duty} inbox={state.routes[state.index].name === 'Favorites'}
+      openInbox={() => navigation.navigate('Favorites')} />
     <View style={[styles.dock, { paddingBottom: Math.max(insets.bottom, 7) }]}>
       {state.routes.map((route, index) => {
         const { options } = descriptors[route.key];
@@ -93,6 +97,7 @@ function StaffTabBar({ state, descriptors, navigation }: BottomTabBarProps) {
         );
       })}
     </View>
+    </>
   );
 }
 
@@ -125,7 +130,7 @@ export function MainNavigator() {
       <Tab.Navigator
         key={user?.accountId}
         detachInactiveScreens={false}
-        tabBar={(props) => <StaffTabBar {...props} />}
+        tabBar={(props) => <StaffTabBar {...props} duty={sosDuty.isSosDuty} />}
         screenOptions={{
           headerShown: false,
         }}

@@ -15,7 +15,8 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { StaffQrMatrix } from './StaffQrMatrix';
 import WebView from 'react-native-webview';
-import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
+import { useCameraPermissions } from 'expo-camera';
+import { QrCamera } from './QrCamera';
 import {
   CameraOff,
   ScanLine,
@@ -37,7 +38,7 @@ import { useAuthStore } from '../../store/useAuthStore';
 import { isAuthStepCompleted, qrStepFeedback, qrRejectionMessage } from '../../screens/main/deliveryHandoff';
 import { hasSosHandover } from '../../screens/main/deliverySosHandover';
 import { playNativeSuccessChime, preloadNativeSuccessChime } from './nativeSuccessChime';
-import { playWebSuccessChime, QR_SUCCESS_AUDIO_HTML } from './qrSuccessSound';
+import { playWebScanSignal, QR_SUCCESS_AUDIO_HTML } from './qrSuccessSound';
 
 interface QRScannerModalProps {
   jobId: string;
@@ -87,7 +88,9 @@ export const QRScannerModal = ({
   const [secondsRemaining, setSecondsRemaining] = useState<number | null>(null);
 
   // ===== TAB 2: QUÉT MÃ TỪ ROBOT (DỰ PHÒNG) =====
-  const [permission, requestPermission] = useCameraPermissions();
+  // On web request video once, directly from the scanner. Camera permission queries
+  // are unavailable in some browsers, and a second request can interrupt iOS capture.
+  const [permission, requestPermission] = useCameraPermissions({ get: Platform.OS !== 'web' });
   const [scanState, setScanState] = useState<ScanCameraState>('scanning');
   const [cameraError, setCameraError] = useState('');
   const [isQrVerified, setIsQrVerified] = useState(false);
@@ -145,8 +148,7 @@ export const QRScannerModal = ({
     if (Platform.OS === 'web') {
       if (chimeStartedRef.current) return;
       chimeStartedRef.current = true;
-      audioPlayedRef.current = true;
-      playWebSuccessChime();
+      audioPlayedRef.current = playWebScanSignal('scan');
       return;
     }
 
@@ -201,7 +203,9 @@ export const QRScannerModal = ({
   }, [playChimeOnce, tickScaleAnim, clearRedirectTimer, handleVerifiedRedirect]);
 
   useEffect(() => {
+    mounted.current = true;
     return () => {
+      mounted.current = false;
       clearRedirectTimer();
     };
   }, [clearRedirectTimer]);
@@ -299,13 +303,9 @@ export const QRScannerModal = ({
   }, [jobId, stepId, purpose, assignedAccountId, phaseLabel]);
 
   useEffect(() => {
-    mounted.current = true;
     if (activeTab === 'show_qr') {
       void fetchStaffPhoneQr();
     }
-    return () => {
-      mounted.current = false;
-    };
   }, [activeTab, fetchStaffPhoneQr, stepId, assignedAccountId]);
 
   // Tự động kiểm tra lại khi Robot đang trên đường di chuyển (poll mỗi 4s)
@@ -375,9 +375,22 @@ export const QRScannerModal = ({
     };
   }, [jobId, stepId, purpose, activeTab, qrData, isQrVerified, triggerVerificationSuccess]);
 
-  // Xử lý quét mã camera dự phòng
-  const handleCameraScan = async ({ data }: BarcodeScanningResult) => {
-    if (locked.current || !onVerify || verifiedTriggeredRef.current) return;
+  const visibleError = activeTab === 'scan_camera'
+    ? (scanState === 'error' ? cameraError : '')
+    : qrLoading || isWaitingForRobot ? '' : qrError || scanFeedback || (secondsRemaining === 0 ? 'expired' : '');
+  useEffect(() => {
+    if (Platform.OS === 'web' && visibleError && !isQrVerified) playWebScanSignal('error');
+  }, [visibleError, isQrVerified]);
+
+  function handleCameraError(message: string) {
+    if (!mounted.current || locked.current || verifiedTriggeredRef.current) return;
+    setCameraError(message);
+    setScanState('error');
+  }
+
+  const handleCameraScan = async (data: string) => {
+    if (!mounted.current || locked.current || verifiedTriggeredRef.current) return;
+    if (!onVerify) return handleCameraError('Chọn “Hiện mã QR” để robot quét mã trên điện thoại.');
     locked.current = true;
     setScanState('verifying');
     try {
@@ -386,7 +399,7 @@ export const QRScannerModal = ({
         triggerVerificationSuccess();
       }
     } catch (err: any) {
-      if (!mounted.current) return;
+      if (!mounted.current || verifiedTriggeredRef.current) return;
       setCameraError(qrRejectionMessage(err?.message) || qrRejectionMessage(err?.code) || userMessage(err, 'Không thể xác thực mã QR giao nhận.'));
       setScanState('error');
     }
@@ -470,7 +483,7 @@ export const QRScannerModal = ({
                 </Text>
               </View>
 
-              <Text style={styles.verifiedTitle}>{successTitle}</Text>
+              <Text accessibilityRole="alert" style={styles.verifiedTitle}>{successTitle}</Text>
               <Text style={styles.verifiedSubtitle}>{successDesc}</Text>
 
               <View style={styles.redirectProgressPill}>
@@ -501,6 +514,7 @@ export const QRScannerModal = ({
                 style={[styles.tabButton, activeTab === 'show_qr' && styles.tabButtonActive]}
                 accessibilityRole="tab"
                 accessibilityState={{ selected: activeTab === 'show_qr' }}
+                disabled={scanState === 'verifying'}
                 onPress={() => setActiveTab('show_qr')}
                 activeOpacity={0.8}
               >
@@ -547,7 +561,7 @@ export const QRScannerModal = ({
                       <Text style={[styles.errorTitle, isWaitingForRobot && styles.waitingTitle]}>
                         {isWaitingForRobot ? 'Robot chưa tới vị trí quét mã' : 'Chưa thể tạo mã QR'}
                       </Text>
-                      <Text style={styles.errorText}>{qrError}</Text>
+                      <Text accessibilityRole="alert" style={styles.errorText}>{qrError}</Text>
 
                       {isWaitingForRobot && (
                         <View style={styles.autoPollingBadge}>
@@ -603,18 +617,13 @@ export const QRScannerModal = ({
               {/* TAB 2: QUÉT MÃ TỪ ROBOT (CAMERA SCANNER DỰ PHÒNG) */}
               {/* ==================================================== */}
               {activeTab === 'scan_camera' && (
-                <View style={styles.cameraCard}>
-                  {scanState === 'scanning' && permission?.granted ? (
+                <View style={[styles.cameraCard, Platform.OS === 'web' && styles.webCameraCard]}>
+                  {scanState === 'scanning' && (Platform.OS === 'web' || permission?.granted) ? (
                     <>
-                      <View style={styles.cameraBox}>
-                        <CameraView
-                          style={StyleSheet.absoluteFill}
-                          facing="back"
-                          barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
-                          onBarcodeScanned={handleCameraScan}
-                        />
+                      <View style={[styles.cameraBox, Platform.OS === 'web' && styles.webCameraBox]}>
+                        <QrCamera onScan={handleCameraScan} onError={handleCameraError} />
                         <View pointerEvents="none" style={styles.frame}>
-                          <ScanLine size={36} color="#FFFFFF" />
+                          {Platform.OS !== 'web' && <ScanLine size={36} color="#FFFFFF" />}
                         </View>
                       </View>
                       <Text style={styles.hint}>Đưa camera điện thoại hướng vào mã QR hiển thị trên màn hình Robot.</Text>
@@ -626,7 +635,9 @@ export const QRScannerModal = ({
                           <CameraOff size={36} color={Colors.textSecondary} />
                           <Text style={styles.hint}>Cần quyền camera để quét mã QR trên màn hình robot.</Text>
                           {permission?.canAskAgain !== false ? (
-                            <TouchableOpacity style={styles.button} onPress={() => { void requestPermission(); }}>
+                            <TouchableOpacity style={styles.button} onPress={() => {
+                              void requestPermission().catch(() => handleCameraError('Chưa xin được quyền camera. Hãy thử lại.'));
+                            }}>
                               <Text style={styles.buttonText}>Cấp quyền camera</Text>
                             </TouchableOpacity>
                           ) : (
@@ -643,8 +654,9 @@ export const QRScannerModal = ({
                       {scanState === 'error' && (
                         <>
                           <AlertCircle size={36} color="#DC2626" />
-                          <Text style={styles.error}>{cameraError}</Text>
+                          <Text accessibilityRole="alert" style={styles.error}>{cameraError}</Text>
                           <TouchableOpacity
+                            accessibilityRole="button"
                             style={styles.button}
                             onPress={() => {
                               locked.current = false;
@@ -784,6 +796,7 @@ const styles = StyleSheet.create({
     padding: Spacing.md,
     gap: Spacing.md,
   },
+  webCameraCard: { alignSelf: 'center', width: '100%', maxWidth: 400 },
   cameraBox: {
     height: 320,
     borderRadius: BorderRadius.lg,
@@ -791,9 +804,11 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
+  webCameraBox: { height: 'auto', aspectRatio: 1, width: '100%', backgroundColor: '#0F172A' },
   frame: {
-    width: 215,
-    height: 215,
+    position: 'absolute',
+    width: Platform.OS === 'web' ? '88%' : 215,
+    height: Platform.OS === 'web' ? '88%' : 215,
     borderWidth: 2,
     borderColor: '#FFFFFF',
     borderRadius: BorderRadius.md,
@@ -803,6 +818,8 @@ const styles = StyleSheet.create({
   message: { alignItems: 'center', gap: Spacing.md, padding: Spacing.lg },
   hint: { color: Colors.textSecondary, textAlign: 'center', paddingVertical: Spacing.sm },
   button: {
+    minHeight: 44,
+    justifyContent: 'center',
     paddingHorizontal: Spacing.md,
     paddingVertical: Spacing.sm,
     borderRadius: BorderRadius.md,

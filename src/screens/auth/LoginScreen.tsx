@@ -13,6 +13,7 @@ import { Colors } from '../../constants/theme';
 import { useAuthStore } from '../../store/useAuthStore';
 import { authStyles, AuthField } from './StaffAuthLayout';
 import { LoginRobot } from './LoginRobot';
+import { playStaffTone } from '../../utils/staffAudio';
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList, 'Login'>;
 
@@ -39,13 +40,17 @@ export const LoginScreen: React.FC = () => {
     setUsernameError(nameError);
     setPasswordError(secretError);
     if (nameError || secretError) {
+      if (Platform.OS === 'web') playStaffTone('error');
       const firstInvalid = nameError ? usernameInput : passwordInput;
       firstInvalid.current?.focus();
       return;
     }
 
     Keyboard.dismiss();
-    if (!await login(name, password)) return;
+    if (!await login(name, password)) {
+      if (Platform.OS === 'web') playStaffTone('error');
+      return;
+    }
     if (useAuthStore.getState().mustChangePassword) {
       setPassword('');
       navigation.replace('FirstLoginPasswordChange', { username: name });

@@ -47,6 +47,7 @@ const staffSosDuty = loadTsModule('src/screens/main/staffSosDuty.ts', {
 
 function loadSosAlertSignal(platformOS = 'android') {
   return loadTsModule('src/screens/main/sosAlertSignal.ts', {
+    '../../utils/staffAudio': loadTsModule('src/utils/staffAudio.ts'),
     'react-native': {
       Platform: { OS: platformOS },
       Vibration: { vibrate: () => {}, cancel: () => {} },
@@ -422,6 +423,80 @@ test('playWebSosAlertSound schedules oscillator alert bursts via AudioContext', 
   }
 });
 
+function webSignalHarness(t, initialState = 'running') {
+  const previous = globalThis.AudioContext;
+  t.after(() => { globalThis.AudioContext = previous; });
+  let context;
+  const nodes = [];
+  const resume = Promise.withResolvers();
+  globalThis.AudioContext = class {
+    state = initialState;
+    currentTime = 0;
+    constructor() { context = this; }
+    resume() { return resume.promise; }
+    createOscillator() {
+      const osc = {
+        frequency: { setValueAtTime() {} }, connect() {}, start() {},
+        stop(when) { this.stopped = when === undefined; },
+        disconnect() { this.detached = true; },
+      };
+      nodes.push(osc);
+      return osc;
+    }
+    createGain() {
+      return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {}, disconnect() {} };
+    }
+  };
+  const audio = loadTsModule('src/utils/staffAudio.ts');
+  const sos = loadTsModule('src/screens/main/sosAlertSignal.ts', {
+    'react-native': { Platform: { OS: 'web' } }, '../../utils/staffAudio': audio,
+    './staffSosDuty': staffSosDuty, './sosDecision': sosDecision,
+  });
+  function setState(state) {
+    context.state = state;
+    context.onstatechange();
+    if (state === 'running') resume.resolve();
+  }
+  return { audio, sos, nodes, setState };
+}
+
+test('web does not schedule a backlog on suspended audio or play it after answering', async t => {
+  const { audio, sos, nodes, setState } = webSignalHarness(t, 'suspended');
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await sos.triggerSosAlertSignal('emergency')).sounded, false);
+  }
+  assert.equal(audio.staffAudioStatus(), 'locked');
+  const delayedTest = audio.testStaffAudio();
+  sos.stopSosAlertSignal();
+  setState('running');
+  assert.equal(await delayedTest, false);
+  assert.equal(nodes.length, 0);
+  assert.equal(audio.staffAudioStatus(), 'ready');
+});
+
+test('web deduplicates alert and incoming call, then detaches all scheduled notes on stop', async t => {
+  const { sos, nodes } = webSignalHarness(t);
+  await sos.triggerSosAlertSignal('emergency');
+  await sos.triggerSosAlertSignal('emergency');
+  assert.equal(nodes.length, 4);
+  sos.stopSosAlertSignal();
+  assert.ok(nodes.every(n => n.stopped && n.detached));
+  await sos.triggerSosAlertSignal('emergency');
+  assert.equal(nodes.length, 8);
+});
+
+test('Safari interruption discards scheduled notes and allows a single new test after resume', async t => {
+  const { audio, nodes, setState } = webSignalHarness(t);
+  assert.equal(audio.playStaffTone('delivery'), true);
+  setState('interrupted');
+  assert.ok(nodes.every(n => n.detached));
+  assert.equal(audio.playStaffTone('scan'), false);
+  const testSound = audio.testStaffAudio();
+  setState('running');
+  assert.equal(await testSound, true);
+  assert.equal(nodes.length, 4);
+});
+
 test('Static guards: AlertScreen, SOSCallModal, storage & deliverySignal isolation', () => {
   const alertSrc = readWorkspaceFile('src/screens/main/AlertScreen.tsx');
   const modalSrc = readWorkspaceFile('src/components/sos/SOSCallModal.tsx');
@@ -434,7 +509,7 @@ test('Static guards: AlertScreen, SOSCallModal, storage & deliverySignal isolati
 
   // AlertScreen wires preload, WebAudio unlock, signal evaluation, stop cleanup & activeCall mute
   assert.match(alertSrc, /preloadSosAlertAudio\(\)/);
-  assert.match(alertSrc, /armSosAlertWebAudio\(\)/);
+  assert.match(readWorkspaceFile('App.tsx'), /installStaffAudio\(\)/);
   assert.match(alertSrc, /collectSosAlertSignalCandidates\(/);
   assert.match(alertSrc, /evaluateSosAlertSignal\(/);
   assert.match(alertSrc, /triggerSosAlertSignal\(highestSeverity,\s*\{\s*suppressAudio:\s*Boolean\(activeCall\)\s*\}\)/);

@@ -12,6 +12,7 @@ import {
   View,
 } from 'react-native';
 import { Alert } from '../common/AppAlert';
+import { playStaffTone } from '../../utils/staffAudio';
 import {
   ArrowLeft,
   Camera,
@@ -363,6 +364,10 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
     callStatus === 'EXPIRED' ||
     callStatus === 'FAILED';
 
+  useEffect(() => {
+    if (Platform.OS === 'web' && visible && isErrorState) playStaffTone('error');
+  }, [visible, isErrorState]);
+
   const handleDismissOnly = useCallback(() => {
     const resolvedSid = (sessionId || existingSessionId) || undefined;
     if (!isEndingRef.current && callStatus !== 'ENDED') {
@@ -549,7 +554,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
     <Modal visible={visible} animationType="slide" onRequestClose={handleClose}>
       <View style={styles.container}>
         {/* Header */}
-        <View style={styles.header}>
+        <View style={[styles.header, Platform.OS === 'web' && { paddingTop: 14 }]}>
           <TouchableOpacity
             style={styles.backBtn}
             onPress={handleClose}
@@ -725,7 +730,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
         )}
 
         {/* Control bar */}
-        <View style={styles.controlBar}>
+        <View style={[styles.controlBar, Platform.OS === 'web' && { paddingHorizontal: 12, paddingBottom: 18, gap: 16 }]}>
           {/* Audio toggle (only in ASSIST mode) */}
           {isAssist && (
             <TouchableOpacity
@@ -940,7 +945,7 @@ const styles = StyleSheet.create({
   },
   controlLabel: {
     color: '#fff',
-    fontSize: 9,
+    fontSize: Platform.OS === 'web' ? 11 : 9,
     fontWeight: '600',
     marginTop: 2,
   },

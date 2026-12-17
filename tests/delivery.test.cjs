@@ -2172,6 +2172,7 @@ test('D4: App-level DELIVERY_CREATED signal vibrates once for receiver across ta
 
   // 13. deliverySignal.ts checks: Android scalar 180ms once, iOS scalar 180ms once (never array), Web short ting
   const signalMod = loadSrc('src/screens/main/deliverySignal.ts', {
+    '../../utils/staffAudio': loadSrc('src/utils/staffAudio.ts'),
     'react-native': { Platform: { OS: 'android' }, Vibration: { vibrate: () => {} } },
   });
   const androidCalls = [];

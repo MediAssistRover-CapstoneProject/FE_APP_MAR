@@ -1,4 +1,5 @@
 import { Platform, Vibration } from 'react-native';
+import { playStaffTone, stopStaffTones } from '../../utils/staffAudio';
 import type { AudioPlayer } from 'expo-audio';
 import type { AlertResponse, IncidentResponse } from '../../api/types';
 import {
@@ -55,8 +56,7 @@ const WEB_NOTICE_PATTERN = [220, 110, 220];
 
 let audioModePromise: Promise<void> | null = null;
 let sharedPlayer: AudioPlayer | null = null;
-let sharedWebCtx: AudioContext | null = null;
-let webAudioArmed = false;
+let lastWebEmergency = -Infinity;
 
 function normalizeKeyPart(value?: string | null): string {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -358,102 +358,8 @@ export function stopNativeSosAlertSound(): void {
   }
 }
 
-function getAudioContextConstructor(): (new () => AudioContext) | null {
-  const g = globalThis as Record<string, unknown> | undefined;
-  const ctor = g?.AudioContext || g?.webkitAudioContext;
-  return typeof ctor === 'function' ? (ctor as new () => AudioContext) : null;
-}
-
-function getOrCreateWebAudioContext(): AudioContext | null {
-  if (sharedWebCtx && sharedWebCtx.state !== 'closed') {
-    return sharedWebCtx;
-  }
-  const Ctx = getAudioContextConstructor();
-  if (!Ctx) return null;
-  try {
-    sharedWebCtx = new Ctx();
-    return sharedWebCtx;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Mở khóa AudioContext ngay khi Staff SOS chạm màn hình trên Web/PWA
- * để các lần polling cảnh báo sau phát được âm thanh ngay cả khi không bấm nút trực tiếp.
- */
-export function armSosAlertWebAudio(): void {
-  if (Platform.OS !== 'web' || webAudioArmed) return;
-  const win = (globalThis as { window?: EventTarget } | undefined)?.window;
-  if (!win || typeof win.addEventListener !== 'function') return;
-  webAudioArmed = true;
-
-  const unlock = () => {
-    const ctx = getOrCreateWebAudioContext();
-    if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-      void ctx.resume().catch(() => {});
-    }
-  };
-
-  const options: AddEventListenerOptions = { passive: true };
-  win.addEventListener('pointerdown', unlock, options);
-  win.addEventListener('touchstart', unlock, options);
-  win.addEventListener('keydown', unlock, options);
-}
-
 export function playWebSosAlertSound(severity: SosAlertSignalSeverity): boolean {
-  try {
-    const ctx = getOrCreateWebAudioContext();
-    if (!ctx) return false;
-
-    const scheduleNotes = () => {
-      try {
-        const now = typeof ctx.currentTime === 'number' ? ctx.currentTime : 0;
-        const notes =
-          severity === 'emergency'
-            ? [
-                { freq: 880, start: 0, duration: 0.125, peak: 0.32 },
-                { freq: 1174.66, start: 0.095, duration: 0.145, peak: 0.36 },
-                { freq: 880, start: 0.34, duration: 0.125, peak: 0.32 },
-                { freq: 1318.51, start: 0.435, duration: 0.265, peak: 0.4 },
-              ]
-            : [
-                { freq: 987.77, start: 0, duration: 0.14, peak: 0.24 },
-                { freq: 1318.51, start: 0.11, duration: 0.22, peak: 0.28 },
-              ];
-
-        for (const n of notes) {
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          const t0 = now + n.start;
-          const t1 = t0 + n.duration;
-
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(n.freq, t0);
-
-          gain.gain.setValueAtTime(0.0001, t0);
-          gain.gain.exponentialRampToValueAtTime(n.peak, t0 + 0.008);
-          gain.gain.exponentialRampToValueAtTime(0.0001, t1);
-
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.start(t0);
-          osc.stop(t1 + 0.02);
-        }
-      } catch {
-        // Bỏ qua nếu WebAudio chưa được cấp quyền
-      }
-    };
-
-    if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-      void ctx.resume().then(scheduleNotes).catch(() => {});
-    } else {
-      scheduleNotes();
-    }
-    return true;
-  } catch {
-    return false;
-  }
+  return playStaffTone(severity);
 }
 
 export async function triggerSosAlertSignal(
@@ -469,6 +375,12 @@ export async function triggerSosAlertSignal(
   let sounded = false;
 
   if (platformOS === 'web') {
+    if (typeof document !== 'undefined' && document.hidden) return { vibrated, sounded };
+    // The OPEN alert and its RINGING session can arrive in the same polling round.
+    if (severity === 'emergency' && !suppressAudio && !deps) {
+      const elapsed = Date.now() - lastWebEmergency;
+      if (elapsed >= 0 && elapsed < 1400) return { vibrated, sounded };
+    }
     try {
       const nav = (globalThis as { navigator?: { vibrate?: (p: number | number[]) => unknown } })
         ?.navigator;
@@ -492,6 +404,9 @@ export async function triggerSosAlertSignal(
       }
     }
 
+    if (severity === 'emergency' && !suppressAudio && !deps && (vibrated || sounded)) {
+      lastWebEmergency = Date.now();
+    }
     return { vibrated, sounded };
   }
 
@@ -521,6 +436,8 @@ export function stopSosAlertSignal(deps?: SosAlertSignalDeps): void {
   const platformOS = deps?.platformOS ?? Platform.OS;
 
   if (platformOS === 'web') {
+    lastWebEmergency = -Infinity;
+    stopStaffTones();
     try {
       const nav = (globalThis as { navigator?: { vibrate?: (p: number | number[]) => unknown } })
         ?.navigator;

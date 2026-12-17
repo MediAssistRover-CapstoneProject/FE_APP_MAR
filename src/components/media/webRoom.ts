@@ -26,6 +26,7 @@ export function startWebRoom({
   let audioTrack: RemoteTrack | undefined;
   let phase: CallStatus = 'INIT';
   let watchdog: ReturnType<typeof setTimeout> | undefined;
+  let waitingForMic: ReturnType<typeof setTimeout> | undefined;
 
   function emit(event: MediaPlayerEvent) {
     if (!closed) onEvent({ ...event, sessionId: existingSessionId });
@@ -41,6 +42,8 @@ export function startWebRoom({
     if (closed) return;
     closed = true;
     clearTimeout(watchdog);
+    clearTimeout(waitingForMic);
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', resumeMedia);
     video.removeEventListener('playing', firstFrame);
     video.removeEventListener('loadeddata', firstFrame);
     video.removeEventListener('timeupdate', firstFrame);
@@ -76,11 +79,28 @@ export function startWebRoom({
   function reportSpeaker(blocked: boolean) {
     if (!assist || !audio || closed) return;
     audioBlocked = blocked;
+    const missing = !audioTrack || audioTrack.isMuted;
     emit({
       type: 'audio',
       muted: speakerMuted || blocked,
-      error: blocked && !speakerMuted ? 'Trình duyệt đang chặn âm thanh. Nhấn Bật loa để nghe robot.' : undefined,
+      error: speakerMuted ? undefined
+        : blocked ? 'Trình duyệt đang chặn âm thanh. Nhấn Bật loa để nghe robot.'
+        : missing ? 'Chưa nhận được âm thanh từ micro của robot.' : undefined,
     });
+  }
+
+  function waitForRobotMic() {
+    clearTimeout(waitingForMic);
+    if (!assist || !connected || closed || audioTrack) return;
+    waitingForMic = setTimeout(() => {
+      if (connected && !audioTrack) reportSpeaker(false);
+    }, 5000);
+  }
+
+  function resumeMedia() {
+    if (document.hidden || !connected || closed) return;
+    if (videoTrack && video.paused) void video.play().catch(() => waitForVideo());
+    if (audioTrack && audio?.paused && !speakerMuted) attachSpeaker();
   }
 
   function attachSpeaker() {
@@ -101,7 +121,9 @@ export function startWebRoom({
       speakerMuted = false;
       attachSpeaker();
       // Safari and Chrome may require startAudio in the original button handler.
-      void room.startAudio().then(() => reportSpeaker(!room.canPlaybackAudio))
+      void room.startAudio().then(() => {
+        if (!audioTrack || !room.canPlaybackAudio) reportSpeaker(!room.canPlaybackAudio);
+      })
         .catch(() => reportSpeaker(true));
     } else {
       speakerMuted = true;
@@ -125,10 +147,13 @@ export function startWebRoom({
         return;
       }
       emit({ type: 'mic', enabled: local.isMicrophoneEnabled });
-    } catch {
+    } catch (error) {
+      const name = (error as { name?: string })?.name;
       emit({
         type: 'mic', enabled: local.isMicrophoneEnabled,
-        error: 'Không thể đổi trạng thái micro. Kiểm tra quyền micro của trang rồi thử lại.',
+        error: name === 'NotFoundError' ? 'Không tìm thấy micro trên thiết bị.'
+          : name === 'NotReadableError' ? 'Micro đang bận. Đóng ứng dụng khác rồi nhấn Bật mic.'
+          : 'Kiểm tra quyền micro trong cài đặt trang web, chọn Cho phép rồi nhấn Bật mic.',
       });
     } finally {
       micBusy = false;
@@ -152,6 +177,7 @@ export function startWebRoom({
       track.attach(video);
       void video.play().catch(() => {}); // A rejected play is bounded by the first-frame timeout.
     } else if (assist && audio && audioTrack !== track) {
+      clearTimeout(waitingForMic);
       audioTrack?.detach(audio);
       audioTrack = track;
       attachSpeaker();
@@ -175,8 +201,10 @@ export function startWebRoom({
     room.remoteParticipants.forEach(participant => {
       participant.trackPublications.forEach(pub => subscribe(pub, participant));
     });
+    waitForRobotMic();
   }
 
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', resumeMedia);
   video.addEventListener('playing', firstFrame);
   video.addEventListener('loadeddata', firstFrame);
   video.addEventListener('timeupdate', firstFrame);
@@ -190,10 +218,15 @@ export function startWebRoom({
     } else if (track === audioTrack && audio) {
       track.detach(audio);
       audioTrack = undefined;
+      waitForRobotMic();
     }
   });
   room.on(RoomEvent.TrackMuted, pub => {
     if (videoTrack && pub.track === videoTrack) waitForVideo();
+    if (audioTrack && pub.track === audioTrack) reportSpeaker(false);
+  });
+  room.on(RoomEvent.TrackUnmuted, pub => {
+    if (audioTrack && pub.track === audioTrack) attachSpeaker();
   });
   room.on(RoomEvent.AudioPlaybackStatusChanged, () => reportSpeaker(!room.canPlaybackAudio));
   room.on(RoomEvent.Reconnecting, () => {

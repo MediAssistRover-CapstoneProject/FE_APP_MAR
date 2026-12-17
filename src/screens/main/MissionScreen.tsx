@@ -89,6 +89,7 @@ import {
   Trash2,
 } from 'lucide-react-native';
 import { QRScannerModal } from '../../components/scanning/QRScannerModal';
+import { playWebScanSignal } from '../../components/scanning/qrSuccessSound';
 import { QuantityStepper } from '../../components/common/QuantityStepper';
 import { MobileBottomSheet } from '../../components/common/MobileBottomSheet';
 import {
@@ -1432,6 +1433,23 @@ export const MissionScreen: React.FC = () => {
   const response = myTurn
     ? handoffResponse(runningStep)
     : undefined;
+
+  // Face verification runs on the robot. Only signal a change witnessed by the
+  // assigned receiver on this detail screen, never a historical result on entry.
+  const faceStepKey = Platform.OS === 'web' && isFocused && appState === 'active' &&
+    section === 'detail' && faceRuntimeState?.authStepId && user?.accountId &&
+    faceRuntimeState.expectedAccountId === user.accountId.toLowerCase()
+    ? `${scope}:${activeJob?.jobId}:${faceRuntimeState.authStepId}` : undefined;
+  const faceStage = faceRuntimeState?.stage;
+  const faceError = faceStage === 'MISMATCH' || faceStage === 'EXPIRED' || faceStage === 'FAILED';
+  const observedFaceStep = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const watching = !!faceStepKey && observedFaceStep.current === faceStepKey;
+    if (watching && faceStage === 'VERIFIED') playWebScanSignal('scan');
+    else if (watching && faceError) playWebScanSignal('error');
+    observedFaceStep.current = faceStage === 'AWAITING_CAMERA_SCAN' || faceStage === 'MISMATCH'
+      ? faceStepKey : undefined;
+  }, [faceStepKey, faceStage, faceError]);
 
   const missionPollingPlan = getMissionPollingPlan({
     isFocused,
@@ -3014,7 +3032,7 @@ export const MissionScreen: React.FC = () => {
                 <View style={styles.qrVerifiedBanner}>
                   <CheckCircle2 size={18} color="#16A34A" />
                   <View style={styles.flex}>
-                    <Text style={styles.qrVerifiedBannerTitle}>
+                    <Text accessibilityRole="alert" style={styles.qrVerifiedBannerTitle}>
                       {isFaceVerifiedForActiveJob
                         ? recentFaceVerified?.purpose === 'DELIVERY_SENDER'
                           ? 'Đã xác thực khuôn mặt người gửi thành công'
@@ -3037,22 +3055,13 @@ export const MissionScreen: React.FC = () => {
                 <View
                   style={[
                     styles.faceRuntimeCard,
-                    (faceRuntimeState.stage === 'MISMATCH' ||
-                      faceRuntimeState.stage === 'EXPIRED' ||
-                      faceRuntimeState.stage === 'FAILED') &&
-                      styles.faceRuntimeCardWarn,
+                    faceError && styles.faceRuntimeCardWarn,
                   ]}
                 >
                   <View style={styles.faceRuntimeHeader}>
                     <Camera
                       size={18}
-                      color={
-                        faceRuntimeState.stage === 'MISMATCH' ||
-                        faceRuntimeState.stage === 'EXPIRED' ||
-                        faceRuntimeState.stage === 'FAILED'
-                          ? '#DC2626'
-                          : '#0369A1'
-                      }
+                      color={faceError ? '#DC2626' : '#0369A1'}
                     />
                     <Text style={styles.faceRuntimeTitle}>
                       {userMessage(faceRuntimeState.title, 'Trạng thái xác thực khuôn mặt')}
@@ -3061,7 +3070,7 @@ export const MissionScreen: React.FC = () => {
                   <Text style={styles.faceRuntimeActor}>
                     Người cần đứng trước Camera Robot: {faceRuntimeState.expectedPersonName}
                   </Text>
-                  <Text style={styles.faceRuntimeMessage}>{faceRuntimeState.message}</Text>
+                  <Text accessibilityRole={faceError ? 'alert' : undefined} style={styles.faceRuntimeMessage}>{faceRuntimeState.message}</Text>
                   {faceRuntimeState.remainingSeconds !== null && (
                     <Text style={styles.faceRuntimeTimer}>
                       {faceRuntimeState.remainingSeconds > 0

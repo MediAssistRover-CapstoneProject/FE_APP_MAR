@@ -36,7 +36,7 @@ import {
   isAuthStepCompleted,
 } from '../../screens/main/deliveryHandoff';
 import { playNativeSuccessChime, preloadNativeSuccessChime } from './nativeSuccessChime';
-import { playWebSuccessChime, QR_SUCCESS_AUDIO_HTML } from './qrSuccessSound';
+import { playWebScanSignal, QR_SUCCESS_AUDIO_HTML } from './qrSuccessSound';
 
 const FACE_VERIFIED_REDIRECT_DELAY_MS = 1200;
 
@@ -126,8 +126,7 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
     if (Platform.OS === 'web') {
       if (chimeStartedRef.current) return;
       chimeStartedRef.current = true;
-      audioPlayedRef.current = true;
-      playWebSuccessChime();
+      audioPlayedRef.current = playWebScanSignal('scan');
       return;
     }
 
@@ -225,6 +224,13 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
     trackedPurpose: purpose,
     nowMs,
   });
+
+  const scanFailed = ['EXPIRED', 'FAILED', 'MISMATCH'].includes(runtimeState.stage);
+  useEffect(() => {
+    if (visible && !isVerified && Platform.OS === 'web' && (scanFailed || pollError)) {
+      playWebScanSignal('error');
+    }
+  }, [visible, isVerified, scanFailed, pollError]);
 
   // Kiểm tra trạng thái AUTHENTICATE (FACE_VERIFICATION) trực tiếp từ dữ liệu BE
   useEffect(() => {
@@ -388,7 +394,7 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
 
           {isVerified ? (
             <View style={styles.phaseContainer}>
-              <Text style={[styles.phaseTitle, { color: '#34D399' }]}>
+              <Text accessibilityRole="alert" style={[styles.phaseTitle, { color: '#34D399' }]}>
                 Máy chủ đã xác thực khuôn mặt!
               </Text>
               <Text style={styles.phaseSubtitle}>
@@ -431,7 +437,7 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
             </View>
           ) : (
             <View style={styles.phaseContainer}>
-              <Text style={styles.phaseTitle}>
+              <Text accessibilityRole={scanFailed ? 'alert' : undefined} style={styles.phaseTitle}>
                 {runtimeState.title || 'Đang chờ Robot xác thực khuôn mặt'}
               </Text>
               <Text style={styles.phaseSubtitle}>
@@ -490,7 +496,7 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
               {!!pollError && (
                 <View style={styles.networkErrorBox}>
                   <WifiOff size={16} color="#FCA5A5" />
-                  <Text style={styles.networkErrorText}>
+                  <Text accessibilityRole="alert" style={styles.networkErrorText}>
                     {pollError}
                   </Text>
                 </View>

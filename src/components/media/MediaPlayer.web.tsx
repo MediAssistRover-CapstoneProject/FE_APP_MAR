@@ -24,6 +24,10 @@ export const MediaPlayer = forwardRef<MediaPlayerHandle, MediaPlayerProps>(funct
     const video = videoRef.current;
     const audio = audioRef.current;
     if (!video) return;
+    if (!window.isSecureContext || typeof RTCPeerConnection !== 'function') {
+      listener.current({ type: 'status', status: 'ERROR', error: 'Trình duyệt chưa hỗ trợ cuộc gọi trực tiếp. Hãy mở trang HTTPS trong Safari hoặc Chrome.' });
+      return;
+    }
     const leave = () => {
       disposed = true;
       room.current?.close();

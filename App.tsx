@@ -6,6 +6,7 @@ import { Platform, StyleSheet, Text, View, useWindowDimensions } from 'react-nat
 import { RootNavigator } from './src/navigation/RootNavigator';
 import { Colors } from './src/constants/theme';
 import { AppAlertHost } from './src/components/common/AppAlert';
+import { installStaffAudio } from './src/utils/staffAudio';
 
 function formatClockNow(): string {
   const now = new Date();
@@ -25,7 +26,7 @@ function WebPhoneFrame({ children }: { children: React.ReactNode }) {
     return () => clearInterval(timer);
   }, []);
 
-  if (Platform.OS !== 'web' || width < 520) {
+  if (!showDesktopFrame(width)) {
     return <>{children}</>;
   }
 
@@ -62,9 +63,17 @@ function WebPhoneFrame({ children }: { children: React.ReactNode }) {
   );
 }
 
+function showDesktopFrame(width: number) {
+  return Platform.OS === 'web' && width >= 520 && typeof window !== 'undefined' &&
+    !window.matchMedia?.('(pointer: coarse)').matches;
+}
+
 export default function App() {
+  useEffect(() => {
+    if (Platform.OS === 'web') return installStaffAudio();
+  }, []);
   const { width, height } = useWindowDimensions();
-  const isWebDesktopFrame = Platform.OS === 'web' && width >= 520;
+  const isWebDesktopFrame = showDesktopFrame(width);
   const frameHeight = Math.min(844, Math.max(460, Math.round(height - 44)));
 
   return (

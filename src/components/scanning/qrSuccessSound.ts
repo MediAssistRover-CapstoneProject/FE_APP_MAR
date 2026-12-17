@@ -1,3 +1,5 @@
+import { playStaffTone, vibrateWeb } from '../../utils/staffAudio';
+
 const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -150,38 +152,9 @@ export const QR_SUCCESS_AUDIO_HTML = `<!doctype html>
 </body>
 </html>`;
 
-/** Phát âm thanh "ting" trực tiếp trên trình duyệt Web (Expo Web). */
-export function playWebSuccessChime(): void {
-  try {
-    const AudioCtor = (globalThis as any)?.Audio;
-    if (typeof AudioCtor === 'function') {
-      const audio = new AudioCtor(CHIME_WAV_DATA_URI);
-      const res = audio.play?.();
-      if (res && typeof res.catch === 'function') {
-        res.catch(() => {});
-      }
-      return;
-    }
-    const Ctx = (globalThis as any)?.AudioContext || (globalThis as any)?.webkitAudioContext;
-    if (typeof Ctx === 'function') {
-      const ctx = new Ctx();
-      const now = ctx.currentTime;
-      [880, 1318.5].forEach((freq, idx) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        const start = idx * 0.095;
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(freq, now + start);
-        gain.gain.setValueAtTime(0.0001, now + start);
-        gain.gain.exponentialRampToValueAtTime(0.3, now + start + 0.006);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + start + 0.28);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(now + start);
-        osc.stop(now + start + 0.3);
-      });
-    }
-  } catch {
-    // Bỏ qua nếu môi trường chặn audio API
-  }
+/** Reuse the context unlocked by the user's tap. Never queue a stale scan result. */
+export function playWebScanSignal(kind: 'scan' | 'error'): boolean {
+  if (typeof document !== 'undefined' && document.hidden) return false;
+  vibrateWeb(kind === 'scan' ? [70, 60, 110] : 150);
+  return playStaffTone(kind);
 }

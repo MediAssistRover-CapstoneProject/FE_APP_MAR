@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
 
-function loadTs(relPath) {
+function loadTs(relPath, modules = {}) {
   const fullPath = path.resolve(__dirname, '..', relPath);
   const src = fs.readFileSync(fullPath, 'utf8');
   const js = ts.transpileModule(src, {
@@ -13,6 +13,7 @@ function loadTs(relPath) {
   }).outputText;
   const mod = { exports: {} };
   const safeRequire = (specifier) => {
+    if (Object.hasOwn(modules, specifier)) return modules[specifier];
     if (specifier === '../../api/userMessage') {
       return { userMessage: (_value, fallback) => fallback };
     }
@@ -23,12 +24,17 @@ function loadTs(relPath) {
 }
 
 const { isAuthStepCompleted } = loadTs('src/screens/main/deliveryHandoff.ts');
+const signals = [];
+const staffAudio = {
+  vibrateWeb: pattern => { signals.push(pattern); return false; },
+  playStaffTone: tone => { signals.push(tone); return tone === 'scan'; },
+};
 const {
   buildSuccessChimeWavBase64,
   getSuccessChimeDataUri,
   QR_SUCCESS_AUDIO_HTML,
-  playWebSuccessChime,
-} = loadTs('src/components/scanning/qrSuccessSound.ts');
+  playWebScanSignal,
+} = loadTs('src/components/scanning/qrSuccessSound.ts', { '../../utils/staffAudio': staffAudio });
 
 test('isAuthStepCompleted detects verified AUTH_SENDER & AUTH_RECEIVER and fails closed on cancel/interrupt', () => {
   const stepId = 'step-auth-1';
@@ -146,24 +152,12 @@ test('buildSuccessChimeWavBase64 generates valid PCM RIFF/WAVE binary and WebVie
   assert.equal(ok, true);
   assert.equal(audioPlayCalls, 1);
   assert.equal(fakeAudioEl.currentTime, 0);
+});
 
-  // Test fallback playWebSuccessChime với Audio mock
-  let webPlays = 0;
-  globalThis.Audio = function MockAudio(uri) {
-    assert.ok(uri.startsWith('data:audio/wav;base64,'));
-    return {
-      play: () => {
-        webPlays += 1;
-        return Promise.resolve();
-      },
-    };
-  };
-  try {
-    playWebSuccessChime();
-    assert.equal(webPlays, 1);
-  } finally {
-    delete globalThis.Audio;
-  }
+test('web scan uses the shared audio context even without vibration and reports blocked playback', () => {
+  assert.equal(playWebScanSignal('scan'), true);
+  assert.equal(playWebScanSignal('error'), false);
+  assert.deepEqual(signals, [[70, 60, 110], 'scan', 150, 'error']);
 });
 
 test('QRScannerModal and MissionScreen wire green tick, chime sound, and redirect to pickup/delivery confirm & close servo', () => {
@@ -185,6 +179,12 @@ test('QRScannerModal and MissionScreen wire green tick, chime sound, and redirec
   assert.match(modalSrc, /Quét QR nhận hàng thành công!/);
   assert.match(modalSrc, /Quét QR giao hàng thành công!/);
   assert.match(modalSrc, /QR_VERIFIED_REDIRECT_DELAY_MS/);
+  assert.match(modalSrc, /<QrCamera onScan=\{handleCameraScan\}/);
+  assert.match(modalSrc, /await onVerify\(data\)/);
+  assert.match(modalSrc, /playWebScanSignal\('error'\)/);
+  assert.match(missionSrc, /watching && faceStage === 'VERIFIED'/);
+  assert.match(missionSrc, /watching && faceError/);
+  assert.match(missionSrc, /faceRuntimeState.expectedAccountId === user.accountId.toLowerCase\(\)/);
 
   // MissionScreen chuyển hướng/cuộn đúng chỗ nút xác nhận lấy/bỏ hàng & đóng servo
   assert.match(missionSrc, /onQrVerified=\{.*?handleQrVerifiedRedirect/);

@@ -13,6 +13,7 @@ import { Phone, PhoneOff, MapPin, Siren } from 'lucide-react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Colors } from '../../constants/theme';
 import { alertApi } from '../../api/modules/alert.api';
+import { IncomingSoundControl } from '../common/StaffWebSignals';
 import {
   SOS_CALL_RING_INTERVAL_MS,
   stopSosAlertSignal,
@@ -27,6 +28,7 @@ interface SOSCallModalProps {
   timestamp?: string;
   onAccept: () => void;
   onDecline: () => void;
+  onDismiss?: () => void;
 }
 
 export const SOSCallModal: React.FC<SOSCallModalProps> = ({
@@ -37,8 +39,18 @@ export const SOSCallModal: React.FC<SOSCallModalProps> = ({
   timestamp,
   onAccept,
   onDecline,
+  onDismiss,
 }) => {
   const [isAccepting, setIsAccepting] = React.useState(false);
+  const actionStarted = useRef(false);
+  const ringTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const startAction = () => {
+    if (!visible || actionStarted.current) return false;
+    actionStarted.current = true;
+    if (ringTimer.current !== null) clearInterval(ringTimer.current);
+    ringTimer.current = null;
+    return true;
+  };
   // Pulse animation cho vòng chuông SOS
   const pulseAnim1 = useRef(new Animated.Value(1)).current;
   const pulseAnim2 = useRef(new Animated.Value(1)).current;
@@ -68,19 +80,28 @@ export const SOSCallModal: React.FC<SOSCallModalProps> = ({
   }, [visible]);
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible) {
+      actionStarted.current = false;
+      return;
+    }
+    if (actionStarted.current) return;
     void triggerSosAlertSignal('emergency');
-    const ringTimer = setInterval(() => {
-      void triggerSosAlertSignal('emergency');
+    ringTimer.current = setInterval(() => {
+      if (!actionStarted.current) void triggerSosAlertSignal('emergency');
     }, SOS_CALL_RING_INTERVAL_MS);
     return () => {
-      clearInterval(ringTimer);
+      if (ringTimer.current !== null) clearInterval(ringTimer.current);
+      ringTimer.current = null;
       stopSosAlertSignal();
     };
   }, [visible]);
 
   return (
-    <Modal visible={visible} animationType="fade" transparent={false} onRequestClose={() => { if (!isAccepting) onDecline(); }}>
+    <Modal visible={visible} animationType="fade" transparent={false} onRequestClose={() => {
+      if (!startAction()) return;
+      stopSosAlertSignal();
+      (onDismiss ?? onDecline)();
+    }}>
       <SafeAreaView style={styles.container}>
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.body}>
         {/* Vòng tròn hiệu ứng sóng âm SOS */}
@@ -109,6 +130,7 @@ export const SOSCallModal: React.FC<SOSCallModalProps> = ({
           <Text style={styles.robotIdText}>{robotName} · {timestamp || 'Vừa xong'}</Text>
         </View>
 
+        <IncomingSoundControl />
         {/* Thẻ vị trí */}
         <View style={styles.locationCard}>
           <View style={styles.locationHeaderRow}>
@@ -128,6 +150,7 @@ export const SOSCallModal: React.FC<SOSCallModalProps> = ({
               accessibilityRole="button"
               style={styles.declineBtn}
               onPress={() => {
+                if (!startAction()) return;
                 stopSosAlertSignal();
                 onDecline();
               }}
@@ -142,6 +165,7 @@ export const SOSCallModal: React.FC<SOSCallModalProps> = ({
               accessibilityRole="button"
               style={styles.acceptBtn}
               onPress={async () => {
+                if (!startAction()) return;
                 stopSosAlertSignal();
                 if (alertId) {
                   setIsAccepting(true);

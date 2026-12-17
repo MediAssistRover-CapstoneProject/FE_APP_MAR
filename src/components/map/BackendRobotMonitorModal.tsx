@@ -33,6 +33,7 @@ import {
   ZoneDto,
 } from '../../api/types';
 import { userMessage } from '../../api/userMessage';
+import { playStaffTone } from '../../utils/staffAudio';
 import { formatJobStatusVi } from '../../screens/main/deliveryQueueHelper';
 import { robotApi } from '../../api/modules/robot.api';
 import { MapPlanPoint, MapRobotPose } from './BackendHospitalMap';
@@ -108,6 +109,9 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
   const web = Platform.OS === 'web';
   const wantsLive = visible && (!web || cameraTab === 'webrtc');
   const [callStatus, setCallStatus] = useState<CallStatus>('INIT');
+  useEffect(() => {
+    if (web && wantsLive && callStatus === 'ERROR') playStaffTone('error');
+  }, [web, wantsLive, callStatus]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [keyReload, setKeyReload] = useState(0);
   const [polledBattery, setPolledBattery] = useState<RobotBatteryResponse | null>(null);

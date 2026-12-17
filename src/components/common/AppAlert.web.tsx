@@ -3,6 +3,7 @@ import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-nati
 import type { Alert as NativeAlert, AlertButton, AlertOptions } from 'react-native';
 import { create } from 'zustand';
 import { Colors } from '../../constants/theme';
+import { playStaffTone, vibrateWeb } from '../../utils/staffAudio';
 
 type AlertRequest = {
   id: number;
@@ -30,6 +31,13 @@ export const Alert: Pick<typeof NativeAlert, 'alert'> = {
 
 export function AppAlertHost() {
   const alert = useAlerts((state) => state.queue[0]);
+  React.useEffect(() => {
+    // Skip confirmations, success messages and informational dialogs.
+    if (alert && /^(lỗi|không thể|không có quyền|chưa kết nối|chưa xác nhận từ chối|thất bại|mất kết nối|hết thời gian|phiên đã hết)/i.test(alert.title.trim())) {
+      playStaffTone('error');
+      vibrateWeb([60, 60, 60]);
+    }
+  }, [alert]);
   if (!alert) return null;
 
   const close = (callback?: () => void) => {

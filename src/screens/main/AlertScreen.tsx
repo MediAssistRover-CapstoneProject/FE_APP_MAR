@@ -53,8 +53,9 @@ import { useDeliverySosAlerts } from './useDeliverySosAlerts';
 import { useRestrictedIntrusions } from './useRestrictedIntrusions';
 import { deliveryApi, type DeliveryResponse } from '../../api/modules/delivery.api';
 import { dispatchApi } from '../../api/modules/dispatch.api';
-import { mediaSessionApi, MediaSessionMode } from '../../api/modules/mediaSession.api';
+import { mediaSessionApi, MediaSessionMode, type MediaSessionResponse } from '../../api/modules/mediaSession.api';
 import { waitForWebAssistCredentials } from './webAssistCredentials';
+import { declineWebSos, isWebSosRinging, matchesWebSosResponder } from './webSosDecline';
 import { getAlertPollingPlan } from '../../api/pollingPolicy';
 import { apiClient } from '../../api/client';
 import { userMessage } from '../../api/userMessage';
@@ -67,6 +68,7 @@ import { useStaffProfileStore } from '../../store/useStaffProfileStore';
 import { useSosDutyStore } from '../../store/useSosDutyStore';
 import { useDeliveryNotificationStore } from '../../store/useDeliveryNotificationStore';
 import { useNotificationBellStore } from '../../store/useNotificationBellStore';
+import { clearWebAlertState, showWebNotice, useWebAlertStore } from '../../store/useWebAlertStore';
 import { useSosContextStore } from '../../store/useSosContextStore';
 import {
   alertRecipientsIncludesAccount,
@@ -84,7 +86,6 @@ import {
   saveSosAlertSignaledKeys,
 } from './deliveryNotificationStorage';
 import {
-  armSosAlertWebAudio,
   collectSosAlertSignalCandidates,
   evaluateSosAlertSignal,
   MAX_SOS_ALERT_SIGNALED_KEYS,
@@ -92,6 +93,7 @@ import {
   stopSosAlertSignal,
   triggerSosAlertSignal,
   type SosAlertSignalSeverity,
+  type SosAlertSignalCandidate,
 } from './sosAlertSignal';
 import {
   isPastCalendarDay,
@@ -492,11 +494,13 @@ export const AlertScreen: React.FC = () => {
   const isSosDuty = sosDutyAccess.isSosDuty;
   const webAssistRef = useRef<AbortController | null>(null);
   const [waitingForRobotStop, setWaitingForRobotStop] = useState(false);
+  const [answeringWebCall, setAnsweringWebCall] = useState(false);
   const cancelWebAssist = useCallback(() => {
     if (!webAssistRef.current) return;
     webAssistRef.current.abort();
     webAssistRef.current = null;
     setWaitingForRobotStop(false);
+    setAnsweringWebCall(false);
     setInFlightAlertId(null);
   }, [setInFlightAlertId]);
 
@@ -970,8 +974,46 @@ export const AlertScreen: React.FC = () => {
     }
   };
 
+  const handleDeclineSosCall = async () => {
+    setShowSOSCall(false);
+    if (Platform.OS !== 'web') return;
+    const session = incomingWebSession;
+    const accountId = currentUser?.accountId;
+    if (!session?.incidentId || !selectedAlert || !accountId || inFlightAlertIdRef.current) return;
+
+    const request = new AbortController();
+    webAssistRef.current = request;
+    setInFlightAlertId(selectedAlert.alertId);
+    const isCurrent = () => !request.signal.aborted && webAssistRef.current === request &&
+      !!useAuthStore.getState().token && useAuthStore.getState().user?.accountId === accountId &&
+      apiClient.getBaseUrl() === currentServerUrl && appStateRef.current === 'active';
+    try {
+      const declined = await declineWebSos({
+        session, alert: selectedAlert, accountId, isCurrent,
+        getIncident: id => incidentApi.getIncidentDetail(id),
+        getSession: id => mediaSessionApi.getSession(id),
+        declineSession: id => mediaSessionApi.declineSession(id),
+      });
+      if (declined && isCurrent()) {
+        Alert.alert('Đã từ chối cuộc gọi', 'Sự cố vẫn cần được xử lý trong mục Khẩn cấp.');
+      }
+    } catch (error) {
+      if (!isCurrent()) return;
+      const status = (error as { status?: number })?.status;
+      const message = status === 409 || status === 422
+        ? 'Cuộc gọi đã thay đổi hoặc hết thời gian chờ. Hãy kiểm tra lại mục Khẩn cấp.'
+        : userMessage(error, 'Chưa thể xác nhận từ chối cuộc gọi. Hãy kiểm tra lại mục Khẩn cấp.');
+      Alert.alert('Chưa xác nhận từ chối', message);
+    } finally {
+      if (webAssistRef.current === request) {
+        webAssistRef.current = null;
+        setInFlightAlertId(null);
+      }
+    }
+  };
+
   // Tiếp nhận SOS bấm nút: Mở phiên ASSIST, lấy LiveKit join token và hiển thị đàm thoại 2 chiều
-  const handleAcceptSosCall = async (alertItem: AlertResponse) => {
+  const handleAcceptSosCall = async (alertItem: AlertResponse, incoming?: MediaSessionResponse) => {
     if (isBatteryAlert(alertItem) || inFlightAlertIdRef.current) return;
     const webAssist = Platform.OS === 'web' ? new AbortController() : null;
     const accountId = currentUser?.accountId ?? '';
@@ -982,6 +1024,7 @@ export const AlertScreen: React.FC = () => {
     );
     if (isStale()) return;
     webAssistRef.current = webAssist;
+    if (webAssist) setAnsweringWebCall(true);
     setInFlightAlertId(alertItem.alertId);
     setShowFallDetail(false);
     setShowSOSCall(false);
@@ -998,7 +1041,21 @@ export const AlertScreen: React.FC = () => {
         : undefined;
 
       // Nếu chưa có targetRobotId hoặc cần kiểm tra trạng thái incident mới nhất, gọi API incident detail
-      if (incidentId && (!targetRobotId || !currentIncident)) {
+      let checkedRing: MediaSessionResponse | undefined;
+      if (webAssist && incoming) {
+        if (!incidentId || incidentId !== incoming.incidentId) throw new Error('Cuộc gọi đã thay đổi.');
+        const [freshIncident, freshSession] = await Promise.all([
+          incidentApi.getIncidentDetail(incidentId), mediaSessionApi.getSession(incoming.sessionId),
+        ]);
+        if (isStale()) return;
+        if (!isWebSosRinging(freshSession, incoming) ||
+            !matchesWebSosResponder(freshSession, alertItem, freshIncident, accountId)) {
+          throw new Error('Cuộc gọi không còn chờ bạn nhận. Hãy kiểm tra mục Khẩn cấp.');
+        }
+        currentIncident = freshIncident;
+        targetRobotId = freshSession.robotId;
+        checkedRing = freshSession;
+      } else if (incidentId && (!targetRobotId || !currentIncident)) {
         try {
           currentIncident = await incidentApi.getIncidentDetail(incidentId);
           if (currentIncident?.robotId) {
@@ -1014,6 +1071,7 @@ export const AlertScreen: React.FC = () => {
       const kind = classifyEmergencyAlertKind(alertItem, currentIncident);
       if (kind === 'AUTO_FALL' || kind === 'AUTO_GESTURE_SOS') {
         webAssistRef.current = null;
+        if (webAssist) setAnsweringWebCall(false);
         setInFlightAlertId(null);
         await openViewOnlyCameraForAlert(alertItem);
         return;
@@ -1056,7 +1114,7 @@ export const AlertScreen: React.FC = () => {
       }
 
       // Tìm phiên ASSIST khớp cả robotId và incidentId
-      const sessions = await mediaSessionApi.getSessions().catch(error => {
+      const sessions = checkedRing ? [checkedRing] : await mediaSessionApi.getSessions().catch(error => {
         if (webAssist) throw error;
         return [];
       });
@@ -1090,6 +1148,7 @@ export const AlertScreen: React.FC = () => {
           }
         }
       } else {
+        if (incoming) throw new Error('Cuộc gọi đã thay đổi. Hãy kiểm tra mục Khẩn cấp.');
         // Chưa có phiên -> Tạo phiên mới với mode 'ASSIST'
         try {
           targetSession = await mediaSessionApi.createSession({
@@ -1199,6 +1258,7 @@ export const AlertScreen: React.FC = () => {
     } finally {
       if (!webAssist || webAssistRef.current === webAssist) {
         webAssistRef.current = null;
+        if (webAssist) setAnsweringWebCall(false);
         setWaitingForRobotStop(false);
         setInFlightAlertId(null);
         fetchAlerts();
@@ -1677,6 +1737,8 @@ export const AlertScreen: React.FC = () => {
 
   const promptedAlertIdsRef = useRef<Set<string>>(new Set());
   const promptedSessionIdsRef = useRef<Set<string>>(new Set());
+  const [webRings, setWebRings] = useState<{ scope: string; sessions: MediaSessionResponse[] } | null>(null);
+  const [incomingWebSession, setIncomingWebSession] = useState<MediaSessionResponse | null>(null);
   const prevAccountScopeRef = useRef<string | undefined>(currentAccountKey);
 
   useEffect(() => {
@@ -1714,14 +1776,16 @@ export const AlertScreen: React.FC = () => {
 
   const fetchMediaSessions = useCallback(async (forAccountId?: string) => {
     try {
+      const requestedServer = apiClient.getBaseUrl();
       const sessions = await mediaSessionApi.getSessions();
       if (forAccountId && userAccountIdRef.current !== forAccountId) return;
       const srv = apiClient.getBaseUrl();
+      if (srv !== requestedServer) return;
       const acct = forAccountId ?? userAccountIdRef.current;
 
       // Phục hồi ngữ cảnh phiên đã kết thúc thực sự trên BE cho SOS bấm nút (ASSIST) hoặc cảnh báo AI (MONITOR)
       for (const s of sessions || []) {
-        if (s.state === 'ENDED' && s.incidentId && !isNonVoluntaryEndReason(s.endReason)) {
+        if (s.state === 'ENDED' && s.incidentId && (Platform.OS !== 'web' || s.endReason !== 'STAFF_DECLINED') && !isNonVoluntaryEndReason(s.endReason)) {
           const inc = liveIncidentsRef.current.find((i) => i.incidentId === s.incidentId);
           const matchedAlert = liveAlertsRef.current.find(
             (a) => a.incidentId === s.incidentId && !isBatteryAlert(a)
@@ -1759,6 +1823,13 @@ export const AlertScreen: React.FC = () => {
         }
       }
 
+      if (Platform.OS === 'web') {
+        useWebAlertStore.setState({ sessionsUnavailable: !Array.isArray(sessions) });
+        if (Array.isArray(sessions)) {
+          setWebRings({ scope: deliveryScopeKey, sessions: sessions.filter(s => isWebSosRinging(s)) });
+        }
+        return;
+      }
       const match = findMatchingRingingAssistAlert({
         sessions: sessions || [],
         alerts: liveAlertsRef.current,
@@ -1789,9 +1860,11 @@ export const AlertScreen: React.FC = () => {
         }
       }
     } catch {
-      // ignore
+      if (Platform.OS === 'web' && userAccountIdRef.current === forAccountId) {
+        useWebAlertStore.setState({ sessionsUnavailable: true });
+      }
     }
-  }, [getRobotIdFromAlert, recordCompletedCall, refreshSingleIncident]);
+  }, [getRobotIdFromAlert, recordCompletedCall, refreshSingleIncident, deliveryScopeKey]);
 
   const alertPollingPlan = getAlertPollingPlan({ isFocused, appState });
   const zoneShift = signedIn ? activeRestrictedAlertShift(currentUser, staffMe, rooms) : undefined;
@@ -1874,6 +1947,7 @@ export const AlertScreen: React.FC = () => {
           syncDeliveryNotifications().catch(() => []),
         ]);
         if (accountAtStart && userAccountIdRef.current !== accountAtStart) return;
+        if (Platform.OS === 'web') useWebAlertStore.setState({ alertsUnavailable: !lastAlertsFetchOkRef.current });
         if (lastAlertsFetchOkRef.current && deliveryScopeKey) {
           setSosAlertsLoadedScope(deliveryScopeKey);
         }
@@ -1897,6 +1971,7 @@ export const AlertScreen: React.FC = () => {
         setLiveAlerts(mergedAlerts);
 
         // Chỉ lấy thêm incidents khi thực sự có alert OPEN chưa có incident trong cache
+        if (Platform.OS === 'web') useWebAlertStore.setState({ alertsUnavailable: false });
         const hasMissingIncident = openAlerts.some(
           (a) =>
             a.incidentId && !isBatteryAlert(a) &&
@@ -1914,12 +1989,15 @@ export const AlertScreen: React.FC = () => {
           (a) => !isDeliveryNotificationAlert(a) && !isDeliverySosArrival(a) && !isBatteryAlert(a)
         );
         const now = Date.now();
-        if (hasActiveEmergencyOpen || now - lastIdleMediaSessionPollAtRef.current >= 18_000) {
+        if (hasActiveEmergencyOpen || showSOSCallRef.current || now - lastIdleMediaSessionPollAtRef.current >= 18_000) {
           lastIdleMediaSessionPollAtRef.current = now;
           await fetchMediaSessions(accountAtStart);
         }
       }
     } catch (err) {
+        if (Platform.OS === 'web' && userAccountIdRef.current === accountAtStart) {
+          useWebAlertStore.setState({ alertsUnavailable: true });
+        }
         console.warn('Alert refresh failed.');
     } finally {
       isPollingRef.current = false;
@@ -1970,11 +2048,87 @@ export const AlertScreen: React.FC = () => {
     setActiveCall(null);
   }, [isSosDuty]);
 
+  // Polling normally closes ended sessions. Bound ringing even if the network drops.
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !showSOSCall || !incomingWebSession) return;
+    let disposed = false;
+    const started = Date.now();
+    const close = () => {
+      if (!disposed) setShowSOSCall(false);
+    };
+    let timer = setTimeout(close, 60_000);
+    void mediaSessionApi.getConfiguration().then(config => {
+      const seconds = config?.ringTimeoutSec;
+      if (disposed || !seconds || !Number.isFinite(seconds) || seconds <= 0) return;
+      const created = Date.parse(incomingWebSession.createdAt ?? '');
+      const deadline = (Number.isFinite(created) ? Math.min(started, created) : started) + seconds * 1000;
+      clearTimeout(timer);
+      timer = setTimeout(close, Math.max(0, deadline - Date.now()));
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
+  }, [showSOSCall, incomingWebSession]);
+
+  // Join independently arriving alerts, incidents and sessions. A medical alert can
+  // remain OPEN after a decline or timeout, so only a fresh RINGING session rings.
+  useEffect(() => {
+    if (Platform.OS !== 'web') return;
+    const accountId = currentUser?.accountId;
+    if (!isSosDuty || !signedIn || !accountId || webRings?.scope !== deliveryScopeKey) {
+      if (showSOSCall) setShowSOSCall(false);
+      return;
+    }
+    if (showSOSCall) {
+      const incident = liveIncidents.find(i => i.incidentId === incomingWebSession?.incidentId);
+      if (!incomingWebSession || !selectedAlert ||
+          !webRings.sessions.some(s => isWebSosRinging(s, incomingWebSession)) ||
+          (incident && !matchesWebSosResponder(incomingWebSession, selectedAlert, incident, accountId))) {
+        setShowSOSCall(false);
+      }
+      return;
+    }
+    if (appState !== 'active' || activeCall || falseAlarmTarget || completeTarget ||
+        showFallDetail || showSOSStream || inFlightAlertIdRef.current) return;
+    for (const session of webRings.sessions) {
+      if (!session.incidentId || promptedSessionIdsRef.current.has(session.sessionId) ||
+          !isWebSosRinging(session)) continue;
+      const id = session.incidentId;
+      const incident = liveIncidents.find(i => i.incidentId === id);
+      if (!incident) {
+        if (liveAlerts.some(a => a.incidentId === id) && !resolvingPopupAlertIdsRef.current.has(id) &&
+            Date.now() - (incidentLookupCooldownRef.current[id] || 0) >= 5000) {
+          incidentLookupCooldownRef.current[id] = Date.now();
+          resolvingPopupAlertIdsRef.current.add(id);
+          void refreshSingleIncident(id).finally(() => resolvingPopupAlertIdsRef.current.delete(id));
+        }
+        continue;
+      }
+      const alert = liveAlerts.find(a => a.incidentId === id && matchesWebSosResponder(session, a, incident, accountId));
+      if (!alert) continue;
+      promptedSessionIdsRef.current.add(session.sessionId);
+      promptedAlertIdsRef.current.add(alert.alertId);
+      showSOSCallOpeningRef.current = true;
+      setIncomingWebSession(session);
+      setSelectedAlert(alert);
+      setShowSOSCall(true);
+      return;
+    }
+  }, [webRings, deliveryScopeKey, signedIn, isSosDuty, currentUser?.accountId, appState, liveAlerts,
+    liveIncidents, refreshSingleIncident, activeCall, falseAlarmTarget, completeTarget, showFallDetail,
+    showSOSStream, showSOSCall, selectedAlert, incomingWebSession, inFlightAlertId]);
+
   // Tự động mở màn hình cảnh báo nếu có sự cố SOS, Té ngã hoặc SOS tự động mới phát sinh (CHỈ khi trực SOS)
   useEffect(() => {
     if (!isSosDuty) return;
+    if (Platform.OS === 'web' && showSOSCallOpeningRef.current) return;
     const candidate = pickNextUrgentAlertToPrompt({
-      alerts: liveAlerts,
+      alerts: Platform.OS !== 'web' ? liveAlerts : liveAlerts.filter(alert => {
+        const linked = liveIncidents.find(i => i.incidentId === alert.incidentId);
+        return classifyEmergencyAlertKind(alert, linked) !== 'BUTTON_SOS' ||
+          needsIncidentLookupForSosClassification(alert, linked);
+      }),
       incidents: liveIncidents,
       promptedAlertIds: promptedAlertIdsRef.current,
     });
@@ -2864,6 +3018,10 @@ export const AlertScreen: React.FC = () => {
   }, [bellCandidateIds, syncBellCandidates]);
 
   useEffect(() => {
+    if (Platform.OS === 'web') return clearWebAlertState;
+  }, [deliveryScopeKey, isSosDuty]);
+
+  useEffect(() => {
     sosSignaledKeysRef.current = new Set();
     sosSourceHydratedRef.current = { alerts: false, intrusions: false, handover: false };
     setSosSignalStorageLoadedScope('');
@@ -2875,7 +3033,6 @@ export const AlertScreen: React.FC = () => {
     }
 
     preloadSosAlertAudio();
-    armSosAlertWebAudio();
 
     let cancelled = false;
     void loadSosAlertSignaledKeys(deliveryScopeKey).then((keys) => {
@@ -2922,6 +3079,7 @@ export const AlertScreen: React.FC = () => {
     const activeKeysNow = new Set<string>();
     let anyKeysChanged = false;
     let highestSeverity: SosAlertSignalSeverity | null = null;
+    const arrivals: SosAlertSignalCandidate[] = [];
     const nowTimestamp = Date.now();
 
     const runSource = (
@@ -2948,6 +3106,7 @@ export const AlertScreen: React.FC = () => {
       }
 
       if (evalResult.shouldSignal && evalResult.highestSeverity) {
+        arrivals.push(...evalResult.newlyArrived);
         if (highestSeverity !== 'emergency') {
           highestSeverity = evalResult.highestSeverity;
         }
@@ -3008,6 +3167,30 @@ export const AlertScreen: React.FC = () => {
     }
 
     const isSosModalOpening = showSOSCall || showSOSCallOpeningRef.current;
+    if (Platform.OS === 'web') {
+      const current = useWebAlertStore.getState().notice;
+      if (current?.key && !activeKeysNow.has(current.key)) useWebAlertStore.setState({ notice: null });
+      const arrival = arrivals.find(item => item.severity === highestSeverity);
+      if (arrival) {
+        const alert = arrival.key.startsWith('sos:')
+          ? displayAlerts.find(item => item.alertId === arrival.alertId) : undefined;
+        const target = alert && (!isBatteryAlert(alert) && alert.incidentId
+          ? `incident:${alert.incidentId}` : `alert:${alert.alertId}`);
+        showWebNotice({
+          kind: arrival.severity, key: arrival.key,
+          open: () => {
+            if (target) {
+              pendingAlertScrollKey.current = target;
+              setExpandedEmergencyKey(target);
+              setSosSubView('emergency');
+            } else {
+              setSosFeedFilter('all');
+              setSosSubView('fb_feed');
+            }
+          },
+        });
+      }
+    }
     if (highestSeverity && !isSosModalOpening) {
       void triggerSosAlertSignal(highestSeverity, { suppressAudio: Boolean(activeCall) });
     }
@@ -3040,7 +3223,7 @@ export const AlertScreen: React.FC = () => {
       pendingAlertScrollKey.current = null;
     }, 120);
     return () => clearTimeout(timer);
-  }, [isSosDuty, sosSubView]);
+  }, [isSosDuty, sosSubView, expandedEmergencyKey, isFocused]);
 
   const refreshNormalDeliveryFeed = useCallback(async () => {
     setIsManualRefreshingDelivery(true);
@@ -4024,13 +4207,13 @@ export const AlertScreen: React.FC = () => {
       </ScrollView>
       )}
 
-      {waitingForRobotStop && (
+      {(answeringWebCall || waitingForRobotStop) && !activeCall && (
         <Modal transparent visible onRequestClose={cancelWebAssist}>
           <View style={styles.falseAlarmBackdrop}>
             <View style={styles.sosNoticeBanner}>
               <ActivityIndicator size="small" color="#92400E" />
               <Text style={[styles.sosNoticeText, { fontSize: 14, lineHeight: 20 }]}>
-                Đang chờ robot dừng để kết nối đàm thoại…
+                {waitingForRobotStop ? 'Đang chờ robot dừng để kết nối đàm thoại…' : 'Đang kết nối với robot…'}
               </Text>
               <TouchableOpacity accessibilityRole="button" onPress={cancelWebAssist} style={{ padding: 10 }}>
                 <Text style={styles.emptyRefreshText}>Dừng chờ</Text>
@@ -4040,7 +4223,7 @@ export const AlertScreen: React.FC = () => {
         </Modal>
       )}
       <SOSCallModal
-        key={`sos-call-${modalEpoch}`}
+        key={`sos-call-${modalEpoch}-${incomingWebSession?.sessionId ?? ''}`}
         visible={
           activeCall === null &&
           falseAlarmTarget === null &&
@@ -4069,14 +4252,13 @@ export const AlertScreen: React.FC = () => {
               if (isCameraViewOnlyEmergency(targetAlert, getLinkedIncidentForAlert(targetAlert))) {
                 void openViewOnlyCameraForAlert(targetAlert);
               } else {
-                void handleAcceptSosCall(targetAlert);
+                void handleAcceptSosCall(targetAlert, incomingWebSession ?? undefined);
               }
             }, hadSosCallModal && Platform.OS !== 'web');
           }
         }}
-        onDecline={() => {
-          setShowSOSCall(false);
-        }}
+        onDecline={() => void handleDeclineSosCall()}
+        onDismiss={() => setShowSOSCall(false)}
       />
 
       <SOSStreamModal

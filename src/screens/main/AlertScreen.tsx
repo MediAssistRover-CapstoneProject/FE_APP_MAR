@@ -150,6 +150,7 @@ import {
   isSosButtonIncident,
   isTerminalIncidentStatus,
   needsIncidentLookupForSosClassification,
+  pickAutoFocusedSosIncident,
   reconcileMediaSessionEnd,
   SosCallSessionContext,
   submitSosCloseRetry,
@@ -1352,6 +1353,8 @@ export const AlertScreen: React.FC = () => {
           }
         } else {
           const actorAccountId = currentUser?.accountId;
+          const isAdminActor =
+            (currentUser?.role || '').toUpperCase().replace(/^ROLE_/, '') === 'ADMIN';
           const myInProgress = actorAccountId
             ? result.filter(
                 (inc) =>
@@ -1361,15 +1364,27 @@ export const AlertScreen: React.FC = () => {
                     inc.acknowledgedByAccountId === actorAccountId)
               )
             : [];
-          if (myInProgress.length === 1) {
-            const onlyInc = myInProgress[0];
+          const autoIncident =
+            myInProgress.length === 1
+              ? myInProgress[0]
+              : pickAutoFocusedSosIncident({
+                  incidents: result,
+                  actorAccountId,
+                  isAdmin: isAdminActor,
+                });
+          if (autoIncident) {
             setActiveSosIncident(
               {
-                incidentId: onlyInc.incidentId,
-                incidentType: onlyInc.incidentType,
-                status: onlyInc.status,
-                mapId: onlyInc.mapId,
-                confirmedAt: onlyInc.confirmedAt ? Date.parse(onlyInc.confirmedAt) || Date.now() : Date.now(),
+                incidentId: autoIncident.incidentId,
+                incidentType: autoIncident.incidentType,
+                alertKind: String(autoIncident.incidentType || '').toUpperCase().includes('FALL')
+                  ? 'AUTO_FALL'
+                  : 'BUTTON_SOS',
+                status: autoIncident.status,
+                mapId: autoIncident.mapId,
+                confirmedAt: autoIncident.confirmedAt
+                  ? Date.parse(autoIncident.confirmedAt) || undefined
+                  : undefined,
               },
               srv,
               acct
@@ -4394,7 +4409,8 @@ export const AlertScreen: React.FC = () => {
 
       {(() => {
         const activeCallIncident = activeCall?.incidentId
-          ? getLinkedIncidentForAlert(activeCall.alertItem)
+          ? liveIncidents.find((i) => i.incidentId === activeCall.incidentId) ||
+            getLinkedIncidentForAlert(activeCall.alertItem)
           : undefined;
         const activeCallPerm = activeCallIncident
           ? canActOnSosDecision(activeCallIncident, currentUser)

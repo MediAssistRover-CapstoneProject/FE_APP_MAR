@@ -49,6 +49,7 @@ import {
   JobResponse,
   JobEventResponse,
   ZoneDto,
+  IncidentResponse,
 } from '../../api/types';
 import { PatrolScheduleModal } from '../../components/patrol/PatrolScheduleModal';
 import {
@@ -71,8 +72,11 @@ import {
   SosRouteViewState,
 } from '../../components/map/sosResponseRoute';
 import {
+  buildIncidentLocationSyncSignature,
   buildSosScopeKey,
   buildSosUserScopeKey,
+  isTerminalIncidentStatus,
+  pickAutoFocusedSosIncident,
   selectSosMapIncidentApiPlan,
 } from './sosDecision';
 import {
@@ -302,6 +306,8 @@ export const MapScreen: React.FC = () => {
   const [sosRouteState, setSosRouteState] = useState<SosRouteViewState>({ kind: 'IDLE' });
   const [sosRouteReloadTick, setSosRouteReloadTick] = useState(0);
   const sosRequestGuardRef = useRef(new SosRouteRequestGuard());
+  const dismissedSosKeysRef = useRef<Set<string>>(new Set());
+  const lastIncidentLocationSigRef = useRef<string>('');
 
   const activeMapRef = useRef<MapResponse | null>(null);
   const availableMapsRef = useRef<MapResponse[]>([]);
@@ -835,6 +841,8 @@ export const MapScreen: React.FC = () => {
       if (!isStillValid()) return;
 
       if (liveIncident) {
+        const nextSig = buildIncidentLocationSyncSignature(liveIncident);
+        if (nextSig) lastIncidentLocationSigRef.current = nextSig;
         setActiveSosIncident(
           {
             incidentId: liveIncident.incidentId,
@@ -886,7 +894,11 @@ export const MapScreen: React.FC = () => {
       const response =
         apiPlan.action === 'FETCH_FALL_LOCATION_PREVIEW'
           ? await incidentApi.getIncidentLocation(incidentId)
-          : await incidentApi.getSosResponseRoute(incidentId);
+          : await incidentApi.getSosResponseRoute(incidentId).catch(async (routeErr) => {
+              const saved = await incidentApi.getSavedSosResponseRoute(incidentId).catch(() => null);
+              if (saved) return saved;
+              throw routeErr;
+            });
       if (!isStillValid()) return;
 
       const parsed = parseSosResponseRoute(incidentId, response);
@@ -1028,6 +1040,8 @@ export const MapScreen: React.FC = () => {
     if (lastAuthScopeRef.current !== nextScope) {
       lastAuthScopeRef.current = nextScope;
       sosRequestGuardRef.current.invalidate();
+      dismissedSosKeysRef.current.clear();
+      lastIncidentLocationSigRef.current = '';
       setFocusedSosIncidentId(null);
       setSosRouteState({ kind: 'IDLE' });
     }
@@ -1037,6 +1051,7 @@ export const MapScreen: React.FC = () => {
   useEffect(() => {
     if (sosRouteInvalidationCounter > 0 && focusedSosIncidentId) {
       sosRequestGuardRef.current.invalidate();
+      lastIncidentLocationSigRef.current = '';
       setFocusedSosIncidentId(null);
       setSosRouteState({ kind: 'IDLE' });
     }
@@ -1046,10 +1061,128 @@ export const MapScreen: React.FC = () => {
   useEffect(() => {
     const incId = route.params?.focusSosIncidentId;
     if (incId) {
+      const prefix = `${incId.trim().toLowerCase()}::`;
+      for (const k of Array.from(dismissedSosKeysRef.current)) {
+        if (k.startsWith(prefix)) {
+          dismissedSosKeysRef.current.delete(k);
+        }
+      }
+      lastIncidentLocationSigRef.current = '';
       setFocusedSosIncidentId(incId);
       setSosRouteReloadTick((t) => t + 1);
     }
   }, [route.params?.focusSosIncidentId, route.params?.sosRequestNonce]);
+
+  // Tự động đồng bộ sự cố nghi té ngã OPEN / SOS IN_PROGRESS khi mở Bản đồ và bắt cập nhật RGB-D muộn
+  useEffect(() => {
+    if (!isFocused || !authToken || !canViewRobotCamera) return;
+    let cancelled = false;
+    const isAdminActor = (currentUser?.role || '').toUpperCase().replace(/^ROLE_/, '') === 'ADMIN';
+
+    const syncSosIncidents = async () => {
+      try {
+        const [openFallsPage, recentIncidentsPage] = await Promise.all([
+          incidentApi.getOpenSuspectedFallIncidents(10).catch(() => null),
+          incidentApi.getIncidents({ page: 0, size: 20 }).catch(() => null),
+        ]);
+        if (cancelled) return;
+
+        const mergedMap = new Map<string, IncidentResponse>();
+        for (const inc of recentIncidentsPage?.content || []) {
+          if (inc?.incidentId) mergedMap.set(inc.incidentId, inc);
+        }
+        for (const inc of openFallsPage?.content || []) {
+          if (inc?.incidentId && !mergedMap.has(inc.incidentId)) {
+            mergedMap.set(inc.incidentId, inc);
+          }
+        }
+        const merged = Array.from(mergedMap.values());
+        const srv = apiClient.getBaseUrl();
+        const acct = accountKeyRef.current;
+
+        if (focusedSosIncidentId) {
+          const matched = mergedMap.get(focusedSosIncidentId);
+          if (matched) {
+            if (isTerminalIncidentStatus(matched.status)) {
+              clearActiveSosIncident(matched.incidentId, srv, acct);
+              lastIncidentLocationSigRef.current = '';
+              setFocusedSosIncidentId((cur) => (cur === matched.incidentId ? null : cur));
+              setSosRouteState({ kind: 'IDLE' });
+              return;
+            }
+            const nextSig = buildIncidentLocationSyncSignature(matched);
+            if (
+              lastIncidentLocationSigRef.current &&
+              lastIncidentLocationSigRef.current !== nextSig
+            ) {
+              lastIncidentLocationSigRef.current = nextSig;
+              setActiveSosIncident(
+                {
+                  incidentId: matched.incidentId,
+                  incidentType: matched.incidentType,
+                  status: matched.status,
+                  mapId: matched.mapId,
+                },
+                srv,
+                acct
+              );
+              setSosRouteReloadTick((t) => t + 1);
+            } else if (!lastIncidentLocationSigRef.current && nextSig) {
+              lastIncidentLocationSigRef.current = nextSig;
+            }
+          }
+          return;
+        }
+
+        const candidate = pickAutoFocusedSosIncident({
+          incidents: merged,
+          actorAccountId: currentUser?.accountId,
+          isAdmin: isAdminActor,
+          dismissedKeys: dismissedSosKeysRef.current,
+        });
+        if (candidate) {
+          lastIncidentLocationSigRef.current = buildIncidentLocationSyncSignature(candidate);
+          setActiveSosIncident(
+            {
+              incidentId: candidate.incidentId,
+              incidentType: candidate.incidentType,
+              alertKind: String(candidate.incidentType || '').toUpperCase().includes('FALL')
+                ? 'AUTO_FALL'
+                : 'BUTTON_SOS',
+              status: candidate.status,
+              mapId: candidate.mapId,
+              confirmedAt: candidate.confirmedAt
+                ? Date.parse(candidate.confirmedAt) || undefined
+                : undefined,
+            },
+            srv,
+            acct
+          );
+          setFocusedSosIncidentId(candidate.incidentId);
+        }
+      } catch {
+        // Bỏ qua nếu polling sự cố tạm gián đoạn
+      }
+    };
+
+    void syncSosIncidents();
+    const interval = setInterval(() => {
+      void syncSosIncidents();
+    }, 6000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [
+    isFocused,
+    authToken,
+    canViewRobotCamera,
+    currentUser?.accountId,
+    currentUser?.role,
+    focusedSosIncidentId,
+    setActiveSosIncident,
+    clearActiveSosIncident,
+  ]);
 
   // Khi Staff bấm trực tiếp tab Bản đồ sau khi đã xác nhận SOS/Té ngã ở AlertScreen,
   // tự đồng bộ sự cố đang xử lý của chính Staff đó và tải tuyến/ghim tương ứng.
@@ -1094,11 +1227,34 @@ export const MapScreen: React.FC = () => {
   const handleCloseSosRoute = useCallback(() => {
     sosRequestGuardRef.current.invalidate();
     if (focusedSosIncidentId) {
+      const idLower = focusedSosIncidentId.trim().toLowerCase();
+      const activeStatus = String(
+        activeSosIncident?.incidentId === focusedSosIncidentId ? activeSosIncident?.status || '' : ''
+      )
+        .trim()
+        .toUpperCase();
+      const isPreviewBanner =
+        sosRouteState.kind === 'AVAILABLE' && Boolean(sosRouteState.route.isPreviewOnly);
+      if (isPreviewBanner || (activeStatus && activeStatus !== 'IN_PROGRESS')) {
+        dismissedSosKeysRef.current.add(`${idLower}::OPEN`);
+        dismissedSosKeysRef.current.add(`${idLower}::ACKNOWLEDGED`);
+      } else {
+        dismissedSosKeysRef.current.add(`${idLower}::${activeStatus || 'IN_PROGRESS'}`);
+      }
       clearActiveSosIncident(focusedSosIncidentId, currentServerUrl, currentAccountKey);
     }
+    lastIncidentLocationSigRef.current = '';
     setFocusedSosIncidentId(null);
     setSosRouteState({ kind: 'IDLE' });
-  }, [focusedSosIncidentId, clearActiveSosIncident, currentServerUrl, currentAccountKey]);
+  }, [
+    focusedSosIncidentId,
+    activeSosIncident?.incidentId,
+    activeSosIncident?.status,
+    sosRouteState,
+    clearActiveSosIncident,
+    currentServerUrl,
+    currentAccountKey,
+  ]);
 
   const fetchDeliveryQueue = useCallback(async () => {
     setIsLoadingQueue(true);
@@ -1586,12 +1742,25 @@ export const MapScreen: React.FC = () => {
                     </Text>
                   ) : null}
                   {(sosRouteState.route.destinationBasis ||
+                    sosRouteState.route.patientLocation ||
+                    sosRouteState.route.estimatedPatientLocation ||
                     typeof sosRouteState.route.cameraRangeM === 'number' ||
+                    typeof sosRouteState.route.estimatedRangeM === 'number' ||
                     sosRouteState.route.destinationCapturedAt) && (
                     <Text style={styles.sosRouteMeta}>
-                      Cơ sở chọn đích: {formatDestinationBasisLabel(sosRouteState.route.destinationBasis)}
+                      Cơ sở chọn đích:{' '}
+                      {formatDestinationBasisLabel(
+                        !sosRouteState.route.patientLocation &&
+                          sosRouteState.route.estimatedPatientLocation &&
+                          String(sosRouteState.route.destinationBasis || '').toUpperCase() ===
+                            'ROBOT_VIEWPOINT'
+                          ? 'PATIENT_RGBD_ESTIMATE'
+                          : sosRouteState.route.destinationBasis
+                      )}
                       {typeof sosRouteState.route.cameraRangeM === 'number'
                         ? ` · Độ sâu: ${sosRouteState.route.cameraRangeM.toFixed(2)} m`
+                        : typeof sosRouteState.route.estimatedRangeM === 'number'
+                        ? ` · Độ sâu ước tính: ${sosRouteState.route.estimatedRangeM.toFixed(2)} m`
                         : ''}
                       {sosRouteState.route.destinationCapturedAt &&
                       !Number.isNaN(new Date(sosRouteState.route.destinationCapturedAt).getTime())
@@ -1603,6 +1772,18 @@ export const MapScreen: React.FC = () => {
                             second: '2-digit',
                           })}`
                         : ''}
+                    </Text>
+                  )}
+                  {(sosRouteState.route.patientLocation ||
+                    sosRouteState.route.estimatedPatientLocation) && (
+                    <Text style={styles.sosRouteMeta}>
+                      {sosRouteState.route.patientLocation
+                        ? `Vị trí người té (RGB-D): X ${sosRouteState.route.patientLocation.x.toFixed(2)} m · Y ${sosRouteState.route.patientLocation.y.toFixed(2)} m`
+                        : `Vị trí người té (ước tính${
+                            sosRouteState.route.estimateMethod
+                              ? ` · ${sosRouteState.route.estimateMethod}`
+                              : ''
+                          }): X ${sosRouteState.route.estimatedPatientLocation!.x.toFixed(2)} m · Y ${sosRouteState.route.estimatedPatientLocation!.y.toFixed(2)} m`}
                     </Text>
                   )}
                   {sosRouteState.route.robotApproach ? (
@@ -1665,13 +1846,29 @@ export const MapScreen: React.FC = () => {
                       : userMessage(sosRouteState.reason, 'Chưa thể tính tuyến đường từ dữ liệu hiện có.')}
                   </Text>
                   {sosRouteState.kind === 'UNAVAILABLE' && sosRouteState.fallbackLocations ? (
-                    <Text style={styles.sosRouteMeta}>
-                      Cơ sở vị trí:{' '}
-                      {formatDestinationBasisLabel(sosRouteState.fallbackLocations.destinationBasis)}
-                      {typeof sosRouteState.fallbackLocations.cameraRangeM === 'number'
-                        ? ` · Độ sâu: ${sosRouteState.fallbackLocations.cameraRangeM.toFixed(2)} m`
-                        : ''}
-                    </Text>
+                    <>
+                      <Text style={styles.sosRouteMeta}>
+                        Cơ sở vị trí:{' '}
+                        {formatDestinationBasisLabel(sosRouteState.fallbackLocations.destinationBasis)}
+                        {typeof sosRouteState.fallbackLocations.cameraRangeM === 'number'
+                          ? ` · Độ sâu: ${sosRouteState.fallbackLocations.cameraRangeM.toFixed(2)} m`
+                          : typeof sosRouteState.fallbackLocations.estimatedRangeM === 'number'
+                          ? ` · Độ sâu ước tính: ${sosRouteState.fallbackLocations.estimatedRangeM.toFixed(2)} m`
+                          : ''}
+                      </Text>
+                      {(sosRouteState.fallbackLocations.patientLocation ||
+                        sosRouteState.fallbackLocations.estimatedPatientLocation) && (
+                        <Text style={styles.sosRouteMeta}>
+                          {sosRouteState.fallbackLocations.patientLocation
+                            ? `Vị trí người té (RGB-D): X ${sosRouteState.fallbackLocations.patientLocation.x.toFixed(2)} m · Y ${sosRouteState.fallbackLocations.patientLocation.y.toFixed(2)} m`
+                            : `Vị trí người té (ước tính${
+                                sosRouteState.fallbackLocations.estimateMethod
+                                  ? ` · ${sosRouteState.fallbackLocations.estimateMethod}`
+                                  : ''
+                              }): X ${sosRouteState.fallbackLocations.estimatedPatientLocation!.x.toFixed(2)} m · Y ${sosRouteState.fallbackLocations.estimatedPatientLocation!.y.toFixed(2)} m`}
+                        </Text>
+                      )}
+                    </>
                   ) : null}
                   <Text style={styles.sosRouteSubHint}>
                     Bạn có thể tải lại khi có thông tin vị trí mới.

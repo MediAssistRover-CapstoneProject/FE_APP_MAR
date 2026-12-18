@@ -421,6 +421,7 @@ export interface SosResponseRouteResponse {
   destinationBasis?:
     | 'PATIENT_RGBD'
     | 'PATIENT_RGBD_NEARBY_WALKABLE'
+    | 'PATIENT_RGBD_ESTIMATE'
     | 'ROBOT_VIEWPOINT'
     | 'INCIDENT_POSITION'
     | string
@@ -430,6 +431,10 @@ export interface SosResponseRouteResponse {
   robotObservationLocation?: SosResponseRoutePoint | null;
   cameraRangeM?: number | null;
   robotApproach?: SosRobotApproach | null;
+  estimatedPatientLocation?: SosResponseRoutePoint | null;
+  estimateMethod?: 'KEN_JOINT_CLUSTER' | 'KEN_BOX_CLUSTER' | string | null;
+  estimatedRangeM?: number | null;
+  estimatedCapturedAt?: string | null;
 }
 
 export interface ResolutionPayload {

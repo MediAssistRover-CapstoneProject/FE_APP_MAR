@@ -514,13 +514,17 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
       Boolean(sosRoute.patientLocation) &&
       Number.isFinite(sosRoute.patientLocation?.x) &&
       Number.isFinite(sosRoute.patientLocation?.y);
+    const hasEstimatedPatient =
+      Boolean(sosRoute.estimatedPatientLocation) &&
+      Number.isFinite(sosRoute.estimatedPatientLocation?.x) &&
+      Number.isFinite(sosRoute.estimatedPatientLocation?.y);
     const hasObservation =
       Boolean(sosRoute.robotObservationLocation) &&
       Number.isFinite(sosRoute.robotObservationLocation?.x) &&
       Number.isFinite(sosRoute.robotObservationLocation?.y);
 
     if (sosRoute.isPreviewOnly) {
-      return hasDestination || hasPatient || hasObservation ? sosRoute : null;
+      return hasDestination || hasPatient || hasEstimatedPatient || hasObservation ? sosRoute : null;
     }
     if (!hasOrigin || !hasDestination) {
       return null;
@@ -718,6 +722,16 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
         expandWithPoint({
           x: validSosRoute.patientLocation.x,
           y: validSosRoute.patientLocation.y,
+        });
+      }
+      if (
+        validSosRoute.estimatedPatientLocation &&
+        Number.isFinite(validSosRoute.estimatedPatientLocation.x) &&
+        Number.isFinite(validSosRoute.estimatedPatientLocation.y)
+      ) {
+        expandWithPoint({
+          x: validSosRoute.estimatedPatientLocation.x,
+          y: validSosRoute.estimatedPatientLocation.y,
         });
       }
       if (
@@ -1320,13 +1334,17 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                   y: validSosRoute.origin!.y,
                 })
               : null;
+            const activePatientMarker =
+              validSosRoute.patientLocation || validSosRoute.estimatedPatientLocation || null;
+            const isEstimatedPatient =
+              !validSosRoute.patientLocation && Boolean(validSosRoute.estimatedPatientLocation);
             const patientPx =
-              validSosRoute.patientLocation &&
-              Number.isFinite(validSosRoute.patientLocation.x) &&
-              Number.isFinite(validSosRoute.patientLocation.y)
+              activePatientMarker &&
+              Number.isFinite(activePatientMarker.x) &&
+              Number.isFinite(activePatientMarker.y)
                 ? geometry.toViewPixel({
-                    x: validSosRoute.patientLocation.x,
-                    y: validSosRoute.patientLocation.y,
+                    x: activePatientMarker.x,
+                    y: activePatientMarker.y,
                   })
                 : null;
             const observationPx =
@@ -1347,8 +1365,15 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                     y: validSosRoute.robotApproach.position.y,
                   })
                 : null;
+            const destMatchesObservation =
+              Boolean(validSosRoute.robotObservationLocation) &&
+              Number.isFinite(validSosRoute.destination?.x) &&
+              Number.isFinite(validSosRoute.destination?.y) &&
+              Math.abs(validSosRoute.destination.x - validSosRoute.robotObservationLocation!.x) < 1e-4 &&
+              Math.abs(validSosRoute.destination.y - validSosRoute.robotObservationLocation!.y) < 1e-4;
             const isViewpointOnlyBasis =
-              String(validSosRoute.destinationBasis || '').toUpperCase() === 'ROBOT_VIEWPOINT';
+              String(validSosRoute.destinationBasis || '').toUpperCase() === 'ROBOT_VIEWPOINT' ||
+              (!validSosRoute.destinationBasis && destMatchesObservation && !patientPx);
             const showFallbackDestination = !patientPx && (!isViewpointOnlyBasis || !observationPx);
             const destPx =
               showFallbackDestination &&
@@ -1364,7 +1389,9 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
             const labelFont = Math.max(4.4, viewWidth / 44);
             const pillH = labelFont + 3.2;
             const originText = validSosRoute.origin?.label || 'Phòng trực SOS';
-            const patientText = validSosRoute.patientLocation?.label || 'Vị trí người té ngã';
+            const patientText =
+              activePatientMarker?.label ||
+              (isEstimatedPatient ? 'Vị trí người té (ước tính)' : 'Vị trí người té ngã');
             const obsText = validSosRoute.robotObservationLocation?.label || 'Robot lúc quan sát';
             const approachText =
               validSosRoute.robotApproach?.endpointName ||
@@ -1518,20 +1545,23 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                   </>
                 )}
 
-                {/* Ghim người nghi té ngã (RGB-D) */}
+                {/* Ghim người nghi té ngã (RGB-D xác thực hoặc ước tính) */}
                 {patientPx && (
                   <>
                     <Circle
                       cx={patientPx.x}
                       cy={patientPx.y}
                       r={markerR * 1.85}
-                      fill="rgba(220, 38, 38, 0.24)"
+                      fill={isEstimatedPatient ? 'rgba(225, 29, 72, 0.22)' : 'rgba(220, 38, 38, 0.24)'}
+                      stroke={isEstimatedPatient ? '#FB7185' : undefined}
+                      strokeWidth={isEstimatedPatient ? Math.max(0.8, viewWidth / 220) : undefined}
+                      strokeDasharray={isEstimatedPatient ? '2.2,1.6' : undefined}
                     />
                     <Circle
                       cx={patientPx.x}
                       cy={patientPx.y}
                       r={markerR * 1.1}
-                      fill="#DC2626"
+                      fill={isEstimatedPatient ? '#E11D48' : '#DC2626'}
                       stroke="#FFFFFF"
                       strokeWidth={Math.max(1.1, viewWidth / 180)}
                     />
@@ -1547,7 +1577,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                       width={patientPillW}
                       height={pillH}
                       rx={pillH / 2}
-                      fill="rgba(153, 27, 27, 0.94)"
+                      fill={isEstimatedPatient ? 'rgba(159, 18, 57, 0.94)' : 'rgba(153, 27, 27, 0.94)'}
                       stroke="#FECACA"
                       strokeWidth={0.5}
                     />
@@ -1718,44 +1748,69 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
       </View>
 
       {/* Thanh chú thích tuyến SOS (chỉ hiện khi có tuyến SOS hợp lệ) */}
-      {validSosRoute &&
-        (validSosRoute.points.length >= 2 ||
-          (!validSosRoute.isPreviewOnly && validSosRoute.origin) ||
-          Boolean(validSosRoute.robotObservationLocation) ||
-          Boolean(validSosRoute.patientLocation) ||
-          String(validSosRoute.destinationBasis || '').toUpperCase() !== 'ROBOT_VIEWPOINT') && (
-        <View style={styles.legendBar}>
-          <View style={styles.legendRow}>
-            {validSosRoute.points.length >= 2 && (
-              <View style={styles.legendItem}>
-                <View style={[styles.legendDot, { backgroundColor: '#EA580C' }]} />
-                <Text style={styles.legendLabel}>Tuyến đi bộ SOS</Text>
-              </View>
-            )}
-            {!validSosRoute.isPreviewOnly && validSosRoute.origin && (
-              <View style={styles.legendItem}>
-                <View style={[styles.legendDot, { backgroundColor: '#059669' }]} />
-                <Text style={styles.legendLabel}>Phòng trực SOS</Text>
-              </View>
-            )}
-            {validSosRoute.robotObservationLocation && (
-              <View style={styles.legendItem}>
-                <View style={[styles.legendDot, { backgroundColor: '#D97706' }]} />
-                <Text style={styles.legendLabel}>Robot lúc quan sát</Text>
-              </View>
-            )}
-            {(validSosRoute.patientLocation ||
-              String(validSosRoute.destinationBasis || '').toUpperCase() !== 'ROBOT_VIEWPOINT') && (
-              <View style={styles.legendItem}>
-                <View style={[styles.legendDot, { backgroundColor: '#DC2626' }]} />
-                <Text style={styles.legendLabel}>
-                  {validSosRoute.patientLocation ? 'Vị trí người té ngã' : 'Vị trí SOS'}
-                </Text>
-              </View>
-            )}
+      {validSosRoute && (() => {
+        const legendHasPatient = Boolean(validSosRoute.patientLocation);
+        const legendHasEstimated = Boolean(validSosRoute.estimatedPatientLocation);
+        const legendDestMatchesObs =
+          Boolean(validSosRoute.robotObservationLocation) &&
+          Number.isFinite(validSosRoute.destination?.x) &&
+          Number.isFinite(validSosRoute.destination?.y) &&
+          Math.abs(validSosRoute.destination.x - validSosRoute.robotObservationLocation!.x) < 1e-4 &&
+          Math.abs(validSosRoute.destination.y - validSosRoute.robotObservationLocation!.y) < 1e-4;
+        const legendIsViewpointOnly =
+          String(validSosRoute.destinationBasis || '').toUpperCase() === 'ROBOT_VIEWPOINT' ||
+          (!validSosRoute.destinationBasis && legendDestMatchesObs && !legendHasPatient && !legendHasEstimated);
+        const legendHasPersonOrSosPin =
+          legendHasPatient ||
+          legendHasEstimated ||
+          (!legendIsViewpointOnly &&
+            Number.isFinite(validSosRoute.destination?.x) &&
+            Number.isFinite(validSosRoute.destination?.y));
+        if (
+          validSosRoute.points.length < 2 &&
+          !(!validSosRoute.isPreviewOnly && validSosRoute.origin) &&
+          !validSosRoute.robotObservationLocation &&
+          !legendHasPersonOrSosPin
+        ) {
+          return null;
+        }
+        return (
+          <View style={styles.legendBar}>
+            <View style={styles.legendRow}>
+              {validSosRoute.points.length >= 2 && (
+                <View style={styles.legendItem}>
+                  <View style={[styles.legendDot, { backgroundColor: '#EA580C' }]} />
+                  <Text style={styles.legendLabel}>Tuyến đi bộ SOS</Text>
+                </View>
+              )}
+              {!validSosRoute.isPreviewOnly && validSosRoute.origin && (
+                <View style={styles.legendItem}>
+                  <View style={[styles.legendDot, { backgroundColor: '#059669' }]} />
+                  <Text style={styles.legendLabel}>Phòng trực SOS</Text>
+                </View>
+              )}
+              {validSosRoute.robotObservationLocation && (
+                <View style={styles.legendItem}>
+                  <View style={[styles.legendDot, { backgroundColor: '#D97706' }]} />
+                  <Text style={styles.legendLabel}>Robot lúc quan sát</Text>
+                </View>
+              )}
+              {legendHasPersonOrSosPin && (
+                <View style={styles.legendItem}>
+                  <View style={[styles.legendDot, { backgroundColor: legendHasEstimated && !legendHasPatient ? '#E11D48' : '#DC2626' }]} />
+                  <Text style={styles.legendLabel}>
+                    {legendHasPatient
+                      ? 'Vị trí người té ngã'
+                      : legendHasEstimated
+                      ? 'Vị trí người té (ước tính)'
+                      : 'Vị trí SOS'}
+                  </Text>
+                </View>
+              )}
+            </View>
           </View>
-        </View>
-      )}
+        );
+      })()}
     </View>
   );
 };

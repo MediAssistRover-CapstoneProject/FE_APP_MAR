@@ -12,24 +12,33 @@ import {
   MapPin,
   CheckCircle2,
   Clock,
+  Navigation,
   RefreshCw,
 } from 'lucide-react-native';
+import { useNavigation } from '@react-navigation/native';
+import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 import { Colors } from '../../constants/theme';
 import { StaffHeader } from '../../components/common/StaffHeader';
+import { apiClient } from '../../api/client';
 import { incidentApi } from '../../api/modules/incident.api';
 import { alertApi, isRestrictedIntrusion } from '../../api/modules/alert.api';
 import { userMessage } from '../../api/userMessage';
 import { IncidentResponse } from '../../api/types';
+import { MainTabParamList } from '../../types/navigation';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useStaffProfileStore } from '../../store/useStaffProfileStore';
 import { useSosDutyStore } from '../../store/useSosDutyStore';
+import { useSosContextStore } from '../../store/useSosContextStore';
+import { classifyEmergencyAlertKind } from './sosDecision';
 import { evaluateStaffSosDutyAccess } from './staffSosDuty';
 
 export const IncidentScreen: React.FC = () => {
+  const navigation = useNavigation<BottomTabNavigationProp<MainTabParamList>>();
   const user = useAuthStore((s) => s.user);
   const staffMe = useStaffProfileStore((s) => s.staffMe);
   const shifts = useStaffProfileStore((s) => s.shifts);
   const rooms = useSosDutyStore((s) => s.rooms);
+  const setActiveSosIncident = useSosContextStore((s) => s.setActiveSosIncident);
 
   const isSosDuty = useMemo(
     () =>
@@ -127,8 +136,10 @@ export const IncidentScreen: React.FC = () => {
     switch (type) {
       case 'FALL':
         return 'Phát hiện té ngã';
+      case 'AI_SUSPECTED_FALL':
       case 'SUSPECTED_FALL':
         return 'Nghi ngờ té ngã';
+      case 'AI_GESTURE_SOS':
       case 'GESTURE_SOS':
         return 'Cử chỉ cầu cứu';
       case 'SUSPECTED_SEIZURE':
@@ -192,7 +203,9 @@ export const IncidentScreen: React.FC = () => {
           )}
           {filteredIncidents.map((incident) => {
             const isHigh =
-              incident.severity === 'CRITICAL' || incident.incidentType === 'SUSPECTED_FALL';
+              incident.severity === 'CRITICAL' ||
+              incident.incidentType === 'SUSPECTED_FALL' ||
+              incident.incidentType === 'AI_SUSPECTED_FALL';
             const isResolved = ['RESOLVED', 'CLOSED', 'FALSE_ALARM'].includes(incident.status);
             const statusLabel = isResolved
               ? 'Đã xử lý'
@@ -239,6 +252,41 @@ export const IncidentScreen: React.FC = () => {
                 <Text style={styles.incidentDesc}>
                   {userMessage(incident.description, 'Không có mô tả.')}
                 </Text>
+                {!isResolved && (
+                  <TouchableOpacity
+                    style={styles.mapBtn}
+                    accessibilityRole="button"
+                    onPress={() => {
+                      const alertKind = classifyEmergencyAlertKind(null, incident);
+                      setActiveSosIncident(
+                        {
+                          incidentId: incident.incidentId,
+                          incidentType: incident.incidentType,
+                          alertKind,
+                          status: incident.status,
+                          mapId: incident.mapId,
+                          confirmedAt: incident.confirmedAt
+                            ? Date.parse(incident.confirmedAt) || undefined
+                            : undefined,
+                        },
+                        apiClient.getBaseUrl(),
+                        user?.accountId || user?.username
+                      );
+                      navigation.navigate('Home', {
+                        focusSosIncidentId: incident.incidentId,
+                        sosRequestNonce: Date.now(),
+                      });
+                    }}
+                    activeOpacity={0.85}
+                  >
+                    <Navigation size={14} color={Colors.primary} />
+                    <Text style={styles.mapBtnText}>
+                      {incident.status === 'IN_PROGRESS'
+                        ? 'Xem đường đến SOS'
+                        : 'Xem vị trí trên bản đồ'}
+                    </Text>
+                  </TouchableOpacity>
+                )}
               </View>
             );
           })}
@@ -280,4 +328,22 @@ const styles = StyleSheet.create({
   metaRow: { flexDirection: 'row', gap: 5, flexWrap: 'wrap', alignItems: 'center' },
   metaText: { color: Colors.textSecondary, fontSize: 12, lineHeight: 17 },
   incidentDesc: { color: Colors.textPrimary, fontSize: 13, lineHeight: 19 },
+  mapBtn: {
+    marginTop: 2,
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 9,
+    backgroundColor: Colors.primaryLight,
+    borderWidth: 1,
+    borderColor: '#BAE6FD',
+  },
+  mapBtnText: {
+    color: Colors.primaryDark,
+    fontSize: 12,
+    fontWeight: '700',
+  },
 });

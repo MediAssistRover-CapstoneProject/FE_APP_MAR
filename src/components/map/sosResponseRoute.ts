@@ -36,6 +36,10 @@ export interface SosRenderableRoute {
   destinationBasis?: string | null;
   destinationCapturedAt?: string | null;
   patientLocation?: SosRouteNamedMarker | null;
+  estimatedPatientLocation?: SosRouteNamedMarker | null;
+  estimateMethod?: string | null;
+  estimatedRangeM?: number | null;
+  estimatedCapturedAt?: string | null;
   robotObservationLocation?: SosRouteNamedMarker | null;
   cameraRangeM?: number | null;
   robotApproach?: SosRenderableApproach | null;
@@ -157,6 +161,8 @@ export function formatDestinationBasisLabel(basis?: string | null): string {
       return 'Vị trí người bệnh từ camera độ sâu (RGB-D)';
     case 'PATIENT_RGBD_NEARBY_WALKABLE':
       return 'Ô đi bộ gần vị trí người bệnh (RGB-D)';
+    case 'PATIENT_RGBD_ESTIMATE':
+      return 'Vị trí người té ước tính từ camera độ sâu (RGB-D)';
     case 'ROBOT_VIEWPOINT':
       return 'Vị trí robot lúc quan sát';
     case 'INCIDENT_POSITION':
@@ -252,14 +258,22 @@ function parseApproach(approach?: SosRobotApproach | null): SosRenderableApproac
 
 function extractFallMetadataMarkers(response: SosResponseRouteResponse): {
   patientMarker: SosRouteNamedMarker | null;
+  estimatedPatientMarker: SosRouteNamedMarker | null;
   observationMarker: SosRouteNamedMarker | null;
   cameraRangeM: number | null;
+  estimateMethod: string | null;
+  estimatedRangeM: number | null;
+  estimatedCapturedAt: string | null;
   approach: SosRenderableApproach | null;
 } {
   const patientMeters = extractPointMetersFromCm(response.patientLocation);
+  const estimatedPatientMeters = extractPointMetersFromCm(response.estimatedPatientLocation);
   const observationMeters = extractPointMetersFromCm(response.robotObservationLocation);
   const patientMarker: SosRouteNamedMarker | null = patientMeters
     ? { ...patientMeters, label: 'Vị trí người té ngã' }
+    : null;
+  const estimatedPatientMarker: SosRouteNamedMarker | null = estimatedPatientMeters
+    ? { ...estimatedPatientMeters, label: 'Vị trí người té (ước tính)' }
     : null;
   const observationMarker: SosRouteNamedMarker | null = observationMeters
     ? { ...observationMeters, label: 'Robot lúc quan sát' }
@@ -268,8 +282,29 @@ function extractFallMetadataMarkers(response: SosResponseRouteResponse): {
     typeof response.cameraRangeM === 'number' && Number.isFinite(response.cameraRangeM)
       ? response.cameraRangeM
       : null;
+  const estimateMethod =
+    typeof response.estimateMethod === 'string' && response.estimateMethod.trim()
+      ? response.estimateMethod.trim()
+      : null;
+  const estimatedRangeM =
+    typeof response.estimatedRangeM === 'number' && Number.isFinite(response.estimatedRangeM)
+      ? response.estimatedRangeM
+      : null;
+  const estimatedCapturedAt =
+    typeof response.estimatedCapturedAt === 'string' && response.estimatedCapturedAt.trim()
+      ? response.estimatedCapturedAt.trim()
+      : null;
   const approach = parseApproach(response.robotApproach);
-  return { patientMarker, observationMarker, cameraRangeM, approach };
+  return {
+    patientMarker,
+    estimatedPatientMarker,
+    observationMarker,
+    cameraRangeM,
+    estimateMethod,
+    estimatedRangeM,
+    estimatedCapturedAt,
+    approach,
+  };
 }
 
 function buildFallbackLocations(
@@ -279,8 +314,16 @@ function buildFallbackLocations(
   const unit = (response.unit || 'cm').trim().toLowerCase();
   if (unit !== 'cm') return null;
 
-  const { patientMarker, observationMarker, cameraRangeM, approach } =
-    extractFallMetadataMarkers(response);
+  const {
+    patientMarker,
+    estimatedPatientMarker,
+    observationMarker,
+    cameraRangeM,
+    estimateMethod,
+    estimatedRangeM,
+    estimatedCapturedAt,
+    approach,
+  } = extractFallMetadataMarkers(response);
   const destMeters = extractPointMetersFromCm(response.destination);
   const fallbackDest: SosRouteNamedMarker | null = destMeters
     ? {
@@ -293,9 +336,19 @@ function buildFallbackLocations(
         ),
         endpointId: response.destination?.endpointId,
       }
-    : patientMarker || observationMarker;
+    : patientMarker || estimatedPatientMarker || observationMarker;
 
   if (!fallbackDest) return null;
+
+  const resolvedBasis =
+    response.destinationBasis ??
+    (patientMarker
+      ? 'PATIENT_RGBD'
+      : estimatedPatientMarker
+      ? 'PATIENT_RGBD_ESTIMATE'
+      : observationMarker && !destMeters
+      ? 'ROBOT_VIEWPOINT'
+      : null);
 
   const originMeters = extractPointMetersFromCm(response.origin);
   return {
@@ -312,9 +365,13 @@ function buildFallbackLocations(
       : null,
     destination: fallbackDest,
     points: [],
-    destinationBasis: response.destinationBasis ?? null,
-    destinationCapturedAt: response.destinationCapturedAt ?? null,
+    destinationBasis: resolvedBasis,
+    destinationCapturedAt: response.destinationCapturedAt ?? estimatedCapturedAt ?? null,
     patientLocation: patientMarker,
+    estimatedPatientLocation: estimatedPatientMarker,
+    estimateMethod,
+    estimatedRangeM,
+    estimatedCapturedAt,
     robotObservationLocation: observationMarker,
     cameraRangeM,
     robotApproach: approach,
@@ -326,13 +383,27 @@ export function formatFallLocationSummary(
   response: SosResponseRouteResponse | null | undefined
 ): string | null {
   if (!response) return null;
-  const basisLabel = formatDestinationBasisLabel(response.destinationBasis);
+  const hasPatient = Boolean(extractPointMetersFromCm(response.patientLocation));
+  const hasEstimated = Boolean(extractPointMetersFromCm(response.estimatedPatientLocation));
+  const hasObs = Boolean(extractPointMetersFromCm(response.robotObservationLocation));
+  const basisUpper = String(response.destinationBasis || '').trim().toUpperCase();
+  const effectiveBasis =
+    !hasPatient && hasEstimated && (!basisUpper || basisUpper === 'ROBOT_VIEWPOINT')
+      ? 'PATIENT_RGBD_ESTIMATE'
+      : response.destinationBasis;
+  const basisLabel = formatDestinationBasisLabel(effectiveBasis);
   const parts: string[] = [basisLabel];
   if (typeof response.cameraRangeM === 'number' && Number.isFinite(response.cameraRangeM)) {
     parts.push(`Độ sâu camera: ${response.cameraRangeM.toFixed(2)} m`);
+  } else if (
+    typeof response.estimatedRangeM === 'number' &&
+    Number.isFinite(response.estimatedRangeM)
+  ) {
+    parts.push(`Độ sâu ước tính: ${response.estimatedRangeM.toFixed(2)} m`);
   }
-  if (response.destinationCapturedAt) {
-    const parsedTime = new Date(response.destinationCapturedAt);
+  const capturedAt = response.destinationCapturedAt || response.estimatedCapturedAt;
+  if (capturedAt) {
+    const parsedTime = new Date(capturedAt);
     if (!Number.isNaN(parsedTime.getTime())) {
       parts.push(
         `Ghi nhận: ${parsedTime.toLocaleTimeString('vi-VN', {
@@ -343,13 +414,20 @@ export function formatFallLocationSummary(
       );
     }
   }
-  const hasPatient = Boolean(extractPointMetersFromCm(response.patientLocation));
-  const hasObs = Boolean(extractPointMetersFromCm(response.robotObservationLocation));
   if (hasPatient && hasObs) {
     parts.push('Có đủ ghim người bệnh & robot quan sát');
+  } else if (!hasPatient && hasEstimated && hasObs) {
+    parts.push('Có ghim vị trí người té (ước tính) & robot quan sát');
+  } else if (!hasPatient && hasEstimated && !hasObs) {
+    parts.push('Có ghim vị trí người té (ước tính)');
   } else if (!hasPatient && hasObs) {
     parts.push('Chỉ có vị trí robot lúc quan sát');
-  } else if (!hasPatient && !hasObs && !extractPointMetersFromCm(response.destination)) {
+  } else if (
+    !hasPatient &&
+    !hasEstimated &&
+    !hasObs &&
+    !extractPointMetersFromCm(response.destination)
+  ) {
     return response.reason
       ? `Chưa có vị trí trên bản đồ (${defaultReasonForRouteStatus(response.reason)})`
       : 'Chưa có tọa độ vị trí nghi té ngã trên bản đồ';
@@ -405,8 +483,16 @@ export function parseSosResponseRoute(
     };
   }
 
-  const { patientMarker, observationMarker, cameraRangeM, approach } =
-    extractFallMetadataMarkers(response);
+  const {
+    patientMarker,
+    estimatedPatientMarker,
+    observationMarker,
+    cameraRangeM,
+    estimateMethod,
+    estimatedRangeM,
+    estimatedCapturedAt,
+    approach,
+  } = extractFallMetadataMarkers(response);
   const originMetersPre = extractPointMetersFromCm(response.origin);
   const destinationMetersPre = extractPointMetersFromCm(response.destination);
   const distanceCmPre =
@@ -426,7 +512,7 @@ export function parseSosResponseRoute(
           ),
           endpointId: response.destination?.endpointId,
         }
-      : patientMarker || observationMarker;
+      : patientMarker || estimatedPatientMarker || observationMarker;
 
     if (!previewDest) {
       return {
@@ -459,8 +545,12 @@ export function parseSosResponseRoute(
         destination: previewDest,
         points: [],
         destinationBasis: response.destinationBasis ?? null,
-        destinationCapturedAt: response.destinationCapturedAt ?? null,
+        destinationCapturedAt: response.destinationCapturedAt ?? estimatedCapturedAt ?? null,
         patientLocation: patientMarker,
+        estimatedPatientLocation: estimatedPatientMarker,
+        estimateMethod,
+        estimatedRangeM,
+        estimatedCapturedAt,
         robotObservationLocation: observationMarker,
         cameraRangeM,
         robotApproach: approach,
@@ -544,6 +634,10 @@ export function parseSosResponseRoute(
       destinationBasis: response.destinationBasis ?? null,
       destinationCapturedAt: response.destinationCapturedAt ?? null,
       patientLocation: patientMarker,
+      estimatedPatientLocation: estimatedPatientMarker,
+      estimateMethod,
+      estimatedRangeM,
+      estimatedCapturedAt,
       robotObservationLocation: observationMarker,
       cameraRangeM,
       robotApproach: approach,

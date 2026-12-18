@@ -1799,3 +1799,90 @@ export function selectSosMapIncidentApiPlan(params: {
     incidentId,
   };
 }
+
+function parseIncidentTimestampMs(iso?: string | null): number {
+  if (!iso || typeof iso !== 'string') return 0;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function buildIncidentLocationSyncSignature(
+  incident?: Pick<IncidentResponse, 'incidentId' | 'status' | 'rowVersion' | 'xM' | 'yM'> | null
+): string {
+  if (!incident?.incidentId) return '';
+  const id = normalizeScopePart(incident.incidentId);
+  const status = normalizeScopePart(incident.status).toUpperCase();
+  const rowVersion =
+    typeof incident.rowVersion === 'number' && Number.isFinite(incident.rowVersion)
+      ? String(incident.rowVersion)
+      : '';
+  const xM =
+    typeof incident.xM === 'number' && Number.isFinite(incident.xM)
+      ? incident.xM.toFixed(4)
+      : '';
+  const yM =
+    typeof incident.yM === 'number' && Number.isFinite(incident.yM)
+      ? incident.yM.toFixed(4)
+      : '';
+  return `${id}::${status}::${rowVersion}::${xM}::${yM}`;
+}
+
+/**
+ * Tự động chọn sự cố đang hoạt động cần ghim / vẽ tuyến trên Bản đồ Staff SOS:
+ * 1. Ưu tiên sự cố IN_PROGRESS (SOS hoặc té ngã đã xác nhận -> vẽ tuyến đi bộ).
+ * 2. Tiếp theo là AI_SUSPECTED_FALL ở trạng thái OPEN / ACKNOWLEDGED (hiển thị ghim vị trí người té & robot).
+ * Bỏ qua các key đã được Staff đóng thủ công ở đúng trạng thái hiện tại.
+ */
+export function pickAutoFocusedSosIncident(params: {
+  incidents: IncidentResponse[];
+  actorAccountId?: string | null;
+  isAdmin?: boolean;
+  dismissedKeys?: ReadonlySet<string>;
+}): IncidentResponse | null {
+  const actorLower = normalizeScopePart(params.actorAccountId).toLowerCase();
+  const isAdmin = Boolean(params.isAdmin);
+  const inProgress: IncidentResponse[] = [];
+  const openFalls: IncidentResponse[] = [];
+
+  for (const inc of params.incidents || []) {
+    const id = normalizeScopePart(inc?.incidentId);
+    if (!id) continue;
+    const statusUpper = normalizeScopePart(inc.status).toUpperCase();
+    if (isTerminalIncidentStatus(statusUpper)) continue;
+
+    const assignedLower = normalizeScopePart(inc.sosResponderAccountId).toLowerCase();
+    const ackLower = normalizeScopePart(inc.acknowledgedByAccountId).toLowerCase();
+    const inActorScope =
+      isAdmin ||
+      !assignedLower ||
+      (actorLower && (assignedLower === actorLower || ackLower === actorLower));
+    if (!inActorScope) continue;
+
+    if (params.dismissedKeys?.has(`${id.toLowerCase()}::${statusUpper}`)) continue;
+
+    if (statusUpper === 'IN_PROGRESS') {
+      inProgress.push(inc);
+      continue;
+    }
+
+    const typeUpper = normalizeScopePart(inc.incidentType).toUpperCase();
+    const isFall = typeUpper === 'AI_SUSPECTED_FALL' || typeUpper.includes('FALL');
+    if (isFall && (statusUpper === 'OPEN' || statusUpper === 'ACKNOWLEDGED')) {
+      openFalls.push(inc);
+    }
+  }
+
+  const sortNewestFirst = (a: IncidentResponse, b: IncidentResponse) =>
+    parseIncidentTimestampMs(b.occurredAt || b.confirmedAt || b.acknowledgedAt) -
+    parseIncidentTimestampMs(a.occurredAt || a.confirmedAt || a.acknowledgedAt);
+
+  if (inProgress.length > 0) {
+    inProgress.sort(sortNewestFirst);
+    return inProgress[0];
+  }
+  if (openFalls.length > 0) {
+    openFalls.sort(sortNewestFirst);
+    return openFalls[0];
+  }
+  return null;
+}

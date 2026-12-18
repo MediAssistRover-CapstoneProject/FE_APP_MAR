@@ -120,6 +120,8 @@ export const ENDPOINTS = {
     FALSE_ALARM: (id: string) => `/emergency-incidents/${id}/false-alarm`,
     CLOSE: (id: string) => `/emergency-incidents/${id}/close`,
     RESPONSE_ROUTE: (id: string) => `/emergency-incidents/${id}/response-route`,
+    RESPONSE_ROUTE_SAVED: (id: string) => `/emergency-incidents/${encodeURIComponent(id)}/response-route/saved`,
+    SNAPSHOT: (id: string) => `/emergency-incidents/${encodeURIComponent(id)}/snapshot`,
   },
 
   // 8. Workflows

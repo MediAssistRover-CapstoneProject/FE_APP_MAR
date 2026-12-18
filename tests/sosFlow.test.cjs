@@ -1859,3 +1859,196 @@ test('Acceptance Scenarios A-D: fall camera return unlock, direct Map tab route 
   assert.equal(mapSrc.includes('selectSosMapIncidentApiPlan'), true);
   assert.equal(mapSrc.includes('activeIncidentByUserScope'), true);
 });
+
+test('Estimated fall coordinates, CAMERA_ONLY fallback basis, 12-API endpoints, and auto-sync helpers work cleanly', async () => {
+  // 1. PREVIEW (/location) preserves estimatedPatientLocation while keeping verified patientLocation null
+  const previewWithEstimate = sosRoute.parseSosResponseRoute('inc-est-prev', {
+    status: 'PREVIEW',
+    mapId: 'map-1',
+    mapAssetHash: 'hash-v2',
+    unit: 'cm',
+    destination: { xCm: 216.42, yCm: -503.44 },
+    destinationBasis: 'ROBOT_VIEWPOINT',
+    destinationCapturedAt: '2026-12-18T03:17:51.131742Z',
+    patientLocation: null,
+    robotObservationLocation: { xCm: 216.42, yCm: -503.44 },
+    estimatedPatientLocation: { xCm: 172.12, yCm: -486.13 },
+    estimateMethod: 'KEN_BOX_CLUSTER',
+    estimatedRangeM: 0.412,
+    estimatedCapturedAt: '2026-12-18T03:17:51.301500Z',
+    points: [],
+  });
+  assert.equal(previewWithEstimate.status, 'PREVIEW');
+  assert.ok(previewWithEstimate.route);
+  assert.equal(previewWithEstimate.route.patientLocation, null);
+  assert.ok(previewWithEstimate.route.estimatedPatientLocation);
+  const approxEqual = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-6, `Expected ${actual} ~= ${expected}`);
+  approxEqual(previewWithEstimate.route.estimatedPatientLocation.x, 1.7212);
+  approxEqual(previewWithEstimate.route.estimatedPatientLocation.y, -4.8613);
+  assert.equal(previewWithEstimate.route.estimateMethod, 'KEN_BOX_CLUSTER');
+  assert.equal(previewWithEstimate.route.estimatedRangeM, 0.412);
+  approxEqual(previewWithEstimate.route.robotObservationLocation.x, 2.1642);
+  approxEqual(previewWithEstimate.route.robotObservationLocation.y, -5.0344);
+
+  const estSummary = sosRoute.formatFallLocationSummary({
+    status: 'PREVIEW',
+    destinationBasis: 'ROBOT_VIEWPOINT',
+    estimatedPatientLocation: { xCm: 172.12, yCm: -486.13 },
+    estimatedRangeM: 0.412,
+    robotObservationLocation: { xCm: 216.42, yCm: -503.44 },
+    points: [],
+  });
+  assert.match(estSummary || '', /0\.41 m/);
+  assert.match(estSummary || '', /ước tính/i);
+
+  // 2. UNAVAILABLE + PATIENT_LOCATION_UNAVAILABLE (/response-route) preserves estimatedPatientLocation
+  const unavailableWithEstimate = sosRoute.parseSosResponseRoute('inc-est-route', {
+    status: 'UNAVAILABLE',
+    reason: 'PATIENT_LOCATION_UNAVAILABLE',
+    mapId: 'map-1',
+    mapAssetHash: 'hash-v2',
+    unit: 'cm',
+    destination: null,
+    destinationBasis: null,
+    patientLocation: null,
+    robotObservationLocation: { xCm: 216.42, yCm: -503.44 },
+    estimatedPatientLocation: { xCm: 172.12, yCm: -486.13 },
+    estimateMethod: 'KEN_BOX_CLUSTER',
+    estimatedRangeM: 0.412,
+    estimatedCapturedAt: '2026-12-18T03:17:51.301500Z',
+    points: [],
+  });
+  assert.equal(unavailableWithEstimate.route, null);
+  assert.ok(unavailableWithEstimate.fallbackLocations);
+  assert.equal(unavailableWithEstimate.fallbackLocations.patientLocation, null);
+  approxEqual(unavailableWithEstimate.fallbackLocations.estimatedPatientLocation.x, 1.7212);
+  approxEqual(unavailableWithEstimate.fallbackLocations.estimatedPatientLocation.y, -4.8613);
+  approxEqual(unavailableWithEstimate.fallbackLocations.robotObservationLocation.x, 2.1642);
+  approxEqual(unavailableWithEstimate.fallbackLocations.robotObservationLocation.y, -5.0344);
+  assert.equal(unavailableWithEstimate.fallbackLocations.destinationBasis, 'PATIENT_RGBD_ESTIMATE');
+
+  // 3. CAMERA_ONLY /response-route without patient or estimate resolves destinationBasis === ROBOT_VIEWPOINT
+  const cameraOnlyUnavailable = sosRoute.parseSosResponseRoute('inc-cam-only', {
+    status: 'UNAVAILABLE',
+    reason: 'PATIENT_LOCATION_UNAVAILABLE',
+    mapId: 'map-1',
+    mapAssetHash: 'hash-v2',
+    unit: 'cm',
+    destination: null,
+    destinationBasis: null,
+    patientLocation: null,
+    estimatedPatientLocation: null,
+    robotObservationLocation: { xCm: 216.34, yCm: -507.48 },
+    points: [],
+  });
+  assert.ok(cameraOnlyUnavailable.fallbackLocations);
+  assert.equal(cameraOnlyUnavailable.fallbackLocations.patientLocation, null);
+  assert.equal(cameraOnlyUnavailable.fallbackLocations.estimatedPatientLocation, null);
+  assert.equal(cameraOnlyUnavailable.fallbackLocations.destinationBasis, 'ROBOT_VIEWPOINT');
+
+  // 4. pickAutoFocusedSosIncident & buildIncidentLocationSyncSignature
+  const baseIncidents = [
+    {
+      incidentId: 'inc-btn-open',
+      incidentType: 'SOS',
+      status: 'OPEN',
+      occurredAt: '2026-12-18T03:20:00Z',
+      sosResponderAccountId: 'staff-1',
+    },
+    {
+      incidentId: 'inc-fall-open',
+      incidentType: 'AI_SUSPECTED_FALL',
+      status: 'OPEN',
+      occurredAt: '2026-12-18T03:18:00Z',
+      sosResponderAccountId: 'staff-1',
+    },
+    {
+      incidentId: 'inc-other-staff',
+      incidentType: 'AI_SUSPECTED_FALL',
+      status: 'IN_PROGRESS',
+      occurredAt: '2026-12-18T03:21:00Z',
+      sosResponderAccountId: 'staff-2',
+    },
+  ];
+  const pickedFall = sosDecision.pickAutoFocusedSosIncident({
+    incidents: baseIncidents,
+    actorAccountId: 'staff-1',
+    isAdmin: false,
+  });
+  assert.equal(pickedFall?.incidentId, 'inc-fall-open');
+
+  // Dismissing OPEN still allows IN_PROGRESS on the same incident
+  const dismissedOpen = new Set(['inc-fall-open::OPEN']);
+  assert.equal(
+    sosDecision.pickAutoFocusedSosIncident({
+      incidents: baseIncidents,
+      actorAccountId: 'staff-1',
+      isAdmin: false,
+      dismissedKeys: dismissedOpen,
+    }),
+    null
+  );
+  const pickedInProgress = sosDecision.pickAutoFocusedSosIncident({
+    incidents: [
+      ...baseIncidents.slice(0, 1),
+      { ...baseIncidents[1], status: 'IN_PROGRESS', confirmedAt: '2026-12-18T03:19:00Z' },
+    ],
+    actorAccountId: 'staff-1',
+    isAdmin: false,
+    dismissedKeys: dismissedOpen,
+  });
+  assert.equal(pickedInProgress?.incidentId, 'inc-fall-open');
+
+  const sigBefore = sosDecision.buildIncidentLocationSyncSignature({
+    incidentId: 'inc-fall-open',
+    status: 'OPEN',
+    rowVersion: 1,
+    xM: null,
+    yM: null,
+  });
+  const sigAfter = sosDecision.buildIncidentLocationSyncSignature({
+    incidentId: 'inc-fall-open',
+    status: 'OPEN',
+    rowVersion: 2,
+    xM: 1.9083,
+    yM: -1.4859,
+  });
+  assert.notEqual(sigBefore, sigAfter);
+
+  // 5. Missing 12-API endpoints & incidentApi helpers exist and call the exact BE paths
+  const endpoints = loadTsModule('src/api/endpoints.ts');
+  assert.equal(
+    endpoints.ENDPOINTS.INCIDENTS.RESPONSE_ROUTE_SAVED('inc-1'),
+    '/emergency-incidents/inc-1/response-route/saved'
+  );
+  assert.equal(
+    endpoints.ENDPOINTS.INCIDENTS.SNAPSHOT('inc-1'),
+    '/emergency-incidents/inc-1/snapshot'
+  );
+
+  const requestedPaths = [];
+  const { incidentApi } = loadTsModule('src/api/modules/incident.api.ts', {
+    '../endpoints': endpoints,
+    '../client': {
+      apiClient: {
+        getBaseUrl: () => 'https://mediassistrover.duckdns.org/api/v1',
+        get: async (url) => {
+          requestedPaths.push(url);
+          return { content: [], status: 'FOUND' };
+        },
+        post: async (url) => ({ url }),
+      },
+    },
+  });
+  await incidentApi.getOpenSuspectedFallIncidents(10);
+  await incidentApi.getSavedSosResponseRoute('inc-1');
+  assert.equal(
+    requestedPaths[0],
+    '/emergency-incidents?page=0&size=10&status=OPEN&type=AI_SUSPECTED_FALL'
+  );
+  assert.equal(requestedPaths[1], '/emergency-incidents/inc-1/response-route/saved');
+  assert.equal(
+    incidentApi.getIncidentSnapshotUrl('inc-1'),
+    'https://mediassistrover.duckdns.org/api/v1/emergency-incidents/inc-1/snapshot'
+  );
+});

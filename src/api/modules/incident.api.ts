@@ -46,6 +46,16 @@ export const incidentApi = {
     return incidents;
   },
 
+  // 1b. Danh sách sự cố nghi té ngã đang mở (AI_SUSPECTED_FALL + OPEN)
+  async getOpenSuspectedFallIncidents(size = 20): Promise<PageResponse<IncidentResponse>> {
+    return this.getIncidents({
+      type: 'AI_SUSPECTED_FALL',
+      status: 'OPEN',
+      page: 0,
+      size,
+    });
+  },
+
   // 2. Chi tiết sự cố theo ID
   async getIncidentDetail(id: string): Promise<IncidentResponse> {
     return apiClient.get<IncidentResponse>(ENDPOINTS.INCIDENTS.DETAIL(id));
@@ -74,6 +84,16 @@ export const incidentApi = {
   // 4c. Lấy tuyến đi bộ từ phòng trực SOS đến vị trí sự cố (A* trên lưới BE, đơn vị cm)
   async getSosResponseRoute(id: string): Promise<SosResponseRouteResponse> {
     return apiClient.get<SosResponseRouteResponse>(ENDPOINTS.INCIDENTS.RESPONSE_ROUTE(id));
+  },
+
+  // 4d. Lấy lại tuyến đi bộ đã lưu trên BE (kể cả sau khi kết thúc nếu đã từng ghi nhận)
+  async getSavedSosResponseRoute(id: string): Promise<SosResponseRouteResponse> {
+    return apiClient.get<SosResponseRouteResponse>(ENDPOINTS.INCIDENTS.RESPONSE_ROUTE_SAVED(id));
+  },
+
+  // 4e. URL ảnh JPEG bằng chứng té ngã (BE giới hạn quyền ROLE_ADMIN)
+  getIncidentSnapshotUrl(id: string): string {
+    return `${apiClient.getBaseUrl()}${ENDPOINTS.INCIDENTS.SNAPSHOT(id)}`;
   },
 
   // 5. Giải quyết xong sự cố tai nạn (Resolve)

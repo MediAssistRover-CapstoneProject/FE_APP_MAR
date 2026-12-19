@@ -2,10 +2,16 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetch as streamFetch } from 'expo/fetch';
 import { ENDPOINTS } from '../../api/endpoints';
 import { alertApi } from '../../api/modules/alert.api';
+import { deliveryApi } from '../../api/modules/delivery.api';
 import type { AlertResponse } from '../../api/types';
+import {
+  extractSosHandoverJobIdsFromAlerts,
+  isActiveSosHandoverView,
+} from './deliverySosHandover';
 import { DELIVERY_SOS_ARRIVAL, isDeliverySosArrival } from './sosDecision';
 
 const empty: AlertResponse[] = [];
+const emptyJobIds: string[] = [];
 
 async function watchAlerts(baseUrl: string, token: string, signal: AbortSignal, refresh: () => void) {
   const res = await streamFetch(baseUrl + ENDPOINTS.STAFF.NOTIFICATION_EVENTS, {
@@ -29,8 +35,14 @@ async function watchAlerts(baseUrl: string, token: string, signal: AbortSignal, 
   }
 }
 
-export function useDeliverySosAlerts(scope: string, active: boolean, baseUrl: string, token: string | null) {
-  const [result, setResult] = useState<{ scope: string; rows: AlertResponse[] } | null>(null);
+export function useDeliverySosAlerts(
+  scope: string,
+  active: boolean,
+  baseUrl: string,
+  token: string | null,
+  currentAccountId?: string | null,
+) {
+  const [result, setResult] = useState<{ scope: string; rows: AlertResponse[]; activeJobIds: string[] } | null>(null);
   const refreshFnRef = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
@@ -49,13 +61,30 @@ export function useDeliverySosAlerts(scope: string, active: boolean, baseUrl: st
       try {
         // BE giữ DELIVERY_SOS_HANDOVER_ARRIVED ở OPEN hoặc ACKNOWLEDGED cho đến khi VERIFY_SOS chuyển CLOSED.
         const rows = await alertApi.getAllAlerts({ type: DELIVERY_SOS_ARRIVAL }, current);
+        const filteredRows = rows.filter(
+          a => isDeliverySosArrival(a) && (a.status === 'OPEN' || a.status === 'ACKNOWLEDGED')
+        );
+
+        let activeJobIds: string[] = [];
+        if (currentAccountId) {
+          const candidates = extractSosHandoverJobIdsFromAlerts(filteredRows, currentAccountId).slice(0, 5);
+          if (candidates.length > 0) {
+            const checks = await Promise.allSettled(
+              candidates.map(jobId => deliveryApi.getSosHandover(jobId))
+            );
+            activeJobIds = candidates.filter((jobId, idx) => {
+              const check = checks[idx];
+              if (check.status === 'fulfilled') {
+                return isActiveSosHandoverView(check.value);
+              }
+              const errStatus = (check.reason as { status?: number } | null)?.status || 0;
+              return ![403, 404, 422].includes(errStatus);
+            });
+          }
+        }
+
         if (current()) {
-          setResult({
-            scope,
-            rows: rows.filter(
-              a => isDeliverySosArrival(a) && (a.status === 'OPEN' || a.status === 'ACKNOWLEDGED')
-            ),
-          });
+          setResult({ scope, rows: filteredRows, activeJobIds });
         }
       } catch (e) {
         if (current() && [401, 403].includes((e as { status?: number })?.status || 0)) setResult(null);
@@ -73,14 +102,14 @@ export function useDeliverySosAlerts(scope: string, active: boolean, baseUrl: st
     };
     void refresh();
     void connect();
-    const poll = setInterval(refresh, 20_000);
+    const poll = setInterval(refresh, 8_000);
     return () => {
       controller.abort();
       clearTimeout(reconnect);
       clearInterval(poll);
       refreshFnRef.current = async () => {};
     };
-  }, [scope, active, baseUrl, token]);
+  }, [scope, active, baseUrl, token, currentAccountId]);
 
   const refresh = useCallback(async () => {
     await refreshFnRef.current();
@@ -88,6 +117,7 @@ export function useDeliverySosAlerts(scope: string, active: boolean, baseUrl: st
 
   return {
     alerts: scope && token && result?.scope === scope ? result.rows : empty,
+    activeJobIds: scope && token && result?.scope === scope ? result.activeJobIds : emptyJobIds,
     loaded: Boolean(scope && token && result?.scope === scope),
     refresh,
   };

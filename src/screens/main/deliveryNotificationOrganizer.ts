@@ -783,7 +783,7 @@ export function organizeNormalStaffDeliveryFeed(params: {
         badgeLabel = 'Chuyển về SOS · Đã khóa';
         lockedActionLabel = 'Đang chuyển thu hồi về SOS';
         lockReason =
-          'Đã quá thời gian chờ 30 giây tại điểm nhận. Robot đang giữ khóa ngăn và mang hàng về phòng SOS.';
+          'Người nhận đã từ chối hoặc quá thời gian chờ 30 giây tại điểm nhận. Robot đang giữ khóa ngăn và mang hàng về phòng SOS.';
       } else if (isMissingOnServer || isOrphanAlert) {
         badgeLabel = 'Lệnh treo · Đã khóa';
         lockedActionLabel = 'Lệnh lỗi · Đã khóa';

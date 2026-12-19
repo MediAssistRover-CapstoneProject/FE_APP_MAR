@@ -2052,3 +2052,185 @@ test('Estimated fall coordinates, CAMERA_ONLY fallback basis, 12-API endpoints, 
     'https://mediassistrover.duckdns.org/api/v1/emergency-incidents/inc-1/snapshot'
   );
 });
+
+test('MapScreen direct completion for confirmed fall/SOS events: UI state gating, preset quickNote /resolve + /close flow, and wiring guards', async () => {
+  const adminActor = { accountId: 'admin-1', role: 'ADMIN' };
+  const assignedStaff = { accountId: 'staff-1', role: 'STAFF' };
+  const otherStaff = { accountId: 'staff-2', role: 'STAFF' };
+
+  // 1. Unconfirmed fall (OPEN / ACKNOWLEDGED) stays hidden on MapScreen
+  for (const status of ['OPEN', 'ACKNOWLEDGED']) {
+    const state = sosDecision.getMapSosCompletionUiState({
+      incident: {
+        incidentId: 'inc-fall-open',
+        incidentType: 'AI_SUSPECTED_FALL',
+        status,
+        sosResponderAccountId: 'staff-1',
+      },
+      actor: assignedStaff,
+    });
+    assert.equal(state.visible, false);
+    assert.equal(state.isFall, true);
+    assert.equal(state.disabledReason, null);
+  }
+
+  // 2. Confirmed fall (IN_PROGRESS) shows fall-specific completion button & quick notes for assigned staff and ADMIN
+  for (const actor of [assignedStaff, adminActor]) {
+    const state = sosDecision.getMapSosCompletionUiState({
+      incident: {
+        incidentId: 'inc-fall-live',
+        incidentType: 'AI_SUSPECTED_FALL',
+        status: 'IN_PROGRESS',
+        sosResponderAccountId: 'staff-1',
+        acknowledgedByAccountId: 'staff-1',
+      },
+      actor,
+    });
+    assert.equal(state.visible, true);
+    assert.equal(state.isFall, true);
+    assert.equal(state.isRetryCloseOnly, false);
+    assert.equal(state.buttonLabel, 'Xác nhận kết thúc té ngã');
+    assert.equal(state.sheetTitle, 'Xác nhận kết thúc sự cố té ngã');
+    assert.ok(state.quickNotes.length >= 2);
+  }
+
+  // 3. RESOLVED fall shows retry-close-only state
+  const resolvedFallState = sosDecision.getMapSosCompletionUiState({
+    incident: {
+      incidentId: 'inc-fall-resolved',
+      incidentType: 'AI_SUSPECTED_FALL',
+      status: 'RESOLVED',
+      sosResponderAccountId: 'staff-1',
+    },
+    actor: assignedStaff,
+  });
+  assert.equal(resolvedFallState.visible, true);
+  assert.equal(resolvedFallState.isFall, true);
+  assert.equal(resolvedFallState.isRetryCloseOnly, true);
+  assert.equal(resolvedFallState.buttonLabel, 'Đóng hoàn tất té ngã (Thử lại)');
+
+  // 4. Unassigned staff sees hidden button + clear disabledReason on IN_PROGRESS / RESOLVED
+  const unassignedState = sosDecision.getMapSosCompletionUiState({
+    incident: {
+      incidentId: 'inc-fall-live',
+      incidentType: 'AI_SUSPECTED_FALL',
+      status: 'IN_PROGRESS',
+      sosResponderAccountId: 'staff-1',
+    },
+    actor: otherStaff,
+  });
+  assert.equal(unassignedState.visible, false);
+  assert.ok(unassignedState.disabledReason && unassignedState.disabledReason.length > 0);
+
+  // 5. Button SOS IN_PROGRESS uses SOS labels
+  const sosState = sosDecision.getMapSosCompletionUiState({
+    incident: {
+      incidentId: 'inc-sos-live',
+      incidentType: 'SOS',
+      status: 'IN_PROGRESS',
+      sosResponderAccountId: 'staff-1',
+    },
+    actor: assignedStaff,
+  });
+  assert.equal(sosState.visible, true);
+  assert.equal(sosState.isFall, false);
+  assert.equal(sosState.buttonLabel, 'Xác nhận kết thúc SOS');
+
+  // 6. Terminal statuses (CLOSED / FALSE_ALARM) stay hidden
+  for (const status of ['CLOSED', 'FALSE_ALARM']) {
+    const termState = sosDecision.getMapSosCompletionUiState({
+      incident: {
+        incidentId: 'inc-fall-done',
+        incidentType: 'AI_SUSPECTED_FALL',
+        status,
+        sosResponderAccountId: 'staff-1',
+      },
+      actor: adminActor,
+    });
+    assert.equal(termState.visible, false);
+    assert.equal(termState.disabledReason, null);
+  }
+
+  // 7. Full confirmed-fall completion using preset quickNote clears useSosContextStore cleanly
+  const store = sosContextStoreMod.useSosContextStore;
+  store.getState().resetAll();
+  const serverUrl = 'https://mediassistrover.duckdns.org/api/v1';
+  const accountId = 'staff-1';
+  const fallIncId = 'inc-fall-map-finish';
+  store.getState().recordCompletedCall(
+    {
+      incidentId: fallIncId,
+      robotId: 'robot-1',
+      sessionId: 'sess-1',
+      mode: 'MONITOR',
+      accountId,
+      serverUrl,
+      endedAt: '2026-12-19T08:00:00Z',
+    },
+    serverUrl,
+    accountId
+  );
+  store.getState().setActiveSosIncident(
+    {
+      incidentId: fallIncId,
+      incidentType: 'AI_SUSPECTED_FALL',
+      alertKind: 'AUTO_FALL',
+      status: 'IN_PROGRESS',
+    },
+    serverUrl,
+    accountId
+  );
+
+  const presetNote = sosDecision.getMapSosCompletionUiState({
+    incident: {
+      incidentId: fallIncId,
+      incidentType: 'AI_SUSPECTED_FALL',
+      status: 'IN_PROGRESS',
+      sosResponderAccountId: accountId,
+    },
+    actor: assignedStaff,
+  }).quickNotes[0];
+  const calls = [];
+  const completeRes = await sosDecision.submitSosCompleteDecision({
+    incidentId: fallIncId,
+    currentIncident: {
+      incidentId: fallIncId,
+      incidentType: 'AI_SUSPECTED_FALL',
+      status: 'IN_PROGRESS',
+      sosResponderAccountId: accountId,
+    },
+    resolutionNote: presetNote,
+    inFlightIncidentIds: new Set(),
+    resolveIncident: async (id, note) => {
+      calls.push(['resolve', id, note]);
+      return { incidentId: id, status: 'RESOLVED', resolutionNote: note };
+    },
+    closeIncident: async (id) => {
+      calls.push(['close', id]);
+      return { incidentId: id, status: 'CLOSED' };
+    },
+    refreshIncident: async () => null,
+    clearRouteForIncident: (id) => store.getState().invalidateRouteForIncident(id, serverUrl, accountId),
+    clearCompletedCall: (id) => store.getState().clearCompletedCall(id, serverUrl, accountId),
+  });
+
+  assert.equal(completeRes.ok, true);
+  assert.equal(completeRes.closed, true);
+  assert.deepEqual(calls, [
+    ['resolve', fallIncId, presetNote],
+    ['close', fallIncId],
+  ]);
+  const scopeKey = sosDecision.buildSosScopeKey({ serverUrl, accountId, incidentId: fallIncId });
+  assert.equal(store.getState().getActiveSosIncident(serverUrl, accountId), null);
+  assert.equal(store.getState().completedCallsByScope[scopeKey], undefined);
+  assert.equal(store.getState().routeInvalidationCounterByScope[scopeKey], 1);
+
+  // 8. Static wiring assertions on MapScreen and SosCompletionSheet
+  const mapSrc = readWorkspaceFile('src/screens/main/MapScreen.tsx');
+  assert.equal(mapSrc.includes('getMapSosCompletionUiState'), true);
+  assert.equal(mapSrc.includes('submitSosCompleteDecision'), true);
+  assert.equal(mapSrc.includes('submitSosCloseRetry'), true);
+  assert.equal(mapSrc.includes('SosCompletionSheet'), true);
+  assert.equal(mapSrc.includes('focusedSosIncident'), true);
+  assert.equal(mapSrc.includes('resolvedPendingCloseIncident'), true);
+});

@@ -52,6 +52,7 @@ interface QRScannerModalProps {
   onClose: () => void;
   onQrVerified?: () => void;
   onVerify?: (raw: string) => Promise<void>;
+  onRequestDecline?: () => void;
   initialTab?: 'show_qr' | 'scan_camera';
 }
 
@@ -72,6 +73,7 @@ export const QRScannerModal = ({
   onClose,
   onQrVerified,
   onVerify,
+  onRequestDecline,
   initialTab = 'show_qr',
 }: QRScannerModalProps) => {
   const [activeTab, setActiveTab] = useState<ModalTab>(initialTab);
@@ -675,6 +677,16 @@ export const QRScannerModal = ({
 
             {/* Nút Quay Lại Cố Định Ở Đáy Modal */}
             <View style={styles.footer}>
+              {purpose === 'DELIVERY_RECEIVER' && onRequestDecline && !isQrVerified && (
+                <TouchableOpacity
+                  style={styles.footerDeclineButton}
+                  accessibilityRole="button"
+                  onPress={onRequestDecline}
+                  activeOpacity={0.82}
+                >
+                  <Text style={styles.footerDeclineButtonText}>Từ chối nhận hàng · Chuyển về SOS</Text>
+                </TouchableOpacity>
+              )}
               <TouchableOpacity
                 style={styles.footerBackButton}
                 accessibilityRole="button"
@@ -828,7 +840,12 @@ const styles = StyleSheet.create({
   buttonText: { color: '#FFFFFF', fontWeight: '700' },
   error: { color: '#B91C1C', textAlign: 'center' },
 
-  footer: { paddingVertical: 12, backgroundColor: Colors.surface },
+  footer: { paddingVertical: 12, gap: 8, backgroundColor: Colors.surface },
+  footerDeclineButton: {
+    width: '100%', maxWidth: 450, alignSelf: 'center', minHeight: 46, alignItems: 'center', justifyContent: 'center',
+    borderWidth: 1, borderColor: '#FCA5A5', backgroundColor: '#FEF2F2', borderRadius: BorderRadius.md, paddingVertical: 11, paddingHorizontal: 12,
+  },
+  footerDeclineButtonText: { color: '#B91C1C', fontWeight: '700', fontSize: 14, textAlign: 'center' },
   footerBackButton: {
     width: '100%', maxWidth: 450, alignSelf: 'center', minHeight: 48, alignItems: 'center', justifyContent: 'center',
     borderWidth: 1, borderColor: Colors.inputBorder, borderRadius: BorderRadius.md, paddingVertical: 12,

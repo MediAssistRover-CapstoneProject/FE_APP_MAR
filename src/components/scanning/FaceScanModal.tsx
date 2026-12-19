@@ -54,6 +54,7 @@ export interface FaceScanModalProps {
   onClose: () => void;
   onFaceVerified?: () => void;
   onRefreshJob?: (jobId: string) => Promise<void> | void;
+  onRequestDecline?: () => void;
 }
 
 export const FaceScanModal: React.FC<FaceScanModalProps> = ({
@@ -69,6 +70,7 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
   onClose,
   onFaceVerified,
   onRefreshJob,
+  onRequestDecline,
 }) => {
   const currentAccountId = useAuthStore((s) => s.user?.accountId);
   const [latestJob, setLatestJob] = useState<JobResponse | null>(jobSnapshot ?? null);
@@ -552,6 +554,17 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
                   )}
                 </TouchableOpacity>
               </View>
+
+              {purpose === 'DELIVERY_RECEIVER' && onRequestDecline && !isVerified && !scanFailed && (
+                <TouchableOpacity
+                  style={styles.declineBtn}
+                  accessibilityRole="button"
+                  onPress={onRequestDecline}
+                  activeOpacity={0.82}
+                >
+                  <Text style={styles.declineBtnText}>Từ chối nhận hàng · Chuyển về SOS</Text>
+                </TouchableOpacity>
+              )}
             </View>
           )}
         </ScrollView>
@@ -766,6 +779,24 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
     color: '#FFFFFF',
+  },
+  declineBtn: {
+    width: '100%',
+    minHeight: 46,
+    borderRadius: BorderRadius.md,
+    borderWidth: 1,
+    borderColor: '#FCA5A5',
+    backgroundColor: 'rgba(254, 242, 242, 0.14)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 14,
+    marginTop: 10,
+  },
+  declineBtnText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#FECACA',
+    textAlign: 'center',
   },
   successFrame: {
     width: 132,

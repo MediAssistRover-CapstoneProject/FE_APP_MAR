@@ -1886,3 +1886,127 @@ export function pickAutoFocusedSosIncident(params: {
   }
   return null;
 }
+
+export interface MapSosCompletionUiState {
+  visible: boolean;
+  isFall: boolean;
+  isRetryCloseOnly: boolean;
+  buttonLabel: string;
+  sheetTitle: string;
+  sheetSubtitle: string;
+  defaultNotePlaceholder: string;
+  quickNotes: string[];
+  disabledReason: string | null;
+}
+
+/**
+ * Quyết định hiển thị nút xác nhận kết thúc sự cố té ngã / SOS ngay trên MapScreen.
+ * Chỉ hiện nút khi sự cố đã được xác nhận (IN_PROGRESS) hoặc chờ đóng lại (RESOLVED)
+ * và tài khoản hiện tại có quyền (ADMIN hoặc Staff được phân công / tiếp nhận).
+ */
+export function getMapSosCompletionUiState(params: {
+  incident?: Pick<
+    IncidentResponse,
+    | 'incidentId'
+    | 'incidentType'
+    | 'status'
+    | 'sosResponderAccountId'
+    | 'sosRoutingStatus'
+    | 'acknowledgedByAccountId'
+  > | null;
+  actor?: SosActorInfo | null;
+  fallbackAlertKind?: EmergencyAlertKind | null;
+}): MapSosCompletionUiState {
+  const isFall = Boolean(
+    (params.incident && isFallIncident(null, params.incident)) ||
+      (!params.incident?.incidentType && params.fallbackAlertKind === 'AUTO_FALL')
+  );
+
+  const hidden: MapSosCompletionUiState = {
+    visible: false,
+    isFall,
+    isRetryCloseOnly: false,
+    buttonLabel: '',
+    sheetTitle: '',
+    sheetSubtitle: '',
+    defaultNotePlaceholder: '',
+    quickNotes: [],
+    disabledReason: null,
+  };
+
+  if (!params.incident) {
+    return hidden;
+  }
+
+  const perm = canActOnSosCompletion(params.incident, params.actor);
+  const statusUpper = normalizeScopePart(params.incident.status).toUpperCase();
+
+  if (
+    perm.stage === 'UNAVAILABLE' ||
+    perm.stage === 'ALREADY_CLOSED' ||
+    perm.stage === 'FALSE_ALARM' ||
+    perm.stage === 'NEED_CONFIRM_FIRST'
+  ) {
+    return hidden;
+  }
+
+  if (perm.stage === 'NO_PERMISSION') {
+    return {
+      ...hidden,
+      disabledReason:
+        statusUpper === 'IN_PROGRESS' || statusUpper === 'RESOLVED'
+          ? perm.reason ||
+            'Chỉ ADMIN hoặc nhân viên được phân công xử lý SOS mới có quyền kết thúc sự cố.'
+          : null,
+    };
+  }
+
+  if (perm.stage === 'RETRY_CLOSE_ONLY') {
+    return {
+      visible: true,
+      isFall,
+      isRetryCloseOnly: true,
+      buttonLabel: isFall ? 'Đóng hoàn tất té ngã (Thử lại)' : 'Đóng hoàn tất SOS (Thử lại)',
+      sheetTitle: isFall ? 'Đóng hoàn tất sự cố té ngã' : 'Đóng hoàn tất SOS',
+      sheetSubtitle: '',
+      defaultNotePlaceholder: '',
+      quickNotes: [],
+      disabledReason: null,
+    };
+  }
+
+  if (isFall) {
+    return {
+      visible: true,
+      isFall: true,
+      isRetryCloseOnly: false,
+      buttonLabel: 'Xác nhận kết thúc té ngã',
+      sheetTitle: 'Xác nhận kết thúc sự cố té ngã',
+      sheetSubtitle:
+        'Xác nhận sau khi xem vị trí và hỗ trợ tại hiện trường để kết thúc, đóng hoàn tất sự kiện té ngã ngay trên bản đồ.',
+      defaultNotePlaceholder:
+        'Ví dụ: Đã đến hỗ trợ người té ngã tại hiện trường, tình trạng ổn định',
+      quickNotes: [
+        'Đã đến hỗ trợ người té ngã, hiện trường an toàn',
+        'Đã kiểm tra hiện trường và bàn giao nhân viên y tế',
+      ],
+      disabledReason: null,
+    };
+  }
+
+  return {
+    visible: true,
+    isFall: false,
+    isRetryCloseOnly: false,
+    buttonLabel: 'Xác nhận kết thúc SOS',
+    sheetTitle: 'Xác nhận kết thúc SOS',
+    sheetSubtitle:
+      'Ghi lại việc đã xử lý tại hiện trường để kết thúc và đóng hoàn tất sự cố ngay trên bản đồ.',
+    defaultNotePlaceholder: 'Nhập ghi chú xử lý tại hiện trường',
+    quickNotes: [
+      'Đã hỗ trợ bệnh nhân tại hiện trường, tình trạng ổn định',
+      'Đã kiểm tra và hoàn tất xử lý yêu cầu SOS',
+    ],
+    disabledReason: null,
+  };
+}

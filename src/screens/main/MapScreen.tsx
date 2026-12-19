@@ -59,6 +59,7 @@ import {
 import { isPatrolJob } from './staffPatrolMissionHelper';
 import { SOSCallModal } from '../../components/sos/SOSCallModal';
 import { SOSStreamModal } from '../../components/sos/SOSStreamModal';
+import { SosCompletionSheet } from '../../components/sos/SosCompletionSheet';
 import { BackendHospitalMap } from '../../components/map/BackendHospitalMap';
 import { BackendRobotMonitorModal } from '../../components/map/BackendRobotMonitorModal';
 import {
@@ -75,9 +76,14 @@ import {
   buildIncidentLocationSyncSignature,
   buildSosScopeKey,
   buildSosUserScopeKey,
+  canActOnSosCompletion,
+  getMapSosCompletionUiState,
   isTerminalIncidentStatus,
   pickAutoFocusedSosIncident,
   selectSosMapIncidentApiPlan,
+  submitSosCloseRetry,
+  submitSosCompleteDecision,
+  validateResolutionNote,
 } from './sosDecision';
 import {
   computeQueuePositions,
@@ -91,6 +97,8 @@ import { useAuthStore } from '../../store/useAuthStore';
 import { useStaffProfileStore } from '../../store/useStaffProfileStore';
 import { useSosDutyStore } from '../../store/useSosDutyStore';
 import { useSosContextStore } from '../../store/useSosContextStore';
+import { DeliverySosHandoverCard } from '../../components/delivery/DeliverySosHandoverCard';
+import { useDeliverySosAlerts } from './useDeliverySosAlerts';
 import { evaluateStaffSosDutyAccess } from './staffSosDuty';
 import {
   BatteryCharging,
@@ -99,6 +107,7 @@ import {
   Settings,
   Video,
   Check,
+  CheckCircle2,
   Pause,
   Play,
   RotateCcw,
@@ -300,14 +309,38 @@ export const MapScreen: React.FC = () => {
     }
   }, [canViewRobotCamera, showRobotMonitor]);
   const currentServerUrl = apiClient.getBaseUrl();
+  const sosHandoverScope =
+    canViewRobotCamera && authToken && currentUser?.accountId
+      ? `${currentServerUrl}::${currentUser.accountId.toLowerCase()}`
+      : '';
+  const {
+    activeJobIds: activeSosHandoverJobIds,
+    refresh: refreshSosHandoverAlerts,
+  } = useDeliverySosAlerts(
+    sosHandoverScope,
+    isFocused && appState === 'active',
+    currentServerUrl,
+    authToken,
+    currentUser?.accountId
+  );
 
   // Trạng thái tuyến đi bộ hỗ trợ SOS (từ phòng trực SOS -> vị trí SOS đã ghi nhận)
   const [focusedSosIncidentId, setFocusedSosIncidentId] = useState<string | null>(null);
+  const [focusedSosIncident, setFocusedSosIncident] = useState<IncidentResponse | null>(null);
+  const [resolvedPendingCloseIncident, setResolvedPendingCloseIncident] =
+    useState<IncidentResponse | null>(null);
+  const [showCompleteSosSheet, setShowCompleteSosSheet] = useState(false);
+  const [completeSosNote, setCompleteSosNote] = useState('');
+  const [completeSosNoteError, setCompleteSosNoteError] = useState<string | null>(null);
+  const [isCompletingSosOnMap, setIsCompletingSosOnMap] = useState(false);
+  const [mapCompletionFeedback, setMapCompletionFeedback] = useState<string | null>(null);
   const [sosRouteState, setSosRouteState] = useState<SosRouteViewState>({ kind: 'IDLE' });
   const [sosRouteReloadTick, setSosRouteReloadTick] = useState(0);
   const sosRequestGuardRef = useRef(new SosRouteRequestGuard());
   const dismissedSosKeysRef = useRef<Set<string>>(new Set());
   const lastIncidentLocationSigRef = useRef<string>('');
+  const focusedSosIncidentRef = useRef<IncidentResponse | null>(null);
+  const inFlightMapSosDecisionRef = useRef<Set<string>>(new Set());
 
   const activeMapRef = useRef<MapResponse | null>(null);
   const availableMapsRef = useRef<MapResponse[]>([]);
@@ -315,6 +348,9 @@ export const MapScreen: React.FC = () => {
   const mapImageMetadataRef = useRef<Record<string, any> | null>(null);
   const accountKeyRef = useRef<string | undefined>(currentAccountKey);
   const serverUrlRef = useRef<string>(currentServerUrl);
+  useEffect(() => {
+    focusedSosIncidentRef.current = focusedSosIncident;
+  }, [focusedSosIncident]);
   useEffect(() => {
     activeMapRef.current = activeMap;
   }, [activeMap]);
@@ -353,6 +389,8 @@ export const MapScreen: React.FC = () => {
   );
   const setActiveSosIncident = useSosContextStore((state) => state.setActiveSosIncident);
   const clearActiveSosIncident = useSosContextStore((state) => state.clearActiveSosIncident);
+  const clearCompletedCall = useSosContextStore((state) => state.clearCompletedCall);
+  const invalidateRouteForIncident = useSosContextStore((state) => state.invalidateRouteForIncident);
 
   const handleSelectBackendEndpoint = useCallback((endpoint: EndpointResponse) => {
     setSelectedEndpointId(endpoint.endpointId);
@@ -841,6 +879,12 @@ export const MapScreen: React.FC = () => {
       if (!isStillValid()) return;
 
       if (liveIncident) {
+        setFocusedSosIncident(liveIncident);
+        if (String(liveIncident.status || '').toUpperCase() !== 'RESOLVED') {
+          setResolvedPendingCloseIncident((cur) =>
+            cur?.incidentId === liveIncident.incidentId ? null : cur
+          );
+        }
         const nextSig = buildIncidentLocationSyncSignature(liveIncident);
         if (nextSig) lastIncidentLocationSigRef.current = nextSig;
         setActiveSosIncident(
@@ -874,6 +918,17 @@ export const MapScreen: React.FC = () => {
 
       if (apiPlan.action === 'CLEAR_TERMINAL') {
         clearActiveSosIncident(incidentId, serverAtStart, accountAtStart);
+        if (
+          liveIncident?.status === 'RESOLVED' &&
+          canActOnSosCompletion(liveIncident, currentUser).stage === 'RETRY_CLOSE_ONLY'
+        ) {
+          setResolvedPendingCloseIncident(liveIncident);
+        } else {
+          setResolvedPendingCloseIncident((cur) =>
+            cur?.incidentId === incidentId ? null : cur
+          );
+        }
+        setFocusedSosIncident((cur) => (cur?.incidentId === incidentId ? null : cur));
         setFocusedSosIncidentId((cur) => (cur === incidentId ? null : cur));
         setSosRouteState({ kind: 'IDLE' });
         return;
@@ -1031,7 +1086,7 @@ export const MapScreen: React.FC = () => {
         message: userMessage(err, 'Không thể tải tuyến đường đến SOS. Vui lòng thử lại.'),
       });
     }
-  }, [setActiveSosIncident, clearActiveSosIncident]);
+  }, [setActiveSosIncident, clearActiveSosIncident, currentUser]);
 
   // Xóa tuyến & hủy request cũ khi đổi tài khoản hoặc server
   const lastAuthScopeRef = useRef<string>(`${currentServerUrl}::${currentAccountKey || ''}`);
@@ -1041,8 +1096,15 @@ export const MapScreen: React.FC = () => {
       lastAuthScopeRef.current = nextScope;
       sosRequestGuardRef.current.invalidate();
       dismissedSosKeysRef.current.clear();
+      inFlightMapSosDecisionRef.current.clear();
       lastIncidentLocationSigRef.current = '';
       setFocusedSosIncidentId(null);
+      setFocusedSosIncident(null);
+      setResolvedPendingCloseIncident(null);
+      setShowCompleteSosSheet(false);
+      setCompleteSosNote('');
+      setCompleteSosNoteError(null);
+      setMapCompletionFeedback(null);
       setSosRouteState({ kind: 'IDLE' });
     }
   }, [currentServerUrl, currentAccountKey]);
@@ -1053,6 +1115,7 @@ export const MapScreen: React.FC = () => {
       sosRequestGuardRef.current.invalidate();
       lastIncidentLocationSigRef.current = '';
       setFocusedSosIncidentId(null);
+      setFocusedSosIncident(null);
       setSosRouteState({ kind: 'IDLE' });
     }
   }, [sosRouteInvalidationCounter, focusedSosIncidentId]);
@@ -1105,11 +1168,25 @@ export const MapScreen: React.FC = () => {
           if (matched) {
             if (isTerminalIncidentStatus(matched.status)) {
               clearActiveSosIncident(matched.incidentId, srv, acct);
+              if (
+                matched.status === 'RESOLVED' &&
+                canActOnSosCompletion(matched, currentUser).stage === 'RETRY_CLOSE_ONLY'
+              ) {
+                setResolvedPendingCloseIncident(matched);
+              } else {
+                setResolvedPendingCloseIncident((cur) =>
+                  cur?.incidentId === matched.incidentId ? null : cur
+                );
+              }
               lastIncidentLocationSigRef.current = '';
+              setFocusedSosIncident((cur) =>
+                cur?.incidentId === matched.incidentId ? null : cur
+              );
               setFocusedSosIncidentId((cur) => (cur === matched.incidentId ? null : cur));
               setSosRouteState({ kind: 'IDLE' });
               return;
             }
+            setFocusedSosIncident(matched);
             const nextSig = buildIncidentLocationSyncSignature(matched);
             if (
               lastIncidentLocationSigRef.current &&
@@ -1130,6 +1207,13 @@ export const MapScreen: React.FC = () => {
             } else if (!lastIncidentLocationSigRef.current && nextSig) {
               lastIncidentLocationSigRef.current = nextSig;
             }
+          } else if (!focusedSosIncidentRef.current) {
+            const detail = await incidentApi
+              .getIncidentDetail(focusedSosIncidentId)
+              .catch(() => null);
+            if (!cancelled && detail && !isTerminalIncidentStatus(detail.status)) {
+              setFocusedSosIncident(detail);
+            }
           }
           return;
         }
@@ -1142,6 +1226,7 @@ export const MapScreen: React.FC = () => {
         });
         if (candidate) {
           lastIncidentLocationSigRef.current = buildIncidentLocationSyncSignature(candidate);
+          setFocusedSosIncident(candidate);
           setActiveSosIncident(
             {
               incidentId: candidate.incidentId,
@@ -1177,8 +1262,7 @@ export const MapScreen: React.FC = () => {
     isFocused,
     authToken,
     canViewRobotCamera,
-    currentUser?.accountId,
-    currentUser?.role,
+    currentUser,
     focusedSosIncidentId,
     setActiveSosIncident,
     clearActiveSosIncident,
@@ -1245,6 +1329,7 @@ export const MapScreen: React.FC = () => {
     }
     lastIncidentLocationSigRef.current = '';
     setFocusedSosIncidentId(null);
+    setFocusedSosIncident(null);
     setSosRouteState({ kind: 'IDLE' });
   }, [
     focusedSosIncidentId,
@@ -1254,6 +1339,250 @@ export const MapScreen: React.FC = () => {
     clearActiveSosIncident,
     currentServerUrl,
     currentAccountKey,
+  ]);
+
+  const mapCompletionUi = useMemo(
+    () =>
+      getMapSosCompletionUiState({
+        incident: focusedSosIncident,
+        actor: currentUser,
+        fallbackAlertKind:
+          activeSosIncident?.incidentId === focusedSosIncidentId
+            ? activeSosIncident?.alertKind
+            : null,
+      }),
+    [
+      focusedSosIncident,
+      currentUser,
+      activeSosIncident?.incidentId,
+      activeSosIncident?.alertKind,
+      focusedSosIncidentId,
+    ]
+  );
+
+  const refreshFocusedSosIncident = useCallback(async (id: string) => {
+    const latest = await incidentApi.getIncidentDetail(id).catch(() => null);
+    if (latest) {
+      setFocusedSosIncident((cur) => (cur?.incidentId === id ? latest : cur));
+    }
+    return latest;
+  }, []);
+
+  const handleRetryCloseSosOnMap = useCallback(
+    async (targetIncident: IncidentResponse) => {
+      const incidentId = targetIncident.incidentId;
+      const perm = canActOnSosCompletion(targetIncident, currentUser);
+      if (!perm.allowed && !perm.isAlreadyClosed) {
+        Alert.alert(
+          'Không có quyền thao tác',
+          perm.reason || 'Bạn không có quyền đóng sự cố này.'
+        );
+        await refreshFocusedSosIncident(incidentId);
+        return;
+      }
+
+      const srv = apiClient.getBaseUrl();
+      const acct = accountKeyRef.current;
+      setIsCompletingSosOnMap(true);
+      const res = await submitSosCloseRetry({
+        incidentId,
+        currentIncident: targetIncident,
+        inFlightIncidentIds: inFlightMapSosDecisionRef.current,
+        closeIncident: (id) => incidentApi.closeIncident(id),
+        refreshIncident: refreshFocusedSosIncident,
+        clearRouteForIncident: (id) => invalidateRouteForIncident(id, srv, acct),
+        clearCompletedCall: (id) => clearCompletedCall(id, srv, acct),
+      });
+      setIsCompletingSosOnMap(false);
+
+      if (res.ok && res.closed) {
+        sosRequestGuardRef.current.invalidate();
+        clearActiveSosIncident(incidentId, srv, acct);
+        lastIncidentLocationSigRef.current = '';
+        setFocusedSosIncident(null);
+        setFocusedSosIncidentId((cur) => (cur === incidentId ? null : cur));
+        setSosRouteState({ kind: 'IDLE' });
+        setResolvedPendingCloseIncident((cur) =>
+          cur?.incidentId === incidentId ? null : cur
+        );
+        setMapCompletionFeedback(null);
+        Alert.alert(
+          res.outcomeKind === 'ALREADY_CLOSED'
+            ? 'Sự cố đã đóng trước đó'
+            : 'Đã hoàn tất kết thúc sự cố',
+          'Sự cố đã chuyển sang Đã đóng (CLOSED) và tuyến hỗ trợ trên bản đồ đã được gỡ.'
+        );
+        return;
+      }
+
+      const msg = userMessage(
+        res.error,
+        'Chưa thể đóng sự cố trên máy chủ. Dữ liệu đã được làm mới, vui lòng thử lại.'
+      );
+      if (res.incident?.status === 'RESOLVED') {
+        setResolvedPendingCloseIncident(res.incident);
+      }
+      setMapCompletionFeedback(msg);
+      Alert.alert('Chưa đóng được sự cố', msg);
+    },
+    [
+      currentUser,
+      refreshFocusedSosIncident,
+      invalidateRouteForIncident,
+      clearCompletedCall,
+      clearActiveSosIncident,
+    ]
+  );
+
+  const handleOpenCompleteSosOnMap = useCallback(() => {
+    const incident = focusedSosIncidentRef.current;
+    if (!incident) return;
+    const perm = canActOnSosCompletion(incident, currentUser);
+    if (perm.isAlreadyClosed) {
+      const srv = apiClient.getBaseUrl();
+      const acct = accountKeyRef.current;
+      sosRequestGuardRef.current.invalidate();
+      clearActiveSosIncident(incident.incidentId, srv, acct);
+      setFocusedSosIncident(null);
+      setFocusedSosIncidentId(null);
+      setSosRouteState({ kind: 'IDLE' });
+      Alert.alert('Sự cố đã đóng', 'Sự cố này đã ở trạng thái Đã đóng (CLOSED).');
+      return;
+    }
+    if (perm.stage === 'RETRY_CLOSE_ONLY' && perm.allowed) {
+      void handleRetryCloseSosOnMap(incident);
+      return;
+    }
+    if (!perm.allowed) {
+      Alert.alert(
+        'Không thể kết thúc sự cố',
+        perm.reason || 'Tài khoản hoặc trạng thái hiện tại không hợp lệ để kết thúc sự cố.'
+      );
+      void refreshFocusedSosIncident(incident.incidentId);
+      return;
+    }
+    setCompleteSosNote(incident.resolutionNote || '');
+    setCompleteSosNoteError(null);
+    setShowCompleteSosSheet(true);
+  }, [
+    currentUser,
+    clearActiveSosIncident,
+    handleRetryCloseSosOnMap,
+    refreshFocusedSosIncident,
+  ]);
+
+  const handleSubmitCompleteSosOnMap = useCallback(async () => {
+    const incident = focusedSosIncidentRef.current;
+    if (!incident) return;
+    const incidentId = incident.incidentId;
+
+    const noteCheck = validateResolutionNote(completeSosNote);
+    if (!noteCheck.valid) {
+      setCompleteSosNoteError(noteCheck.error || 'Vui lòng nhập ghi chú xử lý.');
+      return;
+    }
+
+    const isFallEvent = getMapSosCompletionUiState({
+      incident,
+      actor: currentUser,
+      fallbackAlertKind:
+        activeSosIncident?.incidentId === incidentId ? activeSosIncident?.alertKind : null,
+    }).isFall;
+
+    const srv = apiClient.getBaseUrl();
+    const acct = accountKeyRef.current;
+    setCompleteSosNoteError(null);
+    setIsCompletingSosOnMap(true);
+
+    const res = await submitSosCompleteDecision({
+      incidentId,
+      currentIncident: incident,
+      resolutionNote: noteCheck.cleaned,
+      inFlightIncidentIds: inFlightMapSosDecisionRef.current,
+      resolveIncident: (id, note) => incidentApi.resolveIncident(id, note),
+      closeIncident: (id) => incidentApi.closeIncident(id),
+      refreshIncident: refreshFocusedSosIncident,
+      clearRouteForIncident: (id) => invalidateRouteForIncident(id, srv, acct),
+      clearCompletedCall: (id) => clearCompletedCall(id, srv, acct),
+    });
+
+    setIsCompletingSosOnMap(false);
+
+    if (res.ok && res.closed) {
+      sosRequestGuardRef.current.invalidate();
+      clearActiveSosIncident(incidentId, srv, acct);
+      lastIncidentLocationSigRef.current = '';
+      setShowCompleteSosSheet(false);
+      setCompleteSosNote('');
+      setCompleteSosNoteError(null);
+      setResolvedPendingCloseIncident((cur) =>
+        cur?.incidentId === incidentId ? null : cur
+      );
+      setMapCompletionFeedback(null);
+      setFocusedSosIncident(null);
+      setFocusedSosIncidentId((cur) => (cur === incidentId ? null : cur));
+      setSosRouteState({ kind: 'IDLE' });
+      Alert.alert(
+        isFallEvent ? 'Đã kết thúc sự cố té ngã' : 'Đã kết thúc SOS hoàn tất',
+        'Sự cố đã được giải quyết và đóng hoàn tất (CLOSED). Tuyến hỗ trợ trên bản đồ đã được gỡ.'
+      );
+      return;
+    }
+
+    if (res.outcomeKind === 'ALREADY_CLOSED' || res.outcomeKind === 'FALSE_ALARM') {
+      sosRequestGuardRef.current.invalidate();
+      clearActiveSosIncident(incidentId, srv, acct);
+      lastIncidentLocationSigRef.current = '';
+      setShowCompleteSosSheet(false);
+      setCompleteSosNote('');
+      setCompleteSosNoteError(null);
+      setResolvedPendingCloseIncident((cur) =>
+        cur?.incidentId === incidentId ? null : cur
+      );
+      setMapCompletionFeedback(null);
+      setFocusedSosIncident(null);
+      setFocusedSosIncidentId((cur) => (cur === incidentId ? null : cur));
+      setSosRouteState({ kind: 'IDLE' });
+      Alert.alert(
+        res.outcomeKind === 'FALSE_ALARM' ? 'Sự cố đã báo nhầm' : 'Sự cố đã đóng trước đó',
+        userMessage(res.error, 'Sự cố đã được cập nhật trên máy chủ.')
+      );
+      return;
+    }
+
+    if (res.outcomeKind === 'RESOLVED_CLOSE_FAILED' || res.outcomeKind === 'RESOLVED_ONLY') {
+      const msg = userMessage(
+        res.error,
+        'Đã ghi nhận sự cố đã giải quyết (RESOLVED), nhưng chưa đóng hoàn tất. Vui lòng thử lại bước đóng ngay trên bản đồ.'
+      );
+      sosRequestGuardRef.current.invalidate();
+      setShowCompleteSosSheet(false);
+      setCompleteSosNote('');
+      setCompleteSosNoteError(null);
+      setResolvedPendingCloseIncident(res.incident || incident);
+      setMapCompletionFeedback(msg);
+      setFocusedSosIncident(null);
+      setFocusedSosIncidentId((cur) => (cur === incidentId ? null : cur));
+      setSosRouteState({ kind: 'IDLE' });
+      Alert.alert('Đã giải quyết, chờ đóng hoàn tất', msg);
+      return;
+    }
+
+    if (res.incident) {
+      setFocusedSosIncident(res.incident);
+    }
+    setCompleteSosNoteError(
+      userMessage(res.error, 'Không thể kết thúc sự cố. Vui lòng thử lại.')
+    );
+  }, [
+    completeSosNote,
+    currentUser,
+    activeSosIncident?.incidentId,
+    activeSosIncident?.alertKind,
+    refreshFocusedSosIncident,
+    invalidateRouteForIncident,
+    clearCompletedCall,
+    clearActiveSosIncident,
   ]);
 
   const fetchDeliveryQueue = useCallback(async () => {
@@ -1683,6 +2012,21 @@ export const MapScreen: React.FC = () => {
           </View>
         </View>
 
+        {canViewRobotCamera && isFocused && appState === 'active' && activeSosHandoverJobIds.length > 0 && (
+          <View style={{ gap: 12, marginBottom: 14 }}>
+            {activeSosHandoverJobIds.map((hJobId) => (
+              <DeliverySosHandoverCard
+                key={`${sosHandoverScope}:map:${hJobId}`}
+                jobId={hJobId}
+                responderAccountId={currentUser?.accountId}
+                onRecovered={() => {
+                  void refreshSosHandoverAlerts();
+                }}
+              />
+            ))}
+          </View>
+        )}
+
         <View style={styles.mapCard}>
           <View style={styles.mapCardHeaderRow}>
             <View style={{ flex: 1 }}>
@@ -1810,6 +2154,29 @@ export const MapScreen: React.FC = () => {
                     </Text>
                   ) : null}
                   <View style={styles.sosRouteActions}>
+                    {!sosRouteState.route.isPreviewOnly && mapCompletionUi.visible ? (
+                      <TouchableOpacity
+                        style={[
+                          styles.sosRouteCompleteBtn,
+                          isCompletingSosOnMap && { opacity: 0.65 },
+                        ]}
+                        onPress={handleOpenCompleteSosOnMap}
+                        disabled={isCompletingSosOnMap}
+                        activeOpacity={0.85}
+                        accessibilityRole="button"
+                      >
+                        {isCompletingSosOnMap ? (
+                          <ActivityIndicator size="small" color="#FFFFFF" />
+                        ) : (
+                          <>
+                            <CheckCircle2 size={13} color="#FFFFFF" />
+                            <Text style={styles.sosRouteCompleteText}>
+                              {mapCompletionUi.buttonLabel}
+                            </Text>
+                          </>
+                        )}
+                      </TouchableOpacity>
+                    ) : null}
                     <TouchableOpacity
                       style={styles.sosRouteRetryBtn}
                       onPress={() => setSosRouteReloadTick((t) => t + 1)}
@@ -1818,6 +2185,11 @@ export const MapScreen: React.FC = () => {
                       <Text style={styles.sosRouteRetryText}>Tải lại tuyến</Text>
                     </TouchableOpacity>
                   </View>
+                  {!sosRouteState.route.isPreviewOnly &&
+                  !mapCompletionUi.visible &&
+                  mapCompletionUi.disabledReason ? (
+                    <Text style={styles.sosRouteSubHint}>{mapCompletionUi.disabledReason}</Text>
+                  ) : null}
                 </>
               ) : (
                 <>
@@ -1874,6 +2246,29 @@ export const MapScreen: React.FC = () => {
                     Bạn có thể tải lại khi có thông tin vị trí mới.
                   </Text>
                   <View style={styles.sosRouteActions}>
+                    {mapCompletionUi.visible ? (
+                      <TouchableOpacity
+                        style={[
+                          styles.sosRouteCompleteBtn,
+                          isCompletingSosOnMap && { opacity: 0.65 },
+                        ]}
+                        onPress={handleOpenCompleteSosOnMap}
+                        disabled={isCompletingSosOnMap}
+                        activeOpacity={0.85}
+                        accessibilityRole="button"
+                      >
+                        {isCompletingSosOnMap ? (
+                          <ActivityIndicator size="small" color="#FFFFFF" />
+                        ) : (
+                          <>
+                            <CheckCircle2 size={13} color="#FFFFFF" />
+                            <Text style={styles.sosRouteCompleteText}>
+                              {mapCompletionUi.buttonLabel}
+                            </Text>
+                          </>
+                        )}
+                      </TouchableOpacity>
+                    ) : null}
                     <TouchableOpacity
                       style={styles.sosRouteRetryBtn}
                       onPress={() => setSosRouteReloadTick((t) => t + 1)}
@@ -1882,10 +2277,63 @@ export const MapScreen: React.FC = () => {
                       <Text style={styles.sosRouteRetryText}>Thử tải lại</Text>
                     </TouchableOpacity>
                   </View>
+                  {!mapCompletionUi.visible && mapCompletionUi.disabledReason ? (
+                    <Text style={styles.sosRouteSubHint}>{mapCompletionUi.disabledReason}</Text>
+                  ) : null}
                 </>
               )}
             </View>
           )}
+
+          {sosRouteState.kind === 'IDLE' && resolvedPendingCloseIncident ? (
+            <View style={styles.sosPendingCloseCard}>
+              <View style={styles.sosRouteHeaderRow}>
+                <Text style={styles.sosPendingCloseTitle}>
+                  Đã giải quyết sự cố · Chờ đóng hoàn tất
+                </Text>
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel="Ẩn thông báo chờ đóng sự cố"
+                  hitSlop={10}
+                  onPress={() => {
+                    setResolvedPendingCloseIncident(null);
+                    setMapCompletionFeedback(null);
+                  }}
+                >
+                  <X size={16} color="#64748B" />
+                </TouchableOpacity>
+              </View>
+              {mapCompletionFeedback ? (
+                <Text style={styles.sosRouteMeta}>{mapCompletionFeedback}</Text>
+              ) : null}
+              <View style={styles.sosRouteActions}>
+                <TouchableOpacity
+                  style={[
+                    styles.sosRouteCompleteBtn,
+                    isCompletingSosOnMap && { opacity: 0.65 },
+                  ]}
+                  onPress={() => void handleRetryCloseSosOnMap(resolvedPendingCloseIncident)}
+                  disabled={isCompletingSosOnMap}
+                  activeOpacity={0.85}
+                  accessibilityRole="button"
+                >
+                  {isCompletingSosOnMap ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <>
+                      <CheckCircle2 size={13} color="#FFFFFF" />
+                      <Text style={styles.sosRouteCompleteText}>
+                        {getMapSosCompletionUiState({
+                          incident: resolvedPendingCloseIncident,
+                          actor: currentUser,
+                        }).buttonLabel || 'Đóng hoàn tất sự cố (Thử lại)'}
+                      </Text>
+                    </>
+                  )}
+                </TouchableOpacity>
+              </View>
+            </View>
+          ) : null}
 
           {/* Map Viewer */}
           <View style={styles.mapInnerContainer}>
@@ -2623,6 +3071,26 @@ export const MapScreen: React.FC = () => {
             focusJobNonce: Date.now(),
           });
         }}
+      />
+
+      <SosCompletionSheet
+        visible={showCompleteSosSheet}
+        title={mapCompletionUi.sheetTitle || 'Xác nhận kết thúc sự cố'}
+        subtitle={mapCompletionUi.sheetSubtitle}
+        placeholder={mapCompletionUi.defaultNotePlaceholder || 'Nhập ghi chú xử lý'}
+        submitLabel={mapCompletionUi.buttonLabel || 'Xác nhận kết thúc sự cố'}
+        quickNotes={mapCompletionUi.quickNotes}
+        note={completeSosNote}
+        error={completeSosNoteError}
+        isSubmitting={isCompletingSosOnMap}
+        onChangeNote={(txt) => {
+          setCompleteSosNote(txt);
+          if (completeSosNoteError) setCompleteSosNoteError(null);
+        }}
+        onClose={() => {
+          if (!isCompletingSosOnMap) setShowCompleteSosSheet(false);
+        }}
+        onSubmit={() => void handleSubmitCompleteSosOnMap()}
       />
     </View>
   );
@@ -4077,7 +4545,40 @@ const styles = StyleSheet.create({
   },
   sosRouteActions: {
     flexDirection: 'row',
-    marginTop: 4,
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 6,
+  },
+  sosRouteCompleteBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    backgroundColor: '#059669',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  sosRouteCompleteText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
+  sosPendingCloseCard: {
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 10,
+    borderWidth: 1,
+    gap: 4,
+    backgroundColor: '#ECFDF5',
+    borderColor: '#A7F3D0',
+  },
+  sosPendingCloseTitle: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#065F46',
   },
   sosRouteRetryBtn: {
     flexDirection: 'row',

@@ -98,6 +98,7 @@ export const ENDPOINTS = {
     AUTH_VERIFY: (jobId: string) => `/jobs/${jobId}/auth-verifications`,
     SOS_HANDOVER: (jobId: string) => `/jobs/${encodeURIComponent(jobId)}/delivery-sos-handover`,
     SOS_CONFIRM_OPEN: (jobId: string) => `/jobs/${encodeURIComponent(jobId)}/delivery-sos-handover/confirm-open`,
+    RECEIVER_DECLINE: (jobId: string) => `/jobs/${encodeURIComponent(jobId)}/receiver-decline`,
   },
 
   // 6. Cảnh báo (Alerts - Staff alert lifecycle)

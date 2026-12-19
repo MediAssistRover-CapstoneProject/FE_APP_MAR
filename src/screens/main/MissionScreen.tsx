@@ -22,7 +22,7 @@ import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 import { MainTabParamList } from '../../types/navigation';
 import { Colors, Spacing, BorderRadius, Typography, Shadows } from '../../constants/theme';
 import { StaffHeader } from '../../components/common/StaffHeader';
-import { deliveryApi, type AuthVerificationPurpose, type DeliveryResponse } from '../../api/modules/delivery.api';
+import { deliveryApi, type AuthVerificationPurpose, type DeliveryResponse, type DeliverySosHandover } from '../../api/modules/delivery.api';
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import { facilityApi } from '../../api/modules/facility.api';
 import { staffApi } from '../../api/modules/staff.api';
@@ -43,6 +43,7 @@ import {
 } from '../../api/types';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useStaffProfileStore } from '../../store/useStaffProfileStore';
+import { useSosDutyStore } from '../../store/useSosDutyStore';
 import { useDeliveryNotificationStore } from '../../store/useDeliveryNotificationStore';
 import { apiClient } from '../../api/client';
 import { userMessage } from '../../api/userMessage';
@@ -52,10 +53,14 @@ import { DeliveryListFilter, DeliveryOrderInfo, DeliveryOverview, DeliveryTracki
 import { robotApi } from '../../api/modules/robot.api';
 import { DeliveryMilestones } from '../../components/delivery/DeliveryMilestones';
 import { DeliverySosHandoverCard } from '../../components/delivery/DeliverySosHandoverCard';
+import { DeliveryReceiverDeclineSheet } from '../../components/delivery/DeliveryReceiverDeclineSheet';
 import {
+  getReceiverDeclineContext,
   hasSosHandover,
   isSosRecoveredDelivery,
 } from './deliverySosHandover';
+import { evaluateStaffSosDutyAccess } from './staffSosDuty';
+import { useDeliverySosAlerts } from './useDeliverySosAlerts';
 
 import {
   Search,
@@ -282,7 +287,7 @@ export const MissionScreen: React.FC = () => {
     return () => sub.remove();
   }, []);
 
-  const { user, fetchMe } = useAuthStore();
+  const { user, token, fetchMe } = useAuthStore();
   const [activeAccount, setActiveAccount] = useState<UserProfileResponse | null>(user);
   const currentSenderAccount = activeAccount || user;
 
@@ -338,7 +343,30 @@ export const MissionScreen: React.FC = () => {
     endpoint: EndpointResponse;
   }
 
-  const staffProfile = useStaffProfileStore((s) => s.staffMe?.staffProfile);
+  const staffMe = useStaffProfileStore((s) => s.staffMe);
+  const staffShifts = useStaffProfileStore((s) => s.shifts);
+  const staffProfile = staffMe?.staffProfile;
+  const sosRooms = useSosDutyStore((s) => s.rooms);
+  const isSosDuty = useMemo(
+    () =>
+      evaluateStaffSosDutyAccess({
+        user,
+        staffMe: staffMe?.account?.accountId === user?.accountId ? staffMe : null,
+        shifts: staffMe?.account?.accountId === user?.accountId ? staffShifts : [],
+        rooms: sosRooms,
+      }).isSosDuty,
+    [user, staffMe, staffShifts, sosRooms]
+  );
+  const {
+    activeJobIds: activeSosHandoverJobIds,
+    refresh: refreshSosHandoverAlerts,
+  } = useDeliverySosAlerts(
+    isSosDuty && token ? scope : '',
+    isFocused && appState === 'active',
+    apiBaseUrl,
+    token,
+    user?.accountId
+  );
 
   const [authMode, setAuthMode] = useState<DeliveryAuthMode>('qr');
   const [showAuthGuideDetail, setShowAuthGuideDetail] = useState(false);
@@ -416,6 +444,12 @@ export const MissionScreen: React.FC = () => {
   const [isSendingStepResponse, setIsSendingStepResponse] = useState(false);
   const [respondedStepId, setRespondedStepId] = useState('');
   const [scan, setScan] = useState<DeliveryScanContext | null>(null);
+  const [showDeclineSheet, setShowDeclineSheet] = useState(false);
+  const [receiverHandoverProbe, setReceiverHandoverProbe] = useState<{
+    jobId: string;
+    stepId: string;
+    view: DeliverySosHandover;
+  } | null>(null);
   const [recentQrVerified, setRecentQrVerified] = useState<{
     jobId: string;
     purpose: AuthVerificationPurpose;
@@ -515,6 +549,7 @@ export const MissionScreen: React.FC = () => {
       try {
         let staffMe: StaffMeResponse | null = null;
         try {
+          void useSosDutyStore.getState().ensureRoomsLoaded(false);
           const cachedProfile = await useStaffProfileStore.getState().ensureLoaded(false);
           staffMe = cachedProfile.staffMe;
         } catch (meErr) {
@@ -1440,6 +1475,62 @@ export const MissionScreen: React.FC = () => {
     ? handoffResponse(runningStep)
     : undefined;
 
+  const probedHandoverKeyRef = useRef<string>('');
+  useEffect(() => {
+    const jobId = activeJob?.jobId;
+    const stepId = runningStep?.jobStepId;
+    if (
+      section !== 'detail' ||
+      isSosHandover ||
+      !jobId ||
+      currentStepCode !== 'AUTH_RECEIVER' ||
+      !stepId ||
+      phase !== 'receiver' ||
+      !myTurn
+    ) {
+      return;
+    }
+    const probeKey = `${scope}:${jobId}:${stepId}`;
+    if (probedHandoverKeyRef.current === probeKey) return;
+    probedHandoverKeyRef.current = probeKey;
+    let cancelled = false;
+    void deliveryApi
+      .getSosHandover(jobId)
+      .then((view) => {
+        if (!cancelled && scopeRef.current === scope && selectedJobId.current === jobId) {
+          setReceiverHandoverProbe({ jobId, stepId, view });
+        }
+      })
+      .catch(() => {
+        // Fallback to step metadata and sheet pre-flight check when probe fails.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [section, isSosHandover, activeJob?.jobId, currentStepCode, runningStep?.jobStepId, phase, myTurn, scope]);
+
+  const probedHandoverView =
+    receiverHandoverProbe &&
+    activeJob &&
+    receiverHandoverProbe.jobId === activeJob.jobId &&
+    receiverHandoverProbe.stepId === runningStep?.jobStepId
+      ? receiverHandoverProbe.view
+      : null;
+  const receiverDeclineContext = !isSosHandover
+    ? getReceiverDeclineContext({
+        job: activeJob,
+        delivery: snapshot?.delivery,
+        accountId: user?.accountId,
+        handover: probedHandoverView,
+      })
+    : null;
+
+  useEffect(() => {
+    if (!receiverDeclineContext || isSosHandover || section !== 'detail') {
+      setShowDeclineSheet(false);
+    }
+  }, [receiverDeclineContext, isSosHandover, section]);
+
   // Face verification runs on the robot. Only signal a change witnessed by the
   // assigned receiver on this detail screen, never a historical result on entry.
   const faceStepKey = Platform.OS === 'web' && isFocused && appState === 'active' &&
@@ -1476,6 +1567,7 @@ export const MissionScreen: React.FC = () => {
     appState,
     isModalOpen: Boolean(
       scan ||
+        showDeclineSheet ||
         showPickupRoomModal ||
         showDeliveryRoomModal ||
         showMapSheet
@@ -2359,6 +2451,24 @@ export const MissionScreen: React.FC = () => {
               ))}
             </View>
           )}
+          {isSosDuty && isFocused && appState === 'active' && activeSosHandoverJobIds.length > 0 && (
+            <View style={{ gap: 12, marginBottom: 14 }}>
+              <Text style={styles.heading} accessibilityRole="header">
+                Thu hồi hàng giao nhận tại phòng SOS
+              </Text>
+              {activeSosHandoverJobIds.map((hJobId) => (
+                <DeliverySosHandoverCard
+                  key={`${scope}:sos:${hJobId}`}
+                  jobId={hJobId}
+                  responderAccountId={user?.accountId}
+                  onRecovered={() => {
+                    void refreshSosHandoverAlerts();
+                    void loadRecentJobsAndDetail(undefined, { silent: true });
+                  }}
+                />
+              ))}
+            </View>
+          )}
           <View style={styles.deliveryJobList}>
             <View style={styles.row}>
               <View style={styles.flex}>
@@ -3116,6 +3226,18 @@ export const MissionScreen: React.FC = () => {
                 <Text style={styles.small}>Đang chờ bước xác thực bằng mã QR sẵn sàng.</Text>
               )}
 
+              {!isSosHandover && receiverDeclineContext && !response && !isVerifiedForActiveJob && !isFaceVerifiedForActiveJob && (
+                <TouchableOpacity
+                  style={styles.receiverDeclineButton}
+                  accessibilityRole="button"
+                  onPress={() => setShowDeclineSheet(true)}
+                  activeOpacity={0.82}
+                >
+                  <AlertCircle size={16} color="#B91C1C" />
+                  <Text style={styles.receiverDeclineButtonText}>Từ chối nhận hàng · Chuyển về SOS</Text>
+                </TouchableOpacity>
+              )}
+
               {response && <View style={styles.handoffActionHighlight}>
                 <Text style={styles.handoffActionCaption}>
                   {response.responseType === 'PAYLOAD_CONFIRMED'
@@ -3303,10 +3425,10 @@ export const MissionScreen: React.FC = () => {
               <View style={styles.authGuideDetailBox}>
                 <Text style={styles.authGuideDetailText}>
                   {authMode === 'no_auth'
-                    ? '• Người gửi quét mã QR trong 120 giây.\n• Người nhận thường quét mã QR trong 30 giây.\n• Nếu quá 30 giây chưa xác thực, robot giữ khóa ngăn và tự mang hàng về phòng SOS.'
+                    ? '• Người gửi quét mã QR trong 120 giây.\n• Người nhận thường quét mã QR trong 30 giây.\n• Nếu người nhận từ chối hoặc quá 30 giây chưa xác thực, robot giữ khóa ngăn và tự mang hàng về phòng SOS.'
                     : authMode === 'qr'
-                    ? '• Hộc chứa hàng được robot khóa chặt bằng chốt Servo điện tử.\n• Người gửi quét mã QR trong 120 giây; người nhận thường quét mã QR trong 30 giây.\n• Nếu quá 30 giây chưa xác thực, robot giữ khóa ngăn và tự mang hàng về phòng SOS.'
-                    : '• Người gửi tại Điểm A luôn quét mã QR trong 120 giây (không cần avatar READY).\n• Người nhận quan trọng tại Điểm B có 30 giây xác thực khuôn mặt qua Camera Robot.\n• Nếu quá 30 giây chưa xác thực, robot giữ khóa ngăn và tự mang hàng về phòng SOS.'}
+                    ? '• Hộc chứa hàng được robot khóa chặt bằng chốt Servo điện tử.\n• Người gửi quét mã QR trong 120 giây; người nhận thường quét mã QR trong 30 giây.\n• Nếu người nhận từ chối hoặc quá 30 giây chưa xác thực, robot giữ khóa ngăn và tự mang hàng về phòng SOS.'
+                    : '• Người gửi tại Điểm A luôn quét mã QR trong 120 giây (không cần avatar READY).\n• Người nhận quan trọng tại Điểm B có 30 giây xác thực khuôn mặt qua Camera Robot.\n• Nếu người nhận từ chối hoặc quá 30 giây chưa xác thực, robot giữ khóa ngăn và tự mang hàng về phòng SOS.'}
                 </Text>
               </View>
             )}
@@ -3592,6 +3714,33 @@ export const MissionScreen: React.FC = () => {
           }}
           onQrVerified={() => handleQrVerifiedRedirect(scan)}
           onVerify={raw => verifyDeliveryQr(scan, raw)}
+          onRequestDecline={
+            scan.purpose === 'DELIVERY_RECEIVER' && receiverDeclineContext
+              ? () => {
+                  setScan(null);
+                  setShowDeclineSheet(true);
+                }
+              : undefined
+          }
+        />
+      )}
+      {receiverDeclineContext && activeJob && (
+        <DeliveryReceiverDeclineSheet
+          visible={showDeclineSheet}
+          jobId={receiverDeclineContext.jobId}
+          authJobStepId={receiverDeclineContext.authJobStepId}
+          expectedReceiverAccountId={receiverDeclineContext.expectedReceiverAccountId}
+          itemName={activeJobInfo?.title}
+          destination={activeJobInfo?.toText}
+          expiresAt={receiverDeclineContext.expiresAt}
+          onClose={() => setShowDeclineSheet(false)}
+          onDeclined={() => {
+            setShowDeclineSheet(false);
+            setScan(null);
+            void refreshSelectedJob(activeJob.jobId, { forceDeliveryRefresh: true }).catch(() => {});
+            void loadRecentJobsAndDetail(activeJob.jobId, { silent: true });
+            void loadDeliveryNotifications();
+          }}
         />
       )}
 
@@ -4179,6 +4328,24 @@ const styles = StyleSheet.create({
   },
   handoffControlAnchor: {
     gap: 10,
+  },
+  receiverDeclineButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    minHeight: 46,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#FCA5A5',
+    backgroundColor: '#FEF2F2',
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+  },
+  receiverDeclineButtonText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#B91C1C',
   },
   qrVerifiedBanner: {
     flexDirection: 'row',

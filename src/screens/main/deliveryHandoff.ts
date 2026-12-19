@@ -91,7 +91,7 @@ export function receiverTimeoutGuidance(step?: JobStepResponse): string {
   const timeout = step?.timeoutSecSnapshot;
   const retryWindow = typeof timeout === 'number' && Number.isInteger(timeout) && timeout > 0
     ? `trong ${timeout} giây` : 'trước khi hết thời gian xác thực';
-  return `Người nhận có thể thử lại ${retryWindow}. Nếu hết hạn, robot giữ ngăn hàng khóa và tự quay về phòng SOS.`;
+  return `Người nhận có thể thử lại ${retryWindow} hoặc từ chối nhận hàng. Nếu từ chối hoặc hết hạn, robot giữ ngăn hàng khóa và tự quay về phòng SOS.`;
 }
 
 export function resolveAuthenticationMethod(mode?: string | null): DeliveryAuthenticationMethod {

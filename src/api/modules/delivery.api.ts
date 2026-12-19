@@ -141,6 +141,7 @@ export interface DeliverySosHandover {
   currentStepCode: string | null;
   canRequestQr?: boolean;
   canConfirmOpen?: boolean;
+  canDecline?: boolean;
   currentStepExpiresAt: string | null;
   arrivedAt: string | null;
   recoveredAt: string | null;
@@ -212,6 +213,13 @@ export const deliveryApi = {
     return apiClient.post<DeliverySosOpenReceipt>(
       `/jobs/${encodeURIComponent(jobId)}/delivery-sos-handover/confirm-open`,
       { authJobStepId, confirmOpen: true },
+    );
+  },
+
+  declineDelivery(jobId: string, authJobStepId: string, reason: string): Promise<void> {
+    return apiClient.post<void>(
+      `/jobs/${encodeURIComponent(jobId)}/receiver-decline`,
+      { authJobStepId, reason: reason.trim() },
     );
   },
 

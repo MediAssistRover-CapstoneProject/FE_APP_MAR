@@ -1,29 +1,51 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
-import { CheckCircle2, Clock, PackageCheck, RefreshCw, ShieldCheck } from 'lucide-react-native';
+import { CheckCircle2, Clock, Lock, PackageCheck, RefreshCw, ShieldCheck } from 'lucide-react-native';
 import { deliveryApi, type DeliverySosHandover } from '../../api/modules/delivery.api';
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import type { JobResponse } from '../../api/types';
 import {
   canConfirmSosOpen,
   describeSosHandoverError,
+  getSosHandoverStageIndex,
   handoverConfirmation,
   handoverLabels,
+  isActiveSosHandoverView,
+  isPreparingSosAuthStep,
   milestoneLabels,
-  openHandoverStep,
   sosResponseKey,
 } from '../../screens/main/deliverySosHandover';
 
 type Snapshot = { view: DeliverySosHandover; job: JobResponse | null };
 
+const STAGE_ITEMS = [
+  { idx: 1, label: 'Mở thùng' },
+  { idx: 2, label: 'Lấy hàng' },
+  { idx: 3, label: 'Đóng thùng' },
+  { idx: 4, label: 'Khóa xong' },
+] as const;
+
 const hints: Record<string, string> = {
-  AUTH_SOS: 'Kiểm tra robot đã dừng đúng tại phòng SOS rồi bấm xác nhận mở khóa ngăn hàng trên ứng dụng (không dùng QR).',
-  UNLOCK_SOS: 'Chờ robot mở khóa Servo ngăn hàng...',
-  PAYLOAD_SOS: 'Đối chiếu danh sách và lấy đủ hàng trước khi xác nhận.',
-  CLOSE_SOS: 'Đóng nắp ngăn hàng và rút tay khỏi cơ cấu khóa.',
-  LOCK_SOS: 'Chờ robot khóa Servo ngăn hàng...',
-  VERIFY_SOS: 'Kiểm tra trực tiếp nắp ngăn hàng đã khóa chắc.',
+  ARRIVAL_SOS: 'Robot vừa dừng tại phòng SOS. Bạn có thể bấm "Mở thùng lấy hàng" ngay bên dưới.',
+  SPEAK_ARRIVAL_SOS: 'Robot vừa dừng tại phòng SOS và đang phát loa thông báo. Bạn có thể bấm "Mở thùng lấy hàng" ngay bên dưới.',
+  AUTH_SOS: 'Kiểm tra robot đã dừng đúng tại phòng SOS rồi bấm "Mở thùng lấy hàng" để mở khóa chốt Servo.',
+  UNLOCK_SOS: 'Đang mở khóa chốt Servo thùng hàng... Vui lòng chờ nắp mở rồi lấy hàng.',
+  PAYLOAD_SOS: 'Lấy đủ hàng ra khỏi thùng rồi bấm nút "Đã lấy đủ hàng khỏi thùng" bên dưới.',
+  CLOSE_SOS: 'Đóng kín nắp thùng hàng, rút tay khỏi chốt khóa rồi bấm nút đóng khóa bên dưới.',
+  LOCK_SOS: 'Robot đang đóng chốt khóa Servo thùng hàng...',
+  VERIFY_SOS: 'Kiểm tra nắp thùng đã đóng và khóa chắc chắn để hoàn tất thu hồi.',
 };
+
+/**
+ * Chống lệch giờ thiết bị so với server: khi BE vẫn trả AWAITING_SOS_HANDOVER + RUNNING,
+ * giữ effectiveNow < currentStepExpiresAt để không làm ẩn nhầm nút lấy/đóng thùng.
+ */
+function clockSafeNow(view: DeliverySosHandover, localNow: number): number {
+  if (view.status !== 'AWAITING_SOS_HANDOVER' || view.jobStatus !== 'RUNNING') return localNow;
+  const expiresMs = view.currentStepExpiresAt ? Date.parse(view.currentStepExpiresAt) : NaN;
+  if (!Number.isFinite(expiresMs)) return localNow;
+  return expiresMs <= localNow ? expiresMs - 1000 : localNow;
+}
 
 function formatMilestoneTime(iso?: string | null): string {
   if (!iso) return '';
@@ -56,14 +78,24 @@ export function DeliverySosHandoverCard({
   const [actionError, setActionError] = useState('');
   const [acceptedOpenStepId, setAcceptedOpenStepId] = useState('');
   const [acceptedStepId, setAcceptedStepId] = useState('');
+  const [waitingForSpeech, setWaitingForSpeech] = useState(false);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now);
+  const mountedRef = useRef(true);
   const generation = useRef(0);
   const pollPending = useRef(false);
   const acting = useRef(false);
   const paused = useRef(false);
+  const activePollRef = useRef(true);
   const recoveredNotifiedRef = useRef(false);
   const onRecoveredRef = useRef(onRecovered);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     onRecoveredRef.current = onRecovered;
@@ -75,8 +107,8 @@ export function DeliverySosHandoverCard({
     const needsJobDetail =
       Boolean(responderAccountId?.trim()) &&
       view.status === 'AWAITING_SOS_HANDOVER' &&
-      ['PAYLOAD_SOS', 'CLOSE_SOS', 'VERIFY_SOS'].includes(view.currentStepCode || '') &&
-      openHandoverStep(view, Date.now());
+      view.jobStatus === 'RUNNING' &&
+      ['PAYLOAD_SOS', 'CLOSE_SOS', 'VERIFY_SOS'].includes(view.currentStepCode || '');
     const job = needsJobDetail ? await dispatchApi.getJobDetail(jobId).catch(() => null) : null;
     return { view, job };
   }, [jobId, responderAccountId]);
@@ -87,21 +119,23 @@ export function DeliverySosHandoverCard({
     pollPending.current = true;
     try {
       const next = await load();
-      if (request !== generation.current) return;
+      if (!mountedRef.current || request !== generation.current) return;
       setSnapshot(next);
       setNow(Date.now());
       setError('');
       const st = next.view.status;
+      activePollRef.current = isActiveSosHandoverView(next.view);
       paused.current = ['RECOVERED_AT_SOS', 'MANUALLY_RECOVERED', 'CANCELLED'].includes(st);
       if ((st === 'RECOVERED_AT_SOS' || st === 'MANUALLY_RECOVERED') && !recoveredNotifiedRef.current) {
         recoveredNotifiedRef.current = true;
         onRecoveredRef.current?.();
       }
     } catch (err) {
-      if (request !== generation.current) return;
+      if (!mountedRef.current || request !== generation.current) return;
       setSnapshot(null);
       setError(describeSosHandoverError(err));
       paused.current = [403, 404].includes((err as { status?: number })?.status || 0);
+      activePollRef.current = false;
     } finally {
       if (request === generation.current) pollPending.current = false;
     }
@@ -110,14 +144,24 @@ export function DeliverySosHandoverCard({
   useEffect(() => {
     recoveredNotifiedRef.current = false;
     paused.current = false;
+    activePollRef.current = true;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
     void refresh();
-    const poll = setInterval(() => {
-      if (!paused.current) void refresh();
-    }, 4000);
+    const schedule = () => {
+      const delay = activePollRef.current ? 1500 : 4000;
+      timer = setTimeout(() => {
+        if (cancelled) return;
+        if (!paused.current) void refresh();
+        schedule();
+      }, delay);
+    };
+    schedule();
     return () => {
+      cancelled = true;
       generation.current++;
       pollPending.current = false;
-      clearInterval(poll);
+      clearTimeout(timer);
     };
   }, [refresh]);
 
@@ -132,47 +176,82 @@ export function DeliverySosHandoverCard({
     setActionError('');
   }, [view?.currentJobStepId, view?.status]);
 
-  const canOpen = canConfirmSosOpen(view, responderAccountId);
-  const confirm = view ? handoverConfirmation(view, snapshot.job, now, responderAccountId) : null;
-  const openAcceptedForCurrentStep = Boolean(view?.currentJobStepId && acceptedOpenStepId === view.currentJobStepId);
-  const stepAcceptedForCurrentStep = Boolean(view?.currentJobStepId && acceptedStepId === view.currentJobStepId);
+  const effectiveNow = view ? clockSafeNow(view, now) : now;
+  const canOpenNow = canConfirmSosOpen(view, responderAccountId);
+  const preparingAuth = isPreparingSosAuthStep(view, responderAccountId);
+  const canOpenOrPrepare = canOpenNow || preparingAuth;
+  const confirm = view ? handoverConfirmation(view, snapshot.job, effectiveNow, responderAccountId) : null;
+  const openAcceptedForCurrentStep = Boolean(
+    view?.currentJobStepId && acceptedOpenStepId === view.currentJobStepId
+  );
+  const stepAcceptedForCurrentStep = Boolean(
+    view?.currentJobStepId && acceptedStepId === view.currentJobStepId
+  );
 
   const act = async () => {
-    if (acting.current || !responderAccountId?.trim() || !view?.currentJobStepId || (!canOpen && !confirm)) return;
+    if (acting.current || !responderAccountId?.trim() || !view?.currentJobStepId || (!canOpenOrPrepare && !confirm)) {
+      return;
+    }
     const request = ++generation.current;
     acting.current = true;
     pollPending.current = false;
     setBusy(true);
     setActionError('');
+    setWaitingForSpeech(false);
     try {
-      const next = await load();
-      if (request !== generation.current) return;
+      let next = await load();
+      if (!mountedRef.current || request !== generation.current) return;
       setSnapshot(next);
-      const id = next.view.currentJobStepId;
-      if (!id || id !== view.currentJobStepId || next.view.currentStepCode !== view.currentStepCode) {
-        throw new Error('DELIVERY_SOS_STEP_CHANGED');
-      }
-      if (canOpen) {
-        if (!canConfirmSosOpen(next.view, responderAccountId)) {
-          throw new Error('DELIVERY_SOS_HANDOVER_NOT_ACTIVE');
+
+      if (canOpenOrPrepare) {
+        if (isPreparingSosAuthStep(next.view, responderAccountId)) {
+          setWaitingForSpeech(true);
+          for (let attempt = 0; attempt < 15; attempt += 1) {
+            await new Promise(resolve => setTimeout(resolve, 1000));
+            if (!mountedRef.current || request !== generation.current) return;
+            next = await load();
+            if (!mountedRef.current || request !== generation.current) return;
+            setSnapshot(next);
+            if (canConfirmSosOpen(next.view, responderAccountId)) break;
+            if (!isPreparingSosAuthStep(next.view, responderAccountId)) break;
+          }
+          setWaitingForSpeech(false);
         }
-        await deliveryApi.confirmSosHandoverOpen(jobId, id);
-        if (request === generation.current) setAcceptedOpenStepId(id);
+        const openStepId = next.view.currentJobStepId;
+        if (!openStepId || !canConfirmSosOpen(next.view, responderAccountId)) {
+          throw new Error(
+            next.view.currentStepCode === 'SPEAK_ARRIVAL_SOS' || next.view.currentStepCode === 'ARRIVAL_SOS'
+              ? 'Robot đang phát loa thông báo đến phòng SOS. Vui lòng thử bấm lại sau vài giây.'
+              : 'DELIVERY_SOS_HANDOVER_NOT_ACTIVE'
+          );
+        }
+        await deliveryApi.confirmSosHandoverOpen(jobId, openStepId);
+        if (mountedRef.current && request === generation.current) {
+          setAcceptedOpenStepId(openStepId);
+        }
       } else if (confirm) {
-        const action = handoverConfirmation(next.view, next.job, Date.now(), responderAccountId);
+        const id = next.view.currentJobStepId;
+        if (!id || id !== view.currentJobStepId || next.view.currentStepCode !== view.currentStepCode) {
+          throw new Error('DELIVERY_SOS_STEP_CHANGED');
+        }
+        const action = handoverConfirmation(next.view, next.job, clockSafeNow(next.view, Date.now()), responderAccountId);
         if (!action || JSON.stringify(action.payload) !== JSON.stringify(confirm.payload)) {
           throw new Error('Danh sách hàng đã thay đổi. Vui lòng đối chiếu lại.');
         }
         await deliveryApi.respondJobStep(id, action.payload, sosResponseKey(id, responderAccountId, action.payload));
-        if (request === generation.current) setAcceptedStepId(id);
+        if (mountedRef.current && request === generation.current) {
+          setAcceptedStepId(id);
+        }
       }
     } catch (err) {
-      if (request === generation.current) {
+      if (mountedRef.current && request === generation.current) {
+        setWaitingForSpeech(false);
         setActionError(describeSosHandoverError(err));
       }
     } finally {
-      if (request === generation.current) {
+      if (mountedRef.current && request === generation.current) {
         acting.current = false;
+        setWaitingForSpeech(false);
         setBusy(false);
         void refresh();
       }
@@ -181,19 +260,27 @@ export function DeliverySosHandoverCard({
 
   const expiresMs = view?.currentStepExpiresAt ? Date.parse(view.currentStepExpiresAt) : NaN;
   const seconds = Number.isFinite(expiresMs) ? Math.max(0, Math.ceil((expiresMs - now) / 1000)) : null;
-  const isAuthStep = view?.status === 'AWAITING_SOS_HANDOVER' && view.currentStepCode === 'AUTH_SOS';
+  const stepCode = view?.currentStepCode || '';
+  const isAwaiting = view?.status === 'AWAITING_SOS_HANDOVER';
+  const isAuthStep = isAwaiting && stepCode === 'AUTH_SOS';
+  const isUnlocking = isAwaiting && (stepCode === 'UNLOCK_SOS' || (stepCode === 'AUTH_SOS' && openAcceptedForCurrentStep));
+  const isLocking = isAwaiting && stepCode === 'LOCK_SOS';
   const isRecovered = view?.status === 'RECOVERED_AT_SOS';
   const isManualRecovered = view?.status === 'MANUALLY_RECOVERED';
+  const stageIndex = getSosHandoverStageIndex(view);
+
   const buttonLabel = !responderAccountId?.trim()
     ? null
-    : canOpen
+    : canOpenOrPrepare
     ? openAcceptedForCurrentStep
       ? null
-      : 'Xác nhận mở thùng nhận hàng'
+      : 'Mở thùng lấy hàng'
     : !stepAcceptedForCurrentStep
     ? confirm?.label || null
     : null;
 
+  const isCloseButton = stepCode === 'CLOSE_SOS';
+  const isVerifyButton = stepCode === 'VERIFY_SOS';
   const history = Array.isArray(view?.history) ? view!.history : [];
 
   return (
@@ -202,7 +289,9 @@ export function DeliverySosHandoverCard({
         <View style={[styles.iconWrap, isRecovered || isManualRecovered ? styles.iconWrapSuccess : undefined]}>
           {isRecovered || isManualRecovered ? (
             <CheckCircle2 size={20} color="#0F766E" />
-          ) : isAuthStep ? (
+          ) : isCloseButton || isLocking ? (
+            <Lock size={19} color="#116B76" />
+          ) : isAuthStep || preparingAuth ? (
             <ShieldCheck size={20} color="#116B76" />
           ) : (
             <PackageCheck size={20} color="#116B76" />
@@ -216,10 +305,40 @@ export function DeliverySosHandoverCard({
         </View>
       </View>
 
+      {(isAwaiting || isRecovered || isManualRecovered) && (
+        <View style={styles.stepperRow}>
+          {STAGE_ITEMS.map((stage) => {
+            const done = isRecovered || isManualRecovered || stage.idx < stageIndex;
+            const current = !isRecovered && !isManualRecovered && stage.idx === stageIndex;
+            return (
+              <View
+                key={stage.idx}
+                style={[
+                  styles.stepPill,
+                  done && styles.stepPillDone,
+                  current && styles.stepPillCurrent,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.stepPillText,
+                    done && styles.stepPillTextDone,
+                    current && styles.stepPillTextCurrent,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {stage.idx}. {stage.label}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
+      )}
+
       {!view && !error && <ActivityIndicator color="#116B76" />}
 
-      {view?.status === 'AWAITING_SOS_HANDOVER' && (
-        <Text style={styles.text}>{hints[view.currentStepCode || ''] || 'Đang chờ bước bàn giao tiếp theo.'}</Text>
+      {isAwaiting && (
+        <Text style={styles.text}>{hints[stepCode] || 'Đang chờ bước bàn giao tiếp theo.'}</Text>
       )}
 
       {isRecovered && (
@@ -240,7 +359,7 @@ export function DeliverySosHandoverCard({
         </View>
       )}
 
-      {isAuthStep && !canOpen && !openAcceptedForCurrentStep && (
+      {isAuthStep && !canOpenNow && !openAcceptedForCurrentStep && (
         <View style={styles.waitBox}>
           <Clock size={16} color="#92400E" />
           <Text style={styles.waitText}>
@@ -249,21 +368,23 @@ export function DeliverySosHandoverCard({
         </View>
       )}
 
-      {view?.status === 'AWAITING_SOS_HANDOVER' && seconds !== null && (
+      {isAwaiting && seconds !== null && !isUnlocking && !isLocking && (
         <Text style={styles.timerText}>
           {seconds > 0
             ? `Cửa sổ bước hiện tại còn ${seconds} giây`
             : isAuthStep
             ? 'Hệ thống tự động duy trì thời gian chờ mở ngăn tại phòng SOS khi thùng còn niêm phong.'
-            : 'Bước đã hết hạn. Đang chờ máy chủ cập nhật.'}
+            : 'Bước đang chờ cập nhật trạng thái từ máy chủ.'}
         </Text>
       )}
 
-      {isAuthStep && openAcceptedForCurrentStep && (
+      {(isUnlocking || isLocking) && (
         <View style={styles.acceptedBox}>
           <ActivityIndicator size="small" color="#116B76" />
           <Text style={styles.acceptedText}>
-            Đã gửi lệnh mở ngăn (HTTP 202) — Đang chờ Robot mở khóa Servo...
+            {isLocking
+              ? 'Robot đang đóng chốt khóa Servo thùng hàng...'
+              : 'Đã gửi lệnh mở ngăn — Đang chờ Robot mở khóa Servo...'}
           </Text>
         </View>
       )}
@@ -283,11 +404,20 @@ export function DeliverySosHandoverCard({
         <Pressable
           accessibilityRole="button"
           disabled={busy}
-          style={[styles.button, busy && styles.buttonBusy]}
+          style={[
+            styles.button,
+            (isCloseButton || isVerifyButton) && styles.buttonSecondaryTone,
+            busy && styles.buttonBusy,
+          ]}
           onPress={() => { void act(); }}
         >
           {busy ? (
-            <ActivityIndicator color="#FFFFFF" size="small" />
+            <View style={styles.busyRow}>
+              <ActivityIndicator color="#FFFFFF" size="small" />
+              <Text style={styles.buttonText}>
+                {waitingForSpeech ? 'Đang chờ robot phát loa & mở thùng...' : 'Đang gửi lệnh...'}
+              </Text>
+            </View>
           ) : (
             <Text style={styles.buttonText}>{buttonLabel}</Text>
           )}
@@ -339,12 +469,12 @@ export function DeliverySosHandoverCard({
 
 const styles = StyleSheet.create({
   card: {
-    padding: 18,
+    padding: 16,
     gap: 12,
     backgroundColor: '#F0F8F8',
     borderRadius: 16,
-    borderWidth: 1,
-    borderColor: '#CBE6E8',
+    borderWidth: 1.5,
+    borderColor: '#5EEAD4',
   },
   headerRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   iconWrap: {
@@ -359,6 +489,40 @@ const styles = StyleSheet.create({
   flex: { flex: 1, minWidth: 0 },
   title: { fontSize: 17, fontWeight: '700', color: '#15394A' },
   endpoint: { fontSize: 13, color: '#3E6070', marginTop: 2 },
+  stepperRow: {
+    flexDirection: 'row',
+    gap: 6,
+    flexWrap: 'nowrap',
+  },
+  stepPill: {
+    flex: 1,
+    paddingVertical: 6,
+    paddingHorizontal: 4,
+    borderRadius: 8,
+    backgroundColor: '#E2ECEE',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepPillDone: {
+    backgroundColor: '#CCFBF1',
+    borderWidth: 1,
+    borderColor: '#5EEAD4',
+  },
+  stepPillCurrent: {
+    backgroundColor: '#116B76',
+  },
+  stepPillText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#475569',
+  },
+  stepPillTextDone: {
+    color: '#0F766E',
+  },
+  stepPillTextCurrent: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+  },
   text: { fontSize: 14, lineHeight: 20, color: '#315061' },
   timerText: { fontSize: 13, lineHeight: 19, color: '#0F4C5C', fontWeight: '600' },
   waitBox: {
@@ -404,14 +568,19 @@ const styles = StyleSheet.create({
   itemListTitle: { fontSize: 13, fontWeight: '700', color: '#15394A', marginBottom: 2 },
   itemRow: { fontSize: 14, lineHeight: 20, color: '#315061' },
   button: {
-    backgroundColor: '#116B76',
-    borderRadius: 10,
+    backgroundColor: '#0F766E',
+    borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
-    minHeight: 46,
-    padding: 13,
+    minHeight: 48,
+    paddingVertical: 13,
+    paddingHorizontal: 14,
   },
-  buttonBusy: { opacity: 0.7 },
+  buttonSecondaryTone: {
+    backgroundColor: '#0369A1',
+  },
+  buttonBusy: { opacity: 0.78 },
+  busyRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   buttonText: { color: '#FFFFFF', fontWeight: '700', fontSize: 15 },
   error: { color: '#9F2626', fontSize: 13, lineHeight: 19, fontWeight: '600' },
   historyBox: {

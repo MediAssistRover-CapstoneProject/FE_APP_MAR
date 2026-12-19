@@ -77,6 +77,7 @@ export const QRScannerModal = ({
   initialTab = 'show_qr',
 }: QRScannerModalProps) => {
   const [activeTab, setActiveTab] = useState<ModalTab>(initialTab);
+  const [closingForDecline, setClosingForDecline] = useState(false);
   const { width, height } = useWindowDimensions();
   const displaySize = Math.max(1, Math.min(360, width - 2 * Spacing.lg, Math.round(height * 0.43)));
   const handoffCaption = [itemName, handoffLocation].filter(Boolean).join(' · ');
@@ -418,8 +419,15 @@ export const QRScannerModal = ({
 
   return (
     <Modal
-      visible
+      visible={!closingForDecline}
       animationType="slide"
+      onDismiss={() => {
+        // iOS must finish dismissing this native modal before presenting the next one.
+        if (!closingForDecline || !mounted.current) return;
+        if (isQrVerified) handleVerifiedRedirect();
+        else if (onRequestDecline) onRequestDecline();
+        else onClose();
+      }}
       onRequestClose={isQrVerified ? handleVerifiedRedirect : onClose}
     >
       <SafeAreaView style={styles.container} edges={['top', 'right', 'bottom', 'left']}>
@@ -681,7 +689,10 @@ export const QRScannerModal = ({
                 <TouchableOpacity
                   style={styles.footerDeclineButton}
                   accessibilityRole="button"
-                  onPress={onRequestDecline}
+                  onPress={() => {
+                    if (Platform.OS === 'ios') setClosingForDecline(true);
+                    else onRequestDecline();
+                  }}
                   activeOpacity={0.82}
                 >
                   <Text style={styles.footerDeclineButtonText}>Từ chối nhận hàng · Chuyển về SOS</Text>

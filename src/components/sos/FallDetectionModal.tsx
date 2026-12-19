@@ -454,7 +454,7 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
                       <>
                         <CheckCircle2 size={16} color="#FFFFFF" />
                         <Text style={styles.resolveBtnText}>
-                          Xác nhận kết thúc SOS (Thử đóng lại)
+                          {isGestureSos ? 'Thử đóng sự cố SOS' : 'Thử đóng sự cố té ngã'}
                         </Text>
                       </>
                     )}
@@ -497,7 +497,7 @@ export const FallDetectionModal: React.FC<FallDetectionModalProps> = ({
                     ) : (
                       <>
                         <CheckCircle2 size={16} color="#FFFFFF" />
-                        <Text style={styles.resolveBtnText}>Xác nhận kết thúc SOS</Text>
+                        <Text style={styles.resolveBtnText}>{isGestureSos ? 'Xác nhận kết thúc SOS' : 'Xác nhận kết thúc té ngã'}</Text>
                       </>
                     )}
                   </TouchableOpacity>

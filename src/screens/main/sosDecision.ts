@@ -1118,7 +1118,7 @@ export function canActOnSosCompletion(
       isAdmin,
       isAssignedResponder,
       stage: 'NEED_CONFIRM_FIRST',
-      reason: 'Cần xác nhận sự cố thật (/confirm) để chuyển sang IN_PROGRESS trước khi kết thúc SOS.',
+      reason: 'Hãy xác nhận có sự cố trước khi kết thúc xử lý.',
     };
   }
 
@@ -1187,7 +1187,7 @@ export function validateResolutionNote(
     return {
       valid: false,
       cleaned: '',
-      error: 'Vui lòng nhập ghi chú xử lý (resolutionNote) trước khi xác nhận kết thúc SOS.',
+      error: 'Vui lòng nhập ghi chú xử lý trước khi kết thúc sự cố.',
     };
   }
   if (cleaned.length > 4000) {
@@ -1200,424 +1200,126 @@ export function validateResolutionNote(
   return { valid: true, cleaned };
 }
 
-export async function submitSosCloseRetry(params: {
+interface SosCompletionRequest {
   incidentId: string;
-  currentIncident?: IncidentResponse | null;
+  currentIncident: IncidentResponse;
+  actor: SosActorInfo | null | undefined;
+  isCurrent?: () => boolean;
   inFlightIncidentIds: Set<string>;
   closeIncident: (id: string) => Promise<IncidentResponse>;
   refreshIncident: (id: string) => Promise<IncidentResponse | null>;
   clearRouteForIncident?: (incidentId: string) => void;
   clearCompletedCall?: (incidentId: string) => void;
-}): Promise<SosCompletionResult> {
-  const {
-    incidentId,
-    currentIncident,
-    inFlightIncidentIds,
-    closeIncident,
-    refreshIncident,
-    clearRouteForIncident,
-    clearCompletedCall,
-  } = params;
-
-  if (inFlightIncidentIds.has(incidentId)) {
-    return {
-      ok: false,
-      outcomeKind: 'IN_FLIGHT',
-      resolveCalled: false,
-      resolveSucceeded: currentIncident?.status === 'RESOLVED' || currentIncident?.status === 'CLOSED',
-      closeCalled: false,
-      closed: currentIncident?.status === 'CLOSED',
-      incident: currentIncident || undefined,
-      error: {
-        kind: 'VALIDATION',
-        message: 'Yêu cầu đóng sự cố trước đó đang được xử lý.',
-        shouldRefreshIncident: false,
-      },
-    };
-  }
-
-  if (currentIncident?.status === 'CLOSED') {
-    clearCompletedCall?.(incidentId);
-    clearRouteForIncident?.(incidentId);
-    return {
-      ok: true,
-      outcomeKind: 'ALREADY_CLOSED',
-      resolveCalled: false,
-      resolveSucceeded: true,
-      closeCalled: false,
-      closed: true,
-      incident: currentIncident,
-      routeCleared: true,
-    };
-  }
-
-  inFlightIncidentIds.add(incidentId);
-  try {
-    const latestBeforeClose = await refreshIncident(incidentId).catch(() => null);
-    const effective = latestBeforeClose || currentIncident;
-
-    if (effective?.status === 'CLOSED') {
-      clearCompletedCall?.(incidentId);
-      clearRouteForIncident?.(incidentId);
-      return {
-        ok: true,
-        outcomeKind: 'ALREADY_CLOSED',
-        resolveCalled: false,
-        resolveSucceeded: true,
-        closeCalled: false,
-        closed: true,
-        incident: effective,
-        routeCleared: true,
-      };
-    }
-
-    if (effective?.status === 'FALSE_ALARM') {
-      clearCompletedCall?.(incidentId);
-      clearRouteForIncident?.(incidentId);
-      return {
-        ok: false,
-        outcomeKind: 'FALSE_ALARM',
-        resolveCalled: false,
-        resolveSucceeded: false,
-        closeCalled: false,
-        closed: false,
-        incident: effective,
-        routeCleared: true,
-        error: {
-          kind: 'CONFLICT',
-          message: 'Sự cố đã được đánh dấu báo nhầm (FALSE_ALARM).',
-          shouldRefreshIncident: false,
-        },
-      };
-    }
-
-    if (effective?.status && effective.status !== 'RESOLVED') {
-      return {
-        ok: false,
-        outcomeKind: 'NOT_IN_PROGRESS',
-        resolveCalled: false,
-        resolveSucceeded: false,
-        closeCalled: false,
-        closed: false,
-        incident: effective,
-        error: {
-          kind: 'CONFLICT',
-          message: `Trạng thái hiện tại trên máy chủ là ${effective.status}, không thể đóng trực tiếp.`,
-          shouldRefreshIncident: false,
-        },
-      };
-    }
-
-    try {
-      const closedIncident = await closeIncident(incidentId);
-      clearCompletedCall?.(incidentId);
-      clearRouteForIncident?.(incidentId);
-      const isClosed = closedIncident.status === 'CLOSED';
-      return {
-        ok: isClosed,
-        outcomeKind: isClosed ? 'CLOSED' : 'RESOLVED_ONLY',
-        resolveCalled: false,
-        resolveSucceeded: true,
-        closeCalled: true,
-        closed: isClosed,
-        incident: closedIncident,
-        routeCleared: true,
-        ...(isClosed
-          ? {}
-          : {
-              error: {
-                kind: 'CONFLICT',
-                message: `Máy chủ trả về trạng thái ${closedIncident.status} sau khi gọi đóng sự cố.`,
-                shouldRefreshIncident: true,
-              },
-            }),
-      };
-    } catch (closeErr) {
-      const info = classifySosDecisionError(closeErr);
-      const refreshed = await refreshIncident(incidentId).catch(() => null);
-      if (refreshed?.status === 'CLOSED') {
-        clearCompletedCall?.(incidentId);
-        clearRouteForIncident?.(incidentId);
-        return {
-          ok: true,
-          outcomeKind: 'ALREADY_CLOSED',
-          resolveCalled: false,
-          resolveSucceeded: true,
-          closeCalled: true,
-          closed: true,
-          incident: refreshed,
-          routeCleared: true,
-        };
-      }
-      const nextIncident = refreshed || effective || undefined;
-      if (nextIncident?.status === 'RESOLVED') {
-        clearCompletedCall?.(incidentId);
-        clearRouteForIncident?.(incidentId);
-      }
-      return {
-        ok: false,
-        outcomeKind: 'RESOLVED_CLOSE_FAILED',
-        resolveCalled: false,
-        resolveSucceeded: nextIncident?.status === 'RESOLVED',
-        closeCalled: true,
-        closed: false,
-        incident: nextIncident,
-        routeCleared: nextIncident?.status === 'RESOLVED',
-        error: info,
-      };
-    }
-  } finally {
-    inFlightIncidentIds.delete(incidentId);
-  }
 }
 
-export async function submitSosCompleteDecision(params: {
-  incidentId: string;
-  currentIncident?: IncidentResponse | null;
+interface SosResolutionRequest extends SosCompletionRequest {
   resolutionNote: string;
-  inFlightIncidentIds: Set<string>;
   resolveIncident: (id: string, note: string) => Promise<IncidentResponse>;
-  closeIncident: (id: string) => Promise<IncidentResponse>;
-  refreshIncident: (id: string) => Promise<IncidentResponse | null>;
-  clearRouteForIncident?: (incidentId: string) => void;
-  clearCompletedCall?: (incidentId: string) => void;
-}): Promise<SosCompletionResult> {
-  const {
-    incidentId,
-    currentIncident,
-    resolutionNote,
-    inFlightIncidentIds,
-    resolveIncident,
-    closeIncident,
-    refreshIncident,
-    clearRouteForIncident,
-    clearCompletedCall,
-  } = params;
+}
 
-  if (currentIncident?.status === 'RESOLVED') {
-    return submitSosCloseRetry({
-      incidentId,
-      currentIncident,
-      inFlightIncidentIds,
-      closeIncident,
-      refreshIncident,
-      clearRouteForIncident,
-      clearCompletedCall,
+export function submitSosCloseRetry(params: SosCompletionRequest): Promise<SosCompletionResult> {
+  return completeIncident({ ...params, mode: 'CLOSE_ONLY' });
+}
+
+export function submitSosCompleteDecision(params: SosResolutionRequest): Promise<SosCompletionResult> {
+  return completeIncident({ ...params, mode: 'RESOLVE_AND_CLOSE' });
+}
+
+async function completeIncident(
+  params: (SosCompletionRequest & { mode: 'CLOSE_ONLY' }) | (SosResolutionRequest & { mode: 'RESOLVE_AND_CLOSE' })
+): Promise<SosCompletionResult> {
+  const { incidentId, currentIncident, inFlightIncidentIds, actor, isCurrent = () => true } = params;
+  let resolveCalled = false;
+  let closeCalled = false;
+  let incident = currentIncident;
+
+  function result(outcomeKind: SosCompletionOutcomeKind, error?: SosDecisionErrorInfo): SosCompletionResult {
+    const closed = incident.status === 'CLOSED';
+    const resolved = incident.status === 'RESOLVED' || closed;
+    const clear = incident.incidentId === incidentId && (resolved || incident.status === 'FALSE_ALARM') &&
+      outcomeKind !== 'IN_FLIGHT' && isCurrent();
+    if (clear) {
+      params.clearCompletedCall?.(incidentId);
+      params.clearRouteForIncident?.(incidentId);
+    }
+    return {
+      ok: outcomeKind === 'CLOSED' || outcomeKind === 'ALREADY_CLOSED',
+      outcomeKind, resolveCalled, resolveSucceeded: resolved, closeCalled, closed,
+      incident: incident.incidentId === incidentId ? incident : undefined,
+      routeCleared: clear, error,
+    };
+  }
+
+  function conflict(message: string): SosCompletionResult {
+    return result('NOT_IN_PROGRESS', { kind: 'CONFLICT', message, shouldRefreshIncident: true });
+  }
+
+  if (inFlightIncidentIds.has(incidentId)) return result('IN_FLIGHT');
+  if (!isCurrent() || currentIncident.incidentId !== incidentId) {
+    return conflict('Sự cố đang xem đã thay đổi. Vui lòng mở lại.');
+  }
+  if (incident.status === 'CLOSED') return result('ALREADY_CLOSED');
+  if (incident.status === 'FALSE_ALARM') return result('FALSE_ALARM');
+
+  const retryOnly = params.mode === 'CLOSE_ONLY' || incident.status === 'RESOLVED';
+  const note = validateResolutionNote(params.mode === 'RESOLVE_AND_CLOSE' ? params.resolutionNote : '');
+  if (!retryOnly && !note.valid) {
+    return result('VALIDATION_ERROR', {
+      kind: 'VALIDATION', message: note.error || 'Thiếu ghi chú xử lý.', shouldRefreshIncident: false,
     });
   }
 
-  if (currentIncident?.status === 'CLOSED') {
-    clearCompletedCall?.(incidentId);
-    clearRouteForIncident?.(incidentId);
-    return {
-      ok: true,
-      outcomeKind: 'ALREADY_CLOSED',
-      resolveCalled: false,
-      resolveSucceeded: true,
-      closeCalled: false,
-      closed: true,
-      incident: currentIncident,
-      routeCleared: true,
-    };
-  }
-
-  const noteCheck = validateResolutionNote(resolutionNote);
-  if (!noteCheck.valid) {
-    return {
-      ok: false,
-      outcomeKind: 'VALIDATION_ERROR',
-      resolveCalled: false,
-      resolveSucceeded: false,
-      closeCalled: false,
-      closed: false,
-      incident: currentIncident || undefined,
-      error: {
-        kind: 'VALIDATION',
-        message: noteCheck.error || 'Thiếu ghi chú xử lý.',
-        shouldRefreshIncident: false,
-      },
-    };
-  }
-
-  if (inFlightIncidentIds.has(incidentId)) {
-    return {
-      ok: false,
-      outcomeKind: 'IN_FLIGHT',
-      resolveCalled: false,
-      resolveSucceeded: false,
-      closeCalled: false,
-      closed: false,
-      incident: currentIncident || undefined,
-      error: {
-        kind: 'VALIDATION',
-        message: 'Yêu cầu kết thúc SOS trước đó đang được gửi tới máy chủ.',
-        shouldRefreshIncident: false,
-      },
-    };
-  }
-
   inFlightIncidentIds.add(incidentId);
   try {
-    let resolvedIncident: IncidentResponse;
-    try {
-      resolvedIncident = await resolveIncident(incidentId, noteCheck.cleaned);
-    } catch (resolveErr) {
-      const info = classifySosDecisionError(resolveErr);
-      const refreshed = await refreshIncident(incidentId).catch(() => null);
-      if (refreshed?.status === 'CLOSED') {
-        clearCompletedCall?.(incidentId);
-        clearRouteForIncident?.(incidentId);
-        return {
-          ok: false,
-          outcomeKind: 'ALREADY_CLOSED',
-          resolveCalled: true,
-          resolveSucceeded: false,
-          closeCalled: false,
-          closed: true,
-          incident: refreshed,
-          routeCleared: true,
-          error: {
-            ...info,
-            message: 'Sự cố đã được đóng (CLOSED) trên máy chủ. Dữ liệu đã được cập nhật.',
-            shouldRefreshIncident: false,
-          },
-        };
-      }
-      if (refreshed?.status === 'RESOLVED') {
-        clearCompletedCall?.(incidentId);
-        clearRouteForIncident?.(incidentId);
-        return {
-          ok: false,
-          outcomeKind: 'RESOLVED_CLOSE_FAILED',
-          resolveCalled: true,
-          resolveSucceeded: true,
-          closeCalled: false,
-          closed: false,
-          incident: refreshed,
-          routeCleared: true,
-          error: {
-            ...info,
-            message:
-              'Sự cố đã ở trạng thái Đã giải quyết (RESOLVED) nhưng chưa đóng. Bấm lại để chỉ thử bước đóng (/close).',
-            shouldRefreshIncident: false,
-          },
-        };
-      }
-      if (refreshed?.status === 'FALSE_ALARM') {
-        clearCompletedCall?.(incidentId);
-        clearRouteForIncident?.(incidentId);
-        return {
-          ok: false,
-          outcomeKind: 'FALSE_ALARM',
-          resolveCalled: true,
-          resolveSucceeded: false,
-          closeCalled: false,
-          closed: false,
-          incident: refreshed,
-          routeCleared: true,
-          error: {
-            ...info,
-            message: 'Sự cố đã chuyển sang Báo nhầm (FALSE_ALARM).',
-            shouldRefreshIncident: false,
-          },
-        };
-      }
-      return {
-        ok: false,
-        outcomeKind: 'ERROR',
-        resolveCalled: true,
-        resolveSucceeded: false,
-        closeCalled: false,
-        closed: false,
-        incident: refreshed || currentIncident || undefined,
-        error: info,
-      };
+    // The responder or the status may have changed while the sheet was open.
+    const latest = await params.refreshIncident(incidentId);
+    if (!isCurrent() || latest?.incidentId !== incidentId) {
+      return conflict('Chưa kiểm tra được trạng thái sự cố. Vui lòng thử lại.');
     }
-
-    // /resolve đã thành công trên BE
-    clearCompletedCall?.(incidentId);
-    clearRouteForIncident?.(incidentId);
-
-    if (resolvedIncident.status === 'CLOSED') {
-      return {
-        ok: true,
-        outcomeKind: 'CLOSED',
-        resolveCalled: true,
-        resolveSucceeded: true,
-        closeCalled: false,
-        closed: true,
-        incident: resolvedIncident,
-        routeCleared: true,
-      };
+    incident = latest;
+    if (latest.status === 'CLOSED') return result('ALREADY_CLOSED');
+    if (latest.status === 'FALSE_ALARM') return result('FALSE_ALARM');
+    const permission = canActOnSosCompletion(latest, actor);
+    if (!permission.allowed) return conflict(permission.reason || 'Bạn chưa thể kết thúc sự cố này.');
+    if (retryOnly && latest.status !== 'RESOLVED') {
+      return conflict('Sự cố chưa được giải quyết. Hãy kiểm tra lại trước khi đóng.');
     }
-
-    if (resolvedIncident.status !== 'RESOLVED') {
-      return {
-        ok: false,
-        outcomeKind: 'RESOLVED_ONLY',
-        resolveCalled: true,
-        resolveSucceeded: true,
-        closeCalled: false,
-        closed: false,
-        incident: resolvedIncident,
-        routeCleared: true,
-        error: {
-          kind: 'CONFLICT',
-          message: `Máy chủ cập nhật trạng thái ${resolvedIncident.status} sau khi resolve, chưa thể tự động đóng.`,
-          shouldRefreshIncident: true,
-        },
-      };
-    }
-
-    try {
-      const closedIncident = await closeIncident(incidentId);
-      const isClosed = closedIncident.status === 'CLOSED';
-      return {
-        ok: isClosed,
-        outcomeKind: isClosed ? 'CLOSED' : 'RESOLVED_ONLY',
-        resolveCalled: true,
-        resolveSucceeded: true,
-        closeCalled: true,
-        closed: isClosed,
-        incident: closedIncident,
-        routeCleared: true,
-        ...(isClosed
-          ? {}
-          : {
-              error: {
-                kind: 'CONFLICT',
-                message: `Máy chủ vẫn trả về trạng thái ${closedIncident.status} sau khi đóng.`,
-                shouldRefreshIncident: true,
-              },
-            }),
-      };
-    } catch (closeErr) {
-      const closeInfo = classifySosDecisionError(closeErr);
-      const refreshed = await refreshIncident(incidentId).catch(() => null);
-      if (refreshed?.status === 'CLOSED') {
-        return {
-          ok: true,
-          outcomeKind: 'CLOSED',
-          resolveCalled: true,
-          resolveSucceeded: true,
-          closeCalled: true,
-          closed: true,
-          incident: refreshed,
-          routeCleared: true,
-        };
+    if (!retryOnly && params.mode === 'RESOLVE_AND_CLOSE') {
+      if (latest.status === 'RESOLVED') return result('RESOLVED_ONLY');
+      if (currentIncident.status !== 'IN_PROGRESS' || !permission.canResolve) {
+        return conflict('Hãy xác nhận sự cố trước khi kết thúc.');
       }
-      return {
-        ok: false,
-        outcomeKind: 'RESOLVED_CLOSE_FAILED',
-        resolveCalled: true,
-        resolveSucceeded: true,
-        closeCalled: true,
-        closed: false,
-        incident: refreshed || resolvedIncident,
-        routeCleared: true,
-        error: closeInfo,
-      };
+      resolveCalled = true;
+      const resolved = await params.resolveIncident(incidentId, note.cleaned);
+      if (resolved.incidentId !== incidentId || !isCurrent()) {
+        return conflict('Sự cố đang xem đã thay đổi. Hãy kiểm tra lại.');
+      }
+      incident = resolved;
+      if (resolved.status === 'CLOSED') return result('CLOSED');
+      if (resolved.status === 'FALSE_ALARM') return result('FALSE_ALARM');
+      if (resolved.status !== 'RESOLVED') return conflict('Máy chủ chưa xác nhận đã giải quyết sự cố.');
+      if (resolved.sosResponderAccountId !== undefined && !canActOnSosCompletion(resolved, actor).canClose) {
+        return conflict('Nhân viên phụ trách đã thay đổi. Hãy kiểm tra lại trước khi đóng.');
+      }
     }
+    closeCalled = true;
+    const response = await params.closeIncident(incidentId);
+    if (response.incidentId !== incidentId) return result('RESOLVED_CLOSE_FAILED');
+    incident = response;
+    if (response.status === 'CLOSED') return result('CLOSED');
+    if (response.status === 'FALSE_ALARM') return result('FALSE_ALARM');
+    if (response.status === 'RESOLVED') return result('RESOLVED_ONLY');
+    return conflict('Máy chủ chưa xác nhận đóng sự cố.');
+  } catch (err) {
+    const error = classifySosDecisionError(err);
+    // A timeout can occur after the server persisted either operation.
+    if ((resolveCalled || closeCalled) && isCurrent()) {
+      const refreshed = await params.refreshIncident(incidentId).catch(() => null);
+      if (refreshed?.incidentId === incidentId) incident = refreshed;
+    }
+    if (incident.status === 'CLOSED') return result(closeCalled ? 'CLOSED' : 'ALREADY_CLOSED');
+    if (incident.status === 'FALSE_ALARM') return result('FALSE_ALARM', error);
+    return result(incident.status === 'RESOLVED' ? 'RESOLVED_CLOSE_FAILED' : 'ERROR', error);
   } finally {
     inFlightIncidentIds.delete(incidentId);
   }
@@ -1983,7 +1685,7 @@ export function getMapSosCompletionUiState(params: {
       buttonLabel: 'Xác nhận kết thúc té ngã',
       sheetTitle: 'Xác nhận kết thúc sự cố té ngã',
       sheetSubtitle:
-        'Xác nhận sau khi xem vị trí và hỗ trợ tại hiện trường để kết thúc, đóng hoàn tất sự kiện té ngã ngay trên bản đồ.',
+        'Ghi lại tình trạng người bị té ngã và việc đã hỗ trợ tại hiện trường.',
       defaultNotePlaceholder:
         'Ví dụ: Đã đến hỗ trợ người té ngã tại hiện trường, tình trạng ổn định',
       quickNotes: [
@@ -2001,7 +1703,7 @@ export function getMapSosCompletionUiState(params: {
     buttonLabel: 'Xác nhận kết thúc SOS',
     sheetTitle: 'Xác nhận kết thúc SOS',
     sheetSubtitle:
-      'Ghi lại việc đã xử lý tại hiện trường để kết thúc và đóng hoàn tất sự cố ngay trên bản đồ.',
+      'Ghi lại việc bạn đã thực hiện trước khi đóng sự cố.',
     defaultNotePlaceholder: 'Nhập ghi chú xử lý tại hiện trường',
     quickNotes: [
       'Đã hỗ trợ bệnh nhân tại hiện trường, tình trạng ổn định',

@@ -1189,6 +1189,7 @@ test('SOS completion works for both BUTTON_SOS and AUTO_FALL/GESTURE_SOS (/confi
     const p1 = sosDecision.submitSosCompleteDecision({
       incidentId: flow.incidentId,
       currentIncident: { incidentId: flow.incidentId, status: 'IN_PROGRESS' },
+      actor: { accountId: 'staff-sos', role: 'STAFF' },
       resolutionNote: '  Đã hỗ trợ bệnh nhân tại hiện trường  ',
       inFlightIncidentIds: inFlight,
       resolveIncident: (id, note) => {
@@ -1201,7 +1202,7 @@ test('SOS completion works for both BUTTON_SOS and AUTO_FALL/GESTURE_SOS (/confi
         trace.push(['close', id]);
         return { incidentId: id, status: 'CLOSED', closedAt: '2026-11-17T12:00:00Z' };
       },
-      refreshIncident: async () => null,
+      refreshIncident: async id => ({ ...inProgInc, incidentId: id }),
       clearRouteForIncident: (id) => clearedRoutes.push(id),
       clearCompletedCall: (id) => clearedCalls.push(id),
     });
@@ -1246,6 +1247,7 @@ test('SOS completion works for both BUTTON_SOS and AUTO_FALL/GESTURE_SOS (/confi
   const partialRes = await sosDecision.submitSosCompleteDecision({
     incidentId: 'inc-partial-1',
     currentIncident: { incidentId: 'inc-partial-1', status: 'IN_PROGRESS', sosResponderAccountId: 'staff-sos' },
+    actor: { accountId: 'staff-sos', role: 'STAFF' },
     resolutionNote: 'Đã xử lý xong té ngã',
     inFlightIncidentIds: partialInFlight,
     resolveIncident: async (id, note) => {
@@ -1257,6 +1259,7 @@ test('SOS completion works for both BUTTON_SOS and AUTO_FALL/GESTURE_SOS (/confi
       throw { status: 500, message: 'Internal Server Error during close' };
     },
     refreshIncident: async (id) => {
+      if (partialCalls.length === 0) return { ...inProgInc, incidentId: id };
       refreshedOnError += 1;
       partialCalls.push(['refresh', id]);
       return { incidentId: id, status: 'RESOLVED', resolutionNote: 'Đã xử lý xong té ngã', sosResponderAccountId: 'staff-sos' };
@@ -1279,6 +1282,7 @@ test('SOS completion works for both BUTTON_SOS and AUTO_FALL/GESTURE_SOS (/confi
   const retryRes = await sosDecision.submitSosCompleteDecision({
     incidentId: 'inc-partial-1',
     currentIncident: partialRes.incident,
+    actor: { accountId: 'staff-sos', role: 'STAFF' },
     resolutionNote: 'Should not re-send resolve',
     inFlightIncidentIds: partialInFlight,
     resolveIncident: async () => {
@@ -1291,7 +1295,7 @@ test('SOS completion works for both BUTTON_SOS and AUTO_FALL/GESTURE_SOS (/confi
     },
     refreshIncident: async (id) => {
       retryCalls.push(['refresh', id]);
-      return { incidentId: id, status: 'RESOLVED' };
+      return { ...resolvedInc, incidentId: id };
     },
   });
   assert.equal(retryRes.ok, true);
@@ -2053,6 +2057,84 @@ test('Estimated fall coordinates, CAMERA_ONLY fallback basis, 12-API endpoints, 
   );
 });
 
+test('SOS completion rechecks access before closing, including changes during resolution and retry', async () => {
+  const calls = [];
+  const initial = { incidentId: 'i-1', status: 'IN_PROGRESS', sosResponderAccountId: 'staff-1' };
+  let latest = initial;
+  const apiClient = {
+    get: async url => { calls.push(['GET', url]); return latest; },
+    post: async (url, body) => {
+      calls.push(['POST', url, body && JSON.parse(JSON.stringify(body))]);
+      latest = url.endsWith('/resolve')
+        ? { ...latest, status: 'RESOLVED', sosResponderAccountId: 'staff-2' }
+        : { ...latest, status: 'CLOSED' };
+      return latest;
+    },
+  };
+  const { incidentApi } = loadTsModule('src/api/modules/incident.api.ts', {
+    '../client': { apiClient }, '../endpoints': loadTsModule('src/api/endpoints.ts'),
+  });
+  const args = {
+    actor: { accountId: 'staff-1', role: 'STAFF' }, incidentId: 'i-1', currentIncident: initial,
+    resolutionNote: ' Đã hỗ trợ ', inFlightIncidentIds: new Set(),
+    refreshIncident: incidentApi.getIncidentDetail, resolveIncident: incidentApi.resolveIncident,
+    closeIncident: incidentApi.closeIncident,
+  };
+  const partial = await sosDecision.submitSosCompleteDecision(args);
+  assert.equal(partial.resolveSucceeded, true);
+  assert.equal(partial.closeCalled, false);
+  const denied = await sosDecision.submitSosCloseRetry({ ...args, currentIncident: latest });
+  assert.equal(denied.closeCalled, false);
+  const retry = await sosDecision.submitSosCloseRetry({
+    ...args, currentIncident: latest, actor: { accountId: 'staff-2', role: 'STAFF' },
+  });
+  assert.equal(retry.closed, true);
+  const uri = '/emergency-incidents/i-1';
+  assert.deepEqual(calls, [
+    ['GET', uri], ['POST', uri + '/resolve', { resolutionNote: 'Đã hỗ trợ' }],
+    ['GET', uri], ['GET', uri], ['POST', uri + '/close', undefined],
+  ]);
+});
+
+test('SOS notes stay bound to the selected incident and assigned responder even when the server changes', async () => {
+  const currentIncident = { incidentId: 'a', status: 'IN_PROGRESS', sosResponderAccountId: 'responder' };
+  const writes = [];
+  const args = {
+    incidentId: 'a', actor: { accountId: 'responder', role: 'STAFF' }, currentIncident,
+    inFlightIncidentIds: new Set(), resolutionNote: 'Đã hỗ trợ',
+    resolveIncident: async id => { writes.push(['resolve', id]); return { ...currentIncident, status: 'RESOLVED' }; },
+    closeIncident: async id => { writes.push(['close', id]); return { ...currentIncident, status: 'CLOSED' }; },
+  };
+  for (const latest of [
+    null, { ...currentIncident, incidentId: 'b' }, { ...currentIncident, status: 'OPEN' },
+    { ...currentIncident, sosResponderAccountId: 'other' }, { ...currentIncident, acknowledgedByAccountId: 'other' },
+    { ...currentIncident, status: 'ACKNOWLEDGED' }, { ...currentIncident, status: 'FALSE_ALARM' },
+    { ...currentIncident, status: 'CLOSED' }, { ...currentIncident, status: 'RESOLVED' },
+  ]) {
+    const res = await sosDecision.submitSosCompleteDecision({ ...args, refreshIncident: async () => latest });
+    assert.equal(res.resolveCalled, false);
+    assert.equal(res.closeCalled, false);
+    assert.equal(args.inFlightIncidentIds.size, 0);
+  }
+  await sosDecision.submitSosCloseRetry({ ...args, refreshIncident: async () => currentIncident });
+  await sosDecision.submitSosCompleteDecision({ ...args, incidentId: 'b', refreshIncident: async () => currentIncident });
+  assert.deepEqual(writes, []);
+
+  const stale = await sosDecision.submitSosCompleteDecision({
+    ...args, refreshIncident: async () => currentIncident,
+    resolveIncident: async () => ({ ...currentIncident, status: 'IN_PROGRESS' }),
+  });
+  assert.equal(stale.routeCleared, false);
+  assert.equal(stale.resolveSucceeded, false);
+  assert.equal(stale.closeCalled, false);
+  const timeout = await sosDecision.submitSosCompleteDecision({
+    ...args, refreshIncident: async () => writes.length === 2 ? { ...currentIncident, status: 'CLOSED' } : currentIncident,
+    closeIncident: async id => { writes.push(['close', id]); throw { status: 408 }; },
+  });
+  assert.equal(timeout.closed, true);
+  assert.deepEqual(writes, [['resolve', 'a'], ['close', 'a']]);
+});
+
 test('MapScreen direct completion for confirmed fall/SOS events: UI state gating, preset quickNote /resolve + /close flow, and wiring guards', async () => {
   const adminActor = { accountId: 'admin-1', role: 'ADMIN' };
   const assignedStaff = { accountId: 'staff-1', role: 'STAFF' };
@@ -2199,6 +2281,7 @@ test('MapScreen direct completion for confirmed fall/SOS events: UI state gating
       status: 'IN_PROGRESS',
       sosResponderAccountId: accountId,
     },
+    actor: assignedStaff,
     resolutionNote: presetNote,
     inFlightIncidentIds: new Set(),
     resolveIncident: async (id, note) => {
@@ -2209,7 +2292,7 @@ test('MapScreen direct completion for confirmed fall/SOS events: UI state gating
       calls.push(['close', id]);
       return { incidentId: id, status: 'CLOSED' };
     },
-    refreshIncident: async () => null,
+    refreshIncident: async id => ({ incidentId: id, status: 'IN_PROGRESS', sosResponderAccountId: accountId }),
     clearRouteForIncident: (id) => store.getState().invalidateRouteForIncident(id, serverUrl, accountId),
     clearCompletedCall: (id) => store.getState().clearCompletedCall(id, serverUrl, accountId),
   });

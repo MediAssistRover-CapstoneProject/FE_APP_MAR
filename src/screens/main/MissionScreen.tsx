@@ -444,10 +444,9 @@ export const MissionScreen: React.FC = () => {
   const [isSendingStepResponse, setIsSendingStepResponse] = useState(false);
   const [respondedStepId, setRespondedStepId] = useState('');
   const [scan, setScan] = useState<DeliveryScanContext | null>(null);
-  const [showDeclineSheet, setShowDeclineSheet] = useState(false);
+  const [declineStepId, setDeclineStepId] = useState<string | null>(null);
   const [receiverHandoverProbe, setReceiverHandoverProbe] = useState<{
-    jobId: string;
-    stepId: string;
+    scope: string;
     view: DeliverySosHandover;
   } | null>(null);
   const [recentQrVerified, setRecentQrVerified] = useState<{
@@ -1475,61 +1474,60 @@ export const MissionScreen: React.FC = () => {
     ? handoffResponse(runningStep)
     : undefined;
 
-  const probedHandoverKeyRef = useRef<string>('');
+  const receiverJobId = activeJob?.jobId;
+  const receiverStepId = runningStep?.jobStepId;
+  const checkReceiverPermission = isFocused && appState === 'active' && section === 'detail' &&
+    !isSosHandover && currentStepCode === 'AUTH_RECEIVER' && phase === 'receiver' && myTurn;
+
   useEffect(() => {
-    const jobId = activeJob?.jobId;
-    const stepId = runningStep?.jobStepId;
-    if (
-      section !== 'detail' ||
-      isSosHandover ||
-      !jobId ||
-      currentStepCode !== 'AUTH_RECEIVER' ||
-      !stepId ||
-      phase !== 'receiver' ||
-      !myTurn
-    ) {
-      return;
-    }
-    const probeKey = `${scope}:${jobId}:${stepId}`;
-    if (probedHandoverKeyRef.current === probeKey) return;
-    probedHandoverKeyRef.current = probeKey;
+    setReceiverHandoverProbe(null);
+    if (!checkReceiverPermission || !receiverJobId || !receiverStepId) return;
+
     let cancelled = false;
-    void deliveryApi
-      .getSosHandover(jobId)
-      .then((view) => {
-        if (!cancelled && scopeRef.current === scope && selectedJobId.current === jobId) {
-          setReceiverHandoverProbe({ jobId, stepId, view });
+    let timer: ReturnType<typeof setTimeout>;
+    const current = () => !cancelled && scopeRef.current === scope &&
+      selectedJobId.current === receiverJobId;
+    const probe = async () => {
+      try {
+        const view = await deliveryApi.getSosHandover(receiverJobId);
+        if (!current()) return;
+        if (view.jobId !== receiverJobId || view.currentJobStepId !== receiverStepId) {
+          timer = setTimeout(probe, 1500);
+          return;
         }
-      })
-      .catch(() => {
-        // Fallback to step metadata and sheet pre-flight check when probe fails.
-      });
+        setReceiverHandoverProbe({ scope, view });
+        const remaining = Date.parse(view.currentStepExpiresAt || '') - Date.now();
+        if (view.canDecline === true && remaining > 0) {
+          timer = setTimeout(() => {
+            if (current()) setReceiverHandoverProbe(null);
+          }, remaining);
+        }
+      } catch (err) {
+        const status = (err as { status?: number })?.status;
+        if (current() && (!status || status >= 500 || status === 408 || status === 429)) {
+          timer = setTimeout(probe, 2000);
+        }
+      }
+    };
+    void probe();
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, [section, isSosHandover, activeJob?.jobId, currentStepCode, runningStep?.jobStepId, phase, myTurn, scope]);
+  }, [checkReceiverPermission, receiverJobId, receiverStepId, scope]);
 
-  const probedHandoverView =
-    receiverHandoverProbe &&
-    activeJob &&
-    receiverHandoverProbe.jobId === activeJob.jobId &&
-    receiverHandoverProbe.stepId === runningStep?.jobStepId
-      ? receiverHandoverProbe.view
-      : null;
-  const receiverDeclineContext = !isSosHandover
+  const receiverDeclineContext = checkReceiverPermission && receiverHandoverProbe?.scope === scope
     ? getReceiverDeclineContext({
         job: activeJob,
         delivery: snapshot?.delivery,
         accountId: user?.accountId,
-        handover: probedHandoverView,
+        handover: receiverHandoverProbe.view,
       })
     : null;
-
+  const showDeclineSheet = Boolean(declineStepId && declineStepId === receiverDeclineContext?.authJobStepId);
   useEffect(() => {
-    if (!receiverDeclineContext || isSosHandover || section !== 'detail') {
-      setShowDeclineSheet(false);
-    }
-  }, [receiverDeclineContext, isSosHandover, section]);
+    if (!showDeclineSheet) setDeclineStepId(null);
+  }, [showDeclineSheet]);
 
   // Face verification runs on the robot. Only signal a change witnessed by the
   // assigned receiver on this detail screen, never a historical result on entry.
@@ -2981,7 +2979,7 @@ export const MissionScreen: React.FC = () => {
                 <DeliverySosHandoverCard
                   key={scope + activeJob.jobId}
                   jobId={activeJob.jobId}
-                  responderAccountId={user?.accountId}
+                  responderAccountId={isSosDuty ? user?.accountId : undefined}
                   onRecovered={() => {
                     if (activeJob.jobId) void refreshSelectedJob(activeJob.jobId).catch(() => {});
                   }}
@@ -2991,8 +2989,8 @@ export const MissionScreen: React.FC = () => {
             {qrActor && <QrArrivalNotice actor={qrActor} robot={activeJobInfo.robotName}
               location={qrActor === 'receiver' ? activeJobInfo.toText : activeJobInfo.fromText} />}
             {!!qrStepFeedback(currentStep) && <Text accessibilityRole="alert" style={styles.error}>{qrStepFeedback(currentStep)}</Text>}
-              {currentStepCode === 'AUTH_RECEIVER' && activeJob.steps?.some(s => s.stepCodeSnapshot === 'PREPARE_SOS') && (
-                <Text style={styles.small}>{receiverTimeoutGuidance(currentStep)}</Text>
+              {currentStepCode === 'AUTH_RECEIVER' && (receiverDeclineContext || activeJob.steps?.some(s => s.stepCodeSnapshot === 'PREPARE_SOS')) && (
+                <Text style={styles.small}>{receiverTimeoutGuidance(currentStep, Boolean(receiverDeclineContext))}</Text>
               )}
             {!qrActor && !showTransitTimeline && <View style={styles.stepProgressCard}>
               <View style={styles.stepProgressHeader}>
@@ -3230,7 +3228,7 @@ export const MissionScreen: React.FC = () => {
                 <TouchableOpacity
                   style={styles.receiverDeclineButton}
                   accessibilityRole="button"
-                  onPress={() => setShowDeclineSheet(true)}
+                  onPress={() => setDeclineStepId(receiverDeclineContext.authJobStepId)}
                   activeOpacity={0.82}
                 >
                   <AlertCircle size={16} color="#B91C1C" />
@@ -3715,10 +3713,11 @@ export const MissionScreen: React.FC = () => {
           onQrVerified={() => handleQrVerifiedRedirect(scan)}
           onVerify={raw => verifyDeliveryQr(scan, raw)}
           onRequestDecline={
-            scan.purpose === 'DELIVERY_RECEIVER' && receiverDeclineContext
+            scan.purpose === 'DELIVERY_RECEIVER' && receiverDeclineContext &&
+            scan.jobId === receiverDeclineContext.jobId && scan.stepId === receiverDeclineContext.authJobStepId
               ? () => {
                   setScan(null);
-                  setShowDeclineSheet(true);
+                  setDeclineStepId(receiverDeclineContext.authJobStepId);
                 }
               : undefined
           }
@@ -3726,6 +3725,7 @@ export const MissionScreen: React.FC = () => {
       )}
       {receiverDeclineContext && activeJob && (
         <DeliveryReceiverDeclineSheet
+          key={scope + receiverDeclineContext.authJobStepId}
           visible={showDeclineSheet}
           jobId={receiverDeclineContext.jobId}
           authJobStepId={receiverDeclineContext.authJobStepId}
@@ -3733,9 +3733,10 @@ export const MissionScreen: React.FC = () => {
           itemName={activeJobInfo?.title}
           destination={activeJobInfo?.toText}
           expiresAt={receiverDeclineContext.expiresAt}
-          onClose={() => setShowDeclineSheet(false)}
+          onClose={() => setDeclineStepId(null)}
           onDeclined={() => {
-            setShowDeclineSheet(false);
+            setDeclineStepId(null);
+            setReceiverHandoverProbe(null);
             setScan(null);
             void refreshSelectedJob(activeJob.jobId, { forceDeliveryRefresh: true }).catch(() => {});
             void loadRecentJobsAndDetail(activeJob.jobId, { silent: true });

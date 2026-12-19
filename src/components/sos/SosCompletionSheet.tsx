@@ -66,12 +66,12 @@ export const SosCompletionSheet: React.FC<SosCompletionSheetProps> = ({
             showsVerticalScrollIndicator={false}
             contentContainerStyle={styles.fields}
           >
-            <Text style={styles.title}>{title}</Text>
+            <Text style={styles.title} accessibilityRole="header">{title}</Text>
             {subtitle ? <Text style={styles.subtitle}>{subtitle}</Text> : null}
 
             {quickNotes.length > 0 ? (
               <View style={styles.quickNotesWrap}>
-                <Text style={styles.quickNotesLabel}>Chọn nhanh ghi chú:</Text>
+                <Text style={styles.quickNotesLabel}>Ghi chú gợi ý</Text>
                 <View style={styles.quickNotesList}>
                   {quickNotes.map((preset) => {
                     const selected = note.trim() === preset;
@@ -86,6 +86,7 @@ export const SosCompletionSheet: React.FC<SosCompletionSheetProps> = ({
                         disabled={isSubmitting}
                         activeOpacity={0.8}
                         accessibilityRole="button"
+                        accessibilityState={{ selected, disabled: isSubmitting }}
                       >
                         <Text
                           style={[
@@ -116,7 +117,8 @@ export const SosCompletionSheet: React.FC<SosCompletionSheetProps> = ({
               editable={!isSubmitting}
             />
 
-            {error ? <Text style={styles.errorText}>{error}</Text> : null}
+            <Text style={styles.counter}>{note.length}/4000</Text>
+            {error ? <Text accessibilityRole="alert" style={styles.errorText}>{error}</Text> : null}
           </ScrollView>
 
           <View style={styles.btnRow}>
@@ -134,6 +136,8 @@ export const SosCompletionSheet: React.FC<SosCompletionSheetProps> = ({
               style={[styles.submitBtn, !canSubmit && styles.disabledBtn]}
               onPress={onSubmit}
               disabled={!canSubmit}
+              accessibilityLabel={submitLabel}
+              accessibilityState={{ disabled: !canSubmit, busy: isSubmitting }}
               activeOpacity={0.85}
               accessibilityRole="button"
             >
@@ -157,6 +161,7 @@ const styles = StyleSheet.create({
   sheet: {
     width: '100%',
     maxWidth: 520,
+    maxHeight: '95%',
     alignSelf: 'center',
     backgroundColor: '#FFFFFF',
     borderTopLeftRadius: 20,
@@ -222,6 +227,7 @@ const styles = StyleSheet.create({
     color: Colors.textPrimary,
     backgroundColor: '#FFFFFF',
   },
+  counter: { textAlign: 'right', fontSize: 12, color: Colors.textSecondary },
   errorText: {
     fontSize: 12.5,
     fontWeight: '600',
@@ -259,6 +265,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
   },
   submitBtnText: {
+    flexShrink: 1,
+    textAlign: 'center',
     fontSize: 13.5,
     fontWeight: '700',
     color: '#FFFFFF',

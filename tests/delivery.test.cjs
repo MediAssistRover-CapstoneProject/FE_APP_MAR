@@ -31,6 +31,8 @@ test('receiver guidance shows the saved job timeout and supports older snapshots
   const receiver = { ...step(), stepCodeSnapshot: 'AUTH_RECEIVER' };
   assert.match(h.receiverTimeoutGuidance({ ...receiver, timeoutSecSnapshot: 90 }), /trong 90 giây/);
   assert.match(h.receiverTimeoutGuidance(receiver), /trước khi hết thời gian xác thực/);
+  assert.doesNotMatch(h.receiverTimeoutGuidance(receiver), /từ chối/);
+  assert.match(h.receiverTimeoutGuidance(receiver, true), /từ chối/);
 });
 
 test('current QR step maps backend rejection reasons without treating an unanswered scan as invalid', () => {
@@ -150,77 +152,37 @@ test('receiver decline context enforces expected receiver, active AUTH_RECEIVER 
     deliveredAt: null,
   };
 
-  // Allowed for expected receiver in both QR and Face jobs within 30s window
-  const qrCtx = sos.getReceiverDeclineContext({ job: makeReceiverJob('QR_CODE'), delivery: baseDelivery, accountId: actor, nowMs });
-  assert.deepEqual(qrCtx, {
-    jobId,
-    authJobStepId: stepId,
-    expectedReceiverAccountId: actor,
-    expiresAt: '2026-12-19T09:00:30.000Z',
-  });
-  const faceCtx = sos.getReceiverDeclineContext({ job: makeReceiverJob('FACE_VERIFICATION'), delivery: baseDelivery, accountId: actor, nowMs });
-  assert.equal(faceCtx?.authJobStepId, stepId);
-
-  // Blocked for sender / other staff
-  assert.equal(sos.getReceiverDeclineContext({ job: makeReceiverJob(), delivery: baseDelivery, accountId: other, nowMs }), null);
-  // Blocked during AUTH_SENDER
-  assert.equal(
-    sos.getReceiverDeclineContext({
-      job: makeReceiverJob('QR_CODE', {
-        steps: [
-          { ...step(), stepCodeSnapshot: 'AUTH_SENDER', startedAt: '2026-12-19T09:00:00Z', timeoutSecSnapshot: 120 },
-          prepareSosStep,
-        ],
-      }),
-      delivery: baseDelivery,
-      accountId: actor,
-      nowMs,
-    }),
-    null,
-  );
-  // Blocked when handover.canDecline is explicitly false
-  assert.equal(
-    sos.getReceiverDeclineContext({
-      job: makeReceiverJob(),
-      delivery: baseDelivery,
-      accountId: actor,
-      handover: { jobId, currentJobStepId: stepId, canDecline: false },
-      nowMs,
-    }),
-    null,
-  );
-  // Allowed when handover.canDecline is true even if steps omit PREPARE_SOS
-  assert.ok(
-    sos.getReceiverDeclineContext({
-      job: makeReceiverJob('QR_CODE', { steps: [makeReceiverJob().steps[0]] }),
-      delivery: baseDelivery,
-      accountId: actor,
-      handover: { jobId, currentJobStepId: stepId, canDecline: true, currentStepExpiresAt: '2026-12-19T09:00:30Z' },
-      nowMs,
-    }),
-  );
-  // Blocked once job entered *_SOS branch
-  assert.equal(
-    sos.getReceiverDeclineContext({
-      job: makeReceiverJob('QR_CODE', {
-        steps: [...makeReceiverJob().steps, { jobStepId: other, stepCodeSnapshot: 'MOVE_SOS', startedAt: '2026-12-19T09:00:31Z' }],
-      }),
-      delivery: baseDelivery,
-      accountId: actor,
-      nowMs,
-    }),
-    null,
-  );
-  // Blocked once 30s window expired
-  assert.equal(
-    sos.getReceiverDeclineContext({
-      job: makeReceiverJob(),
-      delivery: baseDelivery,
-      accountId: actor,
-      nowMs: Date.parse('2026-12-19T09:00:30Z'),
-    }),
-    null,
-  );
+  const granted = {
+    jobId, deliveryRequestId: requestId, status: 'NOT_STARTED', jobStatus: 'RUNNING',
+    currentJobStepId: stepId, currentStepCode: 'AUTH_RECEIVER', canDecline: true,
+    currentStepExpiresAt: '2026-12-19T09:00:30.000Z',
+  };
+  for (const method of ['QR_CODE', 'FACE_VERIFICATION']) {
+    const receiver = makeReceiverJob(method);
+    const params = { job: receiver, delivery: baseDelivery, accountId: actor, nowMs, handover: granted };
+    const get = overrides => sos.getReceiverDeclineContext({ ...params, ...overrides });
+    assert.deepEqual(get({}), {
+      jobId, authJobStepId: stepId, expectedReceiverAccountId: actor, expiresAt: granted.currentStepExpiresAt,
+    });
+    assert.ok(get({ job: { ...receiver, steps: [receiver.steps[0]] } }));
+    assert.equal(get({ accountId: other }), null);
+    assert.equal(get({ delivery: { ...baseDelivery, expectedReceiverAccountId: other } }), null);
+    assert.equal(get({ job: { ...receiver, steps: [step(), prepareSosStep] } }), null);
+    assert.equal(get({ job: { ...receiver, steps: [...receiver.steps,
+      { jobStepId: other, stepCodeSnapshot: 'MOVE_SOS', startedAt: '2026-12-19T09:00:31Z' }] } }), null);
+    assert.equal(get({ handover: null }), null);
+    assert.equal(get({ nowMs: Date.parse(granted.currentStepExpiresAt) }), null);
+    for (const change of [
+      { canDecline: false }, { canDecline: undefined }, { currentStepCode: 'AUTH_SOS' },
+      { jobId: other }, { currentJobStepId: other }, { status: 'RETURNING_TO_SOS' },
+      { jobStatus: 'CANCELLED' }, { currentStepExpiresAt: null }, { currentStepExpiresAt: 'invalid' },
+    ]) {
+      const handover = { ...granted, ...change };
+      assert.equal(get({ handover }), null);
+      assert.equal(sos.canDeclineReceiverVisit(handover, jobId, stepId, nowMs), false);
+    }
+    assert.equal(get({ handover: { ...granted, deliveryRequestId: other } }), null);
+  }
   // Reason validation (1..500 trimmed chars)
   assert.equal(sos.validateReceiverDeclineReason('   ').valid, false);
   assert.equal(sos.validateReceiverDeclineReason('a'.repeat(501)).valid, false);
@@ -235,6 +197,43 @@ test('receiver decline context enforces expected receiver, active AUTH_RECEIVER 
   assert.match(sos.describeReceiverDeclineError({ status: 422 }), /không hỗ trợ từ chối/);
 });
 
+test('delivery decline and SOS recovery use distinct visits and idempotent confirmations', async () => {
+  const calls = [];
+  const apiClient = {
+    get: async path => { calls.push(['GET', path]); },
+    post: async (...args) => { calls.push(['POST', ...args]); },
+  };
+  const { deliveryApi } = load('../../api/modules/delivery.api', { '../client': { apiClient } });
+  const handover = '/jobs/' + jobId + '/delivery-sos-handover';
+  await deliveryApi.getSosHandover(jobId);
+  await deliveryApi.declineDelivery(jobId, stepId, '  Sai phòng  ');
+  await deliveryApi.confirmSosHandoverOpen(jobId, 'visit-open');
+  const expected = [
+    ['GET', handover],
+    ['POST', '/jobs/' + jobId + '/receiver-decline', { authJobStepId: stepId, reason: 'Sai phòng' }],
+    ['POST', handover + '/confirm-open', { authJobStepId: 'visit-open', confirmOpen: true }],
+  ];
+  const items = [{ item_code: 'A', quantity: 2 }];
+  const now = Date.parse('2026-12-19T09:00:59Z');
+  for (const code of ['PAYLOAD_SOS', 'CLOSE_SOS', 'LOCK_SOS', 'VERIFY_SOS']) {
+    const visit = 'visit-' + code;
+    const view = { jobId, currentJobStepId: visit, currentStepCode: code,
+      status: 'AWAITING_SOS_HANDOVER', jobStatus: 'RUNNING', currentStepExpiresAt: '2026-12-19T09:01:00Z' };
+    const jobDetail = { ...job(), selectedJobStepId: visit, assignedStaffAccountId: actor, steps: [
+      { jobStepId: visit, stepCodeSnapshot: code, status: 'RUNNING', resolvedInputsJson: { items } },
+    ] };
+    const action = sos.handoverConfirmation(view, jobDetail, now, actor);
+    if (code === 'LOCK_SOS') {
+      assert.equal(action, null, 'only the robot can confirm actuation');
+      continue;
+    }
+    const key = sos.sosResponseKey(visit, actor, action.payload);
+    await deliveryApi.respondJobStep(visit, action.payload, key);
+    expected.push(['POST', '/job-steps/' + visit + '/responses', action.payload, { 'Idempotency-Key': key }]);
+  }
+  assert.deepEqual(calls, expected);
+});
+
 test('SOS handover uses the current cargo snapshot, separate step receipts and server terminal state', () => {
   const view = { jobId, currentJobStepId: stepId, currentStepCode: 'PAYLOAD_SOS', status: 'AWAITING_SOS_HANDOVER',
     jobStatus: 'RUNNING', currentStepExpiresAt: '2026-12-07T10:02:00Z' };
@@ -244,6 +243,10 @@ test('SOS handover uses the current cargo snapshot, separate step receipts and s
   const latest = { ...job(), assignedStaffAccountId: actor, steps: [stepData] };
   const confirm = sos.handoverConfirmation(view, latest, now, actor);
   assert.deepEqual(confirm.payload, { responseType: 'PAYLOAD_CONFIRMED', data: { confirmed: true, items } });
+  for (const items of [[], [null], [{}], [{ item_code: 'A', quantity: 0 }]]) {
+    const invalid = { ...latest, steps: [{ ...stepData, resolvedInputsJson: { items } }] };
+    assert.equal(sos.handoverConfirmation(view, invalid, now, actor), null);
+  }
   // Non-assigned staff cannot confirm SOS payload/close/verify steps
   assert.equal(sos.handoverConfirmation(view, latest, now, other), null);
   assert.equal(sos.handoverConfirmation(view, { ...latest, selectedJobStepId: other }, now, actor), null);
@@ -252,8 +255,18 @@ test('SOS handover uses the current cargo snapshot, separate step receipts and s
   assert.equal(key, sos.sosResponseKey(stepId, actor, structuredClone(confirm.payload)));
   assert.notEqual(key, sos.sosResponseKey(other, actor, confirm.payload));
   assert.notEqual(key, sos.sosResponseKey(stepId, actor, { ...confirm.payload, data: { confirmed: true, items: [] } }));
-  for (const [code, responseType, data] of [['CLOSE_SOS','DOOR_CLOSED',{closed:true}], ['VERIFY_SOS','LOCK_CHECKED',{locked:true}]])
-    assert.deepEqual(sos.handoverConfirmation({ ...view, currentStepCode: code }, null, now, actor).payload, { responseType, data });
+  for (const [code, responseType, data] of [['CLOSE_SOS','DOOR_CLOSED',{closed:true}], ['VERIFY_SOS','LOCK_CHECKED',{locked:true}]]) {
+    const currentView = { ...view, currentStepCode: code };
+    const currentStep = { ...stepData, stepCodeSnapshot: code, stepTypeSnapshot: 'INTERACT' };
+    const currentJob = { ...latest, steps: [currentStep] };
+    assert.deepEqual(sos.handoverConfirmation(currentView, currentJob, now, actor).payload, { responseType, data });
+    assert.equal(sos.handoverConfirmation(currentView, currentJob, now, other), null);
+    for (const invalid of [null, latest, { ...currentJob, selectedJobStepId: other },
+      { ...currentJob, assignedStaffAccountId: null }, { ...currentJob, cancelRequestedAt: 'now' },
+      { ...currentJob, steps: [{ ...currentStep, interruptionRequestedAt: 'now' }] }]) {
+      assert.equal(sos.handoverConfirmation(currentView, invalid, now, actor), null);
+    }
+  }
   for (const status of ['WAITING_FOR_LOCALIZATION','RETURNING_TO_SOS','RECOVERY_REQUIRED','CANCELLED','RECOVERED_AT_SOS','MANUALLY_RECOVERED'])
     assert.equal(sos.handoverConfirmation({ ...view, status }, latest, now, actor), null);
   assert.equal(sos.handoverConfirmation(view, latest, Date.parse(view.currentStepExpiresAt), actor), null);
@@ -276,7 +289,7 @@ test('active SOS handover filter excludes stale cancelled/reconciled alerts, det
   assert.equal(sos.isActiveSosHandoverView({ jobId, status: 'AWAITING_SOS_HANDOVER', jobStatus: 'CANCELLED' }), false);
   assert.equal(sos.isActiveSosHandoverView({ jobId, status: 'NOT_STARTED', jobStatus: 'RUNNING' }), false);
 
-  // Pre-auth speech window (ARRIVAL_SOS / SPEAK_ARRIVAL_SOS) shows open button early
+  // Arrival announcements are displayed while waiting for AUTH_SOS.
   assert.equal(
     sos.isPreparingSosAuthStep(
       { jobId, status: 'AWAITING_SOS_HANDOVER', jobStatus: 'RUNNING', currentStepCode: 'SPEAK_ARRIVAL_SOS' },
@@ -359,8 +372,10 @@ test('active SOS handover filter excludes stale cancelled/reconciled alerts, det
     steps: [{ ...step(), stepCodeSnapshot: 'PAYLOAD_SOS', resolvedInputsJson: { items: [{ item_code: 'A', quantity: 1 }] } }],
   };
   assert.equal(sos.handoverConfirmation({ ...baseView, currentStepCode: 'PAYLOAD_SOS' }, payloadJob, now, actor).label, 'Đã lấy đủ hàng khỏi thùng');
-  assert.equal(sos.handoverConfirmation({ ...baseView, currentStepCode: 'CLOSE_SOS' }, null, now, actor).label, 'Đóng thùng hàng (Khóa chốt Servo)');
-  assert.equal(sos.handoverConfirmation({ ...baseView, currentStepCode: 'VERIFY_SOS' }, null, now, actor).label, 'Xác nhận thùng đã đóng & khóa chắc');
+  for (const [code, label] of [['CLOSE_SOS', 'Đã đóng nắp, yêu cầu khóa'], ['VERIFY_SOS', 'Xác nhận thùng đã khóa chắc']]) {
+    const currentJob = { ...payloadJob, steps: [{ ...step(), stepCodeSnapshot: code, stepTypeSnapshot: 'INTERACT' }] };
+    assert.equal(sos.handoverConfirmation({ ...baseView, currentStepCode: code }, currentJob, now, actor).label, label);
+  }
 });
 const proof = (parts = {}) => {
   const claims = [other, parts.jobId ?? jobId, stepId, parts.purpose ?? 'DELIVERY_SENDER', parts.expires ?? '2100000000'].join('|');

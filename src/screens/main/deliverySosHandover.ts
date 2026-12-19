@@ -167,27 +167,32 @@ export function handoverConfirmation(
   now: number,
   responderAccountId?: string | null,
 ): { label: string; payload: JobStepResponsePayload } | null {
-  if (!openHandoverStep(view, now)) return null;
+  const actor = responderAccountId?.trim().toLowerCase();
   if (
-    job?.assignedStaffAccountId?.trim() &&
-    responderAccountId?.trim() &&
-    job.assignedStaffAccountId.trim().toLowerCase() !== responderAccountId.trim().toLowerCase()
-  ) {
-    return null;
-  }
+    !actor || !openHandoverStep(view, now) || !job ||
+    job.jobId !== view.jobId || job.status !== 'RUNNING' ||
+    job.selectedJobStepId !== view.currentJobStepId ||
+    job.assignedStaffAccountId?.trim().toLowerCase() !== actor ||
+    job.cancelRequestedAt || job.stopRequestedAt || job.stopStatus === 'PENDING'
+  ) return null;
+
+  const step = allSteps(job).find(s => s.jobStepId === view.currentJobStepId);
+  if (!step || step.status !== 'RUNNING' || step.interruptionRequestedAt ||
+      step.stepCodeSnapshot !== view.currentStepCode) return null;
+
   switch (view.currentStepCode) {
     case 'PAYLOAD_SOS': {
-      if (job?.jobId !== view.jobId || job.selectedJobStepId !== view.currentJobStepId) return null;
-      const step = allSteps(job).find(s => s.jobStepId === view.currentJobStepId);
-      const items = step?.resolvedInputsJson?.items;
-      if (step?.stepCodeSnapshot !== 'PAYLOAD_SOS' || step.status !== 'RUNNING' || step.interruptionRequestedAt ||
-          !Array.isArray(items) || !items.length) return null;
+      const items = step.resolvedInputsJson?.items;
+      if (!Array.isArray(items) || !items.length || items.some(item =>
+        !item || !(item.item_name || item.itemName || item.item_code || item.itemCode) ||
+        !(Number(item.quantity) > 0)
+      )) return null;
       return { label: 'Đã lấy đủ hàng khỏi thùng', payload: { responseType: 'PAYLOAD_CONFIRMED', data: { confirmed: true, items } } };
     }
     case 'CLOSE_SOS':
-      return { label: 'Đóng thùng hàng (Khóa chốt Servo)', payload: { responseType: 'DOOR_CLOSED', data: { closed: true } } };
+      return { label: 'Đã đóng nắp, yêu cầu khóa', payload: { responseType: 'DOOR_CLOSED', data: { closed: true } } };
     case 'VERIFY_SOS':
-      return { label: 'Xác nhận thùng đã đóng & khóa chắc', payload: { responseType: 'LOCK_CHECKED', data: { locked: true } } };
+      return { label: 'Xác nhận thùng đã khóa chắc', payload: { responseType: 'LOCK_CHECKED', data: { locked: true } } };
     default:
       return null;
   }
@@ -202,7 +207,7 @@ export function describeSosHandoverError(err: unknown): string {
     return 'Bước bàn giao tại SOS vừa thay đổi. Đang cập nhật lại trạng thái mới.';
   }
   if (combined.includes('DELIVERY_SOS_ROBOT_NOT_READY')) {
-    return 'Robot tạm thời mất kết nối MQTT hoặc chưa sẵn sàng mở khóa. Vui lòng chờ robot kết nối lại.';
+    return 'Robot chưa sẵn sàng mở khóa. Vui lòng chờ robot kết nối lại.';
   }
   if (
     combined.includes('DELIVERY_SOS_RESPONDER_UNAVAILABLE') ||
@@ -243,6 +248,21 @@ export interface ReceiverDeclineContext {
   authJobStepId: string;
   expectedReceiverAccountId: string;
   expiresAt: string | null;
+}
+
+/** Only the selected receiver visit can grant permission, including on older workflows. */
+export function canDeclineReceiverVisit(
+  view: DeliverySosHandover | null | undefined,
+  jobId: string,
+  stepId: string,
+  nowMs = Date.now(),
+): boolean {
+  return Boolean(
+    view && view.jobId === jobId && view.currentJobStepId === stepId &&
+    view.status === 'NOT_STARTED' && view.jobStatus === 'RUNNING' &&
+    view.currentStepCode === 'AUTH_RECEIVER' && view.canDecline === true &&
+    Date.parse(view.currentStepExpiresAt || '') > nowMs
+  );
 }
 
 export function getReceiverDeclineContext(params: {
@@ -289,32 +309,21 @@ export function getReceiverDeclineContext(params: {
   const purpose = step.resolvedInputsJson?.purpose;
   if (purpose && purpose !== 'DELIVERY_RECEIVER') return null;
 
-  const handoverMatchesStep = Boolean(
-    handover &&
-      handover.jobId === job.jobId &&
-      handover.currentJobStepId === step.jobStepId,
-  );
-  if (handoverMatchesStep) {
-    if (handover?.canDecline !== true) return null;
-  } else {
-    const supportsSosBranch = steps.some(
-      (s) => s.stepCodeSnapshot === 'PREPARE_SOS' || Boolean(s.stepCodeSnapshot?.endsWith('_SOS')),
-    );
-    if (!supportsSosBranch) return null;
-  }
+  if (!handover || !canDeclineReceiverVisit(handover, job.jobId, step.jobStepId, nowMs)) return null;
 
   const deliveryMatchesJob =
     !delivery?.request?.serviceRequestId ||
     !job.serviceRequestId ||
     delivery.request.serviceRequestId === job.serviceRequestId;
-  if (deliveryMatchesJob && delivery?.deliveredAt) return null;
+  if (!deliveryMatchesJob || delivery?.deliveredAt ||
+      (job.serviceRequestId && handover.deliveryRequestId !== job.serviceRequestId)) return null;
 
   const rawRuntimeAccount = job.inputJson?.expected_receiver_account_id;
   const runtimeAccount =
     typeof rawRuntimeAccount === 'string' && HANDOVER_UUID_PATTERN.test(rawRuntimeAccount.trim())
       ? rawRuntimeAccount.trim().toLowerCase()
       : null;
-  const rawDeliveryAccount = deliveryMatchesJob ? delivery?.expectedReceiverAccountId : null;
+  const rawDeliveryAccount = delivery?.expectedReceiverAccountId;
   const deliveryAccount =
     typeof rawDeliveryAccount === 'string' && HANDOVER_UUID_PATTERN.test(rawDeliveryAccount.trim())
       ? rawDeliveryAccount.trim().toLowerCase()
@@ -324,29 +333,7 @@ export function getReceiverDeclineContext(params: {
   const expectedReceiverAccountId = runtimeAccount || deliveryAccount;
   if (!expectedReceiverAccountId || expectedReceiverAccountId !== actorId) return null;
 
-  let expiresAt: string | null = null;
-  if (handoverMatchesStep && handover?.currentStepExpiresAt) {
-    expiresAt = handover.currentStepExpiresAt;
-  } else if (typeof step.resultJson?.expires_at === 'string' && step.resultJson.expires_at.trim()) {
-    expiresAt = step.resultJson.expires_at.trim();
-  } else if (typeof step.resultJson?.expiresAt === 'string' && step.resultJson.expiresAt.trim()) {
-    expiresAt = step.resultJson.expiresAt.trim();
-  } else if (
-    step.startedAt &&
-    typeof step.timeoutSecSnapshot === 'number' &&
-    step.timeoutSecSnapshot > 0
-  ) {
-    const startedMs = Date.parse(step.startedAt);
-    if (Number.isFinite(startedMs)) {
-      expiresAt = new Date(startedMs + step.timeoutSecSnapshot * 1000).toISOString();
-    }
-  }
-
-  if (expiresAt) {
-    const expiresMs = Date.parse(expiresAt);
-    const now = nowMs ?? Date.now();
-    if (Number.isFinite(expiresMs) && expiresMs <= now) return null;
-  }
+  const expiresAt = handover.currentStepExpiresAt;
 
   return {
     jobId: job.jobId,

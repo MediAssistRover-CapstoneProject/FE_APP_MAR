@@ -13,6 +13,7 @@ import { MobileBottomSheet } from '../common/MobileBottomSheet';
 import { deliveryApi } from '../../api/modules/delivery.api';
 import { useAuthStore } from '../../store/useAuthStore';
 import {
+  canDeclineReceiverVisit,
   describeReceiverDeclineError,
   validateReceiverDeclineReason,
 } from '../../screens/main/deliverySosHandover';
@@ -73,8 +74,16 @@ export const DeliveryReceiverDeclineSheet: React.FC<DeliveryReceiverDeclineSheet
 
   useEffect(() => {
     if (!visible || !expiresAt) return;
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
+    const endMs = Date.parse(expiresAt);
+    if (!Number.isFinite(endMs)) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      const now = Date.now();
+      setNowMs(now);
+      if (endMs > now) timer = setTimeout(tick, Math.min(1000, endMs - now));
+    };
+    tick();
+    return () => clearTimeout(timer);
   }, [visible, expiresAt]);
 
   const remainingSeconds = useMemo(() => {
@@ -85,11 +94,12 @@ export const DeliveryReceiverDeclineSheet: React.FC<DeliveryReceiverDeclineSheet
   }, [expiresAt, nowMs]);
 
   const trimmedLength = reason.trim().length;
-  const isExpired = remainingSeconds === 0;
+  const isExpired = !remainingSeconds;
   const summaryCaption = [itemName, destination].filter(Boolean).join(' · ');
 
   const handleConfirmDecline = async () => {
-    if (inFlightRef.current || isSubmitting) return;
+    if (inFlightRef.current || isSubmitting || !visible || isExpired || !expiresAt ||
+        Date.parse(expiresAt) <= Date.now()) return;
     setError('');
 
     const actorId = String(currentAccountId || '').trim().toLowerCase();
@@ -111,26 +121,9 @@ export const DeliveryReceiverDeclineSheet: React.FC<DeliveryReceiverDeclineSheet
       const latestHandover = await deliveryApi.getSosHandover(jobId);
       if (!mountedRef.current) return;
 
-      if (
-        latestHandover.status === 'RETURNING_TO_SOS' ||
-        latestHandover.status === 'AWAITING_SOS_HANDOVER' ||
-        latestHandover.status === 'WAITING_FOR_LOCALIZATION'
-      ) {
-        onDeclined();
-        return;
-      }
-
-      if (
-        latestHandover.jobStatus !== 'RUNNING' ||
-        latestHandover.currentStepCode !== 'AUTH_RECEIVER' ||
-        latestHandover.currentJobStepId !== authJobStepId ||
-        latestHandover.canDecline === false
-      ) {
-        setError(
-          latestHandover.canDecline === false
-            ? 'Đơn này không còn trong thời hạn cho phép từ chối nhận hàng.'
-            : 'Bước xác thực người nhận đã kết thúc hoặc thay đổi.',
-        );
+      if (useAuthStore.getState().user?.accountId?.trim().toLowerCase() !== expectedId) return;
+      if (!canDeclineReceiverVisit(latestHandover, jobId, authJobStepId)) {
+        setError('Đơn đã đổi bước, hết thời gian hoặc chưa được phép từ chối. Hãy kiểm tra lại đơn.');
         return;
       }
 
@@ -177,7 +170,7 @@ export const DeliveryReceiverDeclineSheet: React.FC<DeliveryReceiverDeclineSheet
               <Clock size={14} color={isExpired ? '#B91C1C' : '#B45309'} />
               <Text style={[styles.timerText, isExpired && styles.timerTextExpired]}>
                 {isExpired
-                  ? 'Cửa sổ 30 giây đã hết hạn'
+                  ? 'Đã hết thời gian xác thực'
                   : `Còn ${remainingSeconds} giây để xác thực hoặc từ chối`}
               </Text>
             </View>
@@ -186,7 +179,7 @@ export const DeliveryReceiverDeclineSheet: React.FC<DeliveryReceiverDeclineSheet
           <View style={styles.safetyNotice}>
             <ShieldAlert size={18} color="#B45309" />
             <Text style={styles.safetyNoticeText}>
-              Robot giữ nguyên khóa chốt Servo và chuyển đơn sang nhánh thu hồi tại phòng SOS.
+              Chỉ từ chối khi bạn chưa nhận hàng. Nhân viên trực SOS sẽ thấy lý do bạn nhập.
             </Text>
           </View>
 

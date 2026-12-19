@@ -130,6 +130,7 @@ import {
 import { MainTabParamList } from '../../types/navigation';
 import { SOSCallModal } from '../../components/sos/SOSCallModal';
 import { SOSStreamModal } from '../../components/sos/SOSStreamModal';
+import { SosCompletionSheet } from '../../components/sos/SosCompletionSheet';
 import { FallDetectionModal } from '../../components/sos/FallDetectionModal';
 import { MediaCallModal, MediaSessionEndPayload } from '../../components/media/MediaCallModal';
 import { formatFallLocationSummary } from '../../components/map/sosResponseRoute';
@@ -142,6 +143,7 @@ import {
   EmergencyAlertKind,
   extractSosConfirmationMeta,
   getFallConfirmationActionState,
+  getMapSosCompletionUiState,
   getMediaViewerPolicyForMode,
   isBatteryAlert,
   isDeliverySosArrival,
@@ -158,7 +160,6 @@ import {
   submitSosConfirmDecision,
   submitSosFalseAlarmDecision,
   validateFalseAlarmReason,
-  validateResolutionNote,
 } from './sosDecision';
 import {
   findMatchingRingingAssistAlert,
@@ -1759,6 +1760,10 @@ export const AlertScreen: React.FC = () => {
   useEffect(() => {
     if (prevAccountScopeRef.current === currentAccountKey) return;
     prevAccountScopeRef.current = currentAccountKey;
+    setCompleteTarget(null);
+    setCompleteNote('');
+    setCompleteNoteError(null);
+    setDecisionInFlightIncidentId(null);
     promptedAlertIdsRef.current.clear();
     promptedSessionIdsRef.current.clear();
     resolvingPopupAlertIdsRef.current.clear();
@@ -2589,82 +2594,89 @@ export const AlertScreen: React.FC = () => {
     [navigation, setActiveSosIncident, scheduleAfterModalDismiss]
   );
 
-  const handleRetryCloseSos = useCallback(
-    async (incident: IncidentResponse) => {
-      const incidentId = incident.incidentId;
-      const perm = canActOnSosCompletion(incident, currentUser);
-      if (!perm.allowed && !perm.isAlreadyClosed) {
-        Alert.alert('Không có quyền thao tác', perm.reason || 'Bạn không có quyền đóng sự cố này.');
-        await refreshSingleIncident(incidentId);
-        return;
-      }
+  const completionUi = getMapSosCompletionUiState({
+    incident: completeTarget?.incident,
+    actor: currentUser,
+    fallbackAlertKind: completeTarget ? classifyEmergencyAlertKind(completeTarget.alertItem) : null,
+  });
 
-      setDecisionInFlightIncidentId(incidentId);
-      const res = await submitSosCloseRetry({
-        incidentId,
-        currentIncident: incident,
-        inFlightIncidentIds: inFlightDecisionSetRef.current,
-        closeIncident: (id) => incidentApi.closeIncident(id),
-        refreshIncident: refreshSingleIncident,
-        clearRouteForIncident: (id) =>
-          invalidateRouteForIncident(id, apiClient.getBaseUrl(), userAccountIdRef.current),
-        clearCompletedCall: (id) =>
-          clearCompletedCall(id, apiClient.getBaseUrl(), userAccountIdRef.current),
-      });
-      setDecisionInFlightIncidentId((cur) => (cur === incidentId ? null : cur));
-
-      if (res.incident) {
-        upsertIncident(res.incident);
-      }
-      await Promise.all([fetchIncidents(), fetchAlerts()]);
-
-      if (res.ok && res.closed) {
-        const srv = apiClient.getBaseUrl();
-        const acct = userAccountIdRef.current;
-        clearActiveSosIncident(incidentId, srv, acct);
-        setCallFeedbackByIncident((prev) => {
-          if (!(incidentId in prev)) return prev;
-          const next = { ...prev };
-          delete next[incidentId];
-          return next;
+  const completeFromAlert = useCallback(async (incident: IncidentResponse, retryOnly: boolean) => {
+    const { incidentId } = incident;
+    if (inFlightDecisionSetRef.current.has(incidentId)) return;
+    const srv = currentServerUrl;
+    const acct = currentAccountKey;
+    const isCurrent = () => apiClient.getBaseUrl() === srv && userAccountIdRef.current === acct;
+    const request = {
+      incidentId,
+      currentIncident: incident,
+      actor: currentUser,
+      isCurrent,
+      inFlightIncidentIds: inFlightDecisionSetRef.current,
+      closeIncident: (id: string) => incidentApi.closeIncident(id),
+      refreshIncident: (id: string) => incidentApi.getIncidentDetail(id),
+      clearRouteForIncident: (id: string) => invalidateRouteForIncident(id, srv, acct),
+      clearCompletedCall: (id: string) => clearCompletedCall(id, srv, acct),
+    };
+    setCompleteNoteError(null);
+    setDecisionInFlightIncidentId(incidentId);
+    const res = retryOnly
+      ? await submitSosCloseRetry(request)
+      : await submitSosCompleteDecision({
+          ...request,
+          resolutionNote: completeNote,
+          resolveIncident: (id, note) => incidentApi.resolveIncident(id, note),
         });
-        Alert.alert(
-          res.outcomeKind === 'ALREADY_CLOSED' ? 'Sự cố đã đóng trước đó' : 'Đã hoàn tất kết thúc SOS',
-          'Sự cố đã chuyển sang trạng thái Đã đóng (CLOSED) và cập nhật tuyến SOS.'
-        );
+    if (!isCurrent()) return;
+    setDecisionInFlightIncidentId(cur => cur === incidentId ? null : cur);
+    if (res.outcomeKind === 'IN_FLIGHT') return;
+    if (res.incident) upsertIncident(res.incident);
+    void Promise.all([fetchIncidents(), fetchAlerts()]);
+
+    const pendingClose = res.incident?.status === 'RESOLVED';
+    if (res.closed || pendingClose || res.outcomeKind === 'FALSE_ALARM') {
+      clearActiveSosIncident(incidentId, srv, acct);
+      setCompleteTarget(null);
+      setCompleteNote('');
+      const canRetry = pendingClose && canActOnSosCompletion(res.incident, currentUser).canClose;
+      const message = userMessage(res.error, canRetry
+        ? 'Sự cố đã được giải quyết. Chỉ cần thử lại bước đóng.'
+        : 'Hãy kiểm tra lại nhân viên phụ trách.');
+      setCallFeedbackByIncident(prev => {
+        const next = { ...prev };
+        if (canRetry) next[incidentId] = message;
+        else delete next[incidentId];
+        return next;
+      });
+      if (pendingClose) {
+        Alert.alert(canRetry ? 'Sự cố đang chờ đóng' : 'Quyền xử lý đã thay đổi', message);
+      } else if (res.outcomeKind === 'FALSE_ALARM') {
+        Alert.alert('Sự cố đã được đánh dấu báo nhầm');
       } else {
-        const msg = userMessage(
-          res.error,
-          'Chưa thể đóng sự cố trên máy chủ. Dữ liệu đã được làm mới, vui lòng thử lại.'
-        );
-        setCallFeedbackByIncident((prev) => ({
-          ...prev,
-          [incidentId]: msg,
-        }));
-        Alert.alert('Chưa đóng được sự cố', msg);
+        Alert.alert(res.outcomeKind === 'ALREADY_CLOSED' ? 'Sự cố đã được đóng trước đó' : 'Đã đóng sự cố');
       }
-    },
-    [
-      currentUser,
-      refreshSingleIncident,
-      invalidateRouteForIncident,
-      clearCompletedCall,
-      upsertIncident,
-      fetchIncidents,
-      fetchAlerts,
-    ]
-  );
+      return;
+    }
+
+    const message = userMessage(res.error, 'Chưa thể kết thúc sự cố. Vui lòng thử lại.');
+    if (retryOnly || (res.incident && !canActOnSosCompletion(res.incident, currentUser).canResolve)) {
+      setCompleteTarget(null);
+      Alert.alert('Chưa đóng được sự cố', message);
+    } else {
+      setCompleteNoteError(message);
+    }
+  }, [currentServerUrl, currentAccountKey, currentUser, completeNote, invalidateRouteForIncident,
+    clearCompletedCall, clearActiveSosIncident, upsertIncident, fetchIncidents, fetchAlerts]);
 
   const handleOpenCompleteSosModal = useCallback(
     (incident: IncidentResponse, alertItem: AlertResponse) => {
       const perm = canActOnSosCompletion(incident, currentUser);
       if (perm.isAlreadyClosed) {
-        Alert.alert('Sự cố đã đóng', 'Sự cố này đã ở trạng thái Đã đóng (CLOSED).');
+        Alert.alert('Sự cố đã đóng', 'Sự cố này đã được đóng trước đó.');
         void refreshSingleIncident(incident.incidentId);
         return;
       }
       if (perm.stage === 'RETRY_CLOSE_ONLY' && perm.allowed) {
-        void handleRetryCloseSos(incident);
+        void completeFromAlert(incident, true);
         return;
       }
       if (!perm.allowed) {
@@ -2687,108 +2699,9 @@ export const AlertScreen: React.FC = () => {
         setCompleteTarget({ incident, alertItem });
       }, hadOtherModal);
     },
-    [currentUser, refreshSingleIncident, handleRetryCloseSos, scheduleAfterModalDismiss]
+    [currentUser, refreshSingleIncident, completeFromAlert, scheduleAfterModalDismiss]
   );
 
-  const handleSubmitCompleteSos = useCallback(async () => {
-    if (!completeTarget) return;
-    const { incident } = completeTarget;
-    const incidentId = incident.incidentId;
-
-    const noteCheck = validateResolutionNote(completeNote);
-    if (!noteCheck.valid) {
-      setCompleteNoteError(noteCheck.error || 'Vui lòng nhập ghi chú xử lý.');
-      return;
-    }
-
-    setCompleteNoteError(null);
-    setDecisionInFlightIncidentId(incidentId);
-
-    const res = await submitSosCompleteDecision({
-      incidentId,
-      currentIncident: incident,
-      resolutionNote: noteCheck.cleaned,
-      inFlightIncidentIds: inFlightDecisionSetRef.current,
-      resolveIncident: (id, note) => incidentApi.resolveIncident(id, note),
-      closeIncident: (id) => incidentApi.closeIncident(id),
-      refreshIncident: refreshSingleIncident,
-      clearRouteForIncident: (id) =>
-        invalidateRouteForIncident(id, apiClient.getBaseUrl(), userAccountIdRef.current),
-      clearCompletedCall: (id) =>
-        clearCompletedCall(id, apiClient.getBaseUrl(), userAccountIdRef.current),
-    });
-
-    setDecisionInFlightIncidentId((cur) => (cur === incidentId ? null : cur));
-
-    if (res.incident) {
-      upsertIncident(res.incident);
-    }
-    await Promise.all([fetchIncidents(), fetchAlerts()]);
-
-    if (res.ok && res.closed) {
-      const srv = apiClient.getBaseUrl();
-      const acct = userAccountIdRef.current;
-      clearActiveSosIncident(incidentId, srv, acct);
-      setCompleteTarget(null);
-      setCompleteNote('');
-      setCallFeedbackByIncident((prev) => {
-        if (!(incidentId in prev)) return prev;
-        const next = { ...prev };
-        delete next[incidentId];
-        return next;
-      });
-      Alert.alert(
-        res.outcomeKind === 'ALREADY_CLOSED' ? 'Sự cố đã đóng trước đó' : 'Đã kết thúc SOS hoàn tất',
-        'Sự cố đã chuyển sang Đã đóng (CLOSED) và cập nhật danh sách cảnh báo, tuyến SOS.'
-      );
-      return;
-    }
-
-    if (res.outcomeKind === 'ALREADY_CLOSED') {
-      setCompleteTarget(null);
-      setCompleteNote('');
-      Alert.alert(
-        'Sự cố đã đóng trước đó',
-        userMessage(res.error, 'Sự cố này đã đóng trên máy chủ.')
-      );
-      return;
-    }
-
-    if (res.outcomeKind === 'RESOLVED_CLOSE_FAILED' || res.outcomeKind === 'RESOLVED_ONLY') {
-      setCompleteTarget(null);
-      setCompleteNote('');
-      const msg = userMessage(
-        res.error,
-        'Đã ghi nhận sự cố đã giải quyết, nhưng chưa đóng hoàn tất. Vui lòng thử lại bước đóng.'
-      );
-      setCallFeedbackByIncident((prev) => ({
-        ...prev,
-        [incidentId]: `Đã resolve (RESOLVED), lỗi khi đóng: ${msg}`,
-      }));
-      Alert.alert('Đã giải quyết, chờ đóng sự cố', msg);
-      return;
-    }
-
-    if (res.outcomeKind === 'FALSE_ALARM') {
-      setCompleteTarget(null);
-      setCompleteNote('');
-      Alert.alert('Sự cố đã báo nhầm', userMessage(res.error, 'Sự cố đã được cập nhật.'));
-      return;
-    }
-
-    setCompleteNoteError(
-      userMessage(res.error, 'Không thể xác nhận kết thúc SOS. Trạng thái đã được làm mới.')
-    );
-  }, [
-    completeTarget,
-    completeNote,
-    refreshSingleIncident,
-    invalidateRouteForIncident,
-    clearCompletedCall,
-    upsertIncident,
-    fetchIncidents,
-    fetchAlerts,
-  ]);
 
   const handleCloseAlert = async (alertItem: AlertResponse) => {
     try {
@@ -3948,7 +3861,7 @@ export const AlertScreen: React.FC = () => {
                           <View style={styles.sosConfirmedHeader}>
                             <CheckCircle2 size={16} color="#059669" />
                             <Text style={styles.sosConfirmedTitle}>
-                              Đã giải quyết (RESOLVED) · Chờ đóng hoàn tất (CLOSED)
+                              Đã giải quyết · Chờ đóng sự cố
                             </Text>
                           </View>
                           {linkedIncident.resolutionNote ? (
@@ -3972,7 +3885,7 @@ export const AlertScreen: React.FC = () => {
                               { flex: 0, height: 48, width: '100%' },
                               isSubmittingDecision && { opacity: 0.6 },
                             ]}
-                            onPress={() => void handleRetryCloseSos(linkedIncident)}
+                            onPress={() => void completeFromAlert(linkedIncident, true)}
                             activeOpacity={0.85}
                             disabled={isSubmittingDecision}
                           >
@@ -3982,7 +3895,7 @@ export const AlertScreen: React.FC = () => {
                               <>
                                 <CheckCircle2 size={16} color="#FFFFFF" />
                                 <Text style={styles.blueBtnText}>
-                                  Xác nhận kết thúc SOS (Thử lại đóng)
+                                  {isFall ? 'Thử đóng sự cố té ngã' : 'Thử đóng sự cố SOS'}
                                 </Text>
                               </>
                             )}
@@ -4057,7 +3970,7 @@ export const AlertScreen: React.FC = () => {
                                 ) : (
                                   <>
                                     <CheckCircle2 size={15} color="#FFFFFF" />
-                                    <Text style={styles.blueBtnText}>Xác nhận kết thúc SOS</Text>
+                                    <Text style={styles.blueBtnText}>{isFall ? 'Xác nhận kết thúc té ngã' : 'Xác nhận kết thúc SOS'}</Text>
                                   </>
                                 )}
                               </TouchableOpacity>
@@ -4450,7 +4363,7 @@ export const AlertScreen: React.FC = () => {
             }}
             onRetryCloseSos={() => {
               if (selectedIncident) {
-                void handleRetryCloseSos(selectedIncident);
+                void completeFromAlert(selectedIncident, true);
               }
             }}
             onOpenMapRoute={() => {
@@ -4671,84 +4584,26 @@ export const AlertScreen: React.FC = () => {
         )}
       </SwipeableOverlaySheet>
 
-      <SwipeableOverlaySheet
+      <SosCompletionSheet
         key={`complete-sheet-${modalEpoch}`}
         visible={activeCall === null && falseAlarmTarget === null && completeTarget !== null}
-        onClose={() => {
-          if (!decisionInFlightIncidentId) setCompleteTarget(null);
+        title={completionUi.sheetTitle}
+        subtitle={completionUi.sheetSubtitle}
+        placeholder={completionUi.defaultNotePlaceholder}
+        submitLabel={completionUi.buttonLabel}
+        quickNotes={completionUi.quickNotes}
+        note={completeNote}
+        error={completeNoteError}
+        isSubmitting={Boolean(decisionInFlightIncidentId)}
+        onChangeNote={(note) => {
+          setCompleteNote(note);
+          setCompleteNoteError(null);
         }}
-        dismissEnabled={!decisionInFlightIncidentId}
-        variant="bottom"
-        backdropColor="rgba(15, 23, 42, 0.55)"
-        showHandle
-        handleColor="#CBD5E1"
-        keyboardAvoiding
-        sheetStyle={[styles.falseAlarmSheet, styles.completionSheet]}
-      >
-        {({ requestDismiss: dismissComplete, onScroll }) => (
-          <>
-            <ScrollView onScroll={onScroll} scrollEventThrottle={16} keyboardShouldPersistTaps="handled"
-              contentContainerStyle={styles.completionFields}>
-            <Text style={styles.falseAlarmModalTitle}>Xác nhận kết thúc SOS</Text>
-            <Text style={styles.falseAlarmModalSub}>Ghi lại việc đã xử lý tại hiện trường để hoàn tất sự cố.</Text>
-
-            <TextInput
-              style={styles.falseAlarmInput}
-              accessibilityLabel="Ghi chú xử lý"
-              placeholder="Nhập ghi chú xử lý"
-              maxLength={4000}
-              placeholderTextColor="#94A3B8"
-              value={completeNote}
-              onChangeText={(txt) => {
-                setCompleteNote(txt);
-                if (completeNoteError) setCompleteNoteError(null);
-              }}
-              multiline
-              numberOfLines={3}
-              textAlignVertical="top"
-              editable={
-                !completeTarget ||
-                decisionInFlightIncidentId !== completeTarget.incident.incidentId
-              }
-            />
-
-            {completeNoteError ? (
-              <Text style={styles.falseAlarmErrorText}>{completeNoteError}</Text>
-            ) : null}
-            </ScrollView>
-
-            <View style={styles.btnRow}>
-              <TouchableOpacity
-                style={[styles.tealBtn, { flex: 1 }]}
-                onPress={dismissComplete}
-                disabled={
-                  Boolean(completeTarget) &&
-                  decisionInFlightIncidentId === completeTarget?.incident.incidentId
-                }
-              >
-                <Text style={styles.tealBtnText}>Hủy</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[
-                  styles.blueBtn,
-                  { flex: 1.35, minHeight: 46, borderRadius: 10 },
-                  (!completeNote.trim() || Boolean(decisionInFlightIncidentId)) && { opacity: 0.55 },
-                ]}
-                accessibilityRole="button"
-                onPress={() => void handleSubmitCompleteSos()}
-                disabled={!completeNote.trim() || Boolean(decisionInFlightIncidentId)}
-              >
-                {Boolean(completeTarget) &&
-                decisionInFlightIncidentId === completeTarget?.incident.incidentId ? (
-                  <ActivityIndicator size="small" color="#FFFFFF" />
-                ) : (
-                  <Text style={styles.blueBtnText}>Xác nhận kết thúc SOS</Text>
-                )}
-              </TouchableOpacity>
-            </View>
-          </>
-        )}
-      </SwipeableOverlaySheet>
+        onClose={() => setCompleteTarget(null)}
+        onSubmit={() => {
+          if (completeTarget) void completeFromAlert(completeTarget.incident, false);
+        }}
+      />
     </View>
   );
 };
@@ -5207,8 +5062,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: Colors.border,
   },
-  completionSheet: { paddingTop: 6, maxHeight: '96%', borderBottomLeftRadius: 0, borderBottomRightRadius: 0 },
-  completionFields: { gap: 10 },
   falseAlarmModalTitle: {
     fontSize: 17,
     fontWeight: '800',

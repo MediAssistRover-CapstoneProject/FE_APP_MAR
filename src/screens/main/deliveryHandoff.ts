@@ -87,11 +87,12 @@ function allJobSteps(job?: JobResponse | null): JobStepResponse[] {
   return job.tasks?.flatMap(task => task.steps || []) || [];
 }
 
-export function receiverTimeoutGuidance(step?: JobStepResponse): string {
+export function receiverTimeoutGuidance(step?: JobStepResponse, canDecline = false): string {
   const timeout = step?.timeoutSecSnapshot;
   const retryWindow = typeof timeout === 'number' && Number.isInteger(timeout) && timeout > 0
     ? `trong ${timeout} giây` : 'trước khi hết thời gian xác thực';
-  return `Người nhận có thể thử lại ${retryWindow} hoặc từ chối nhận hàng. Nếu từ chối hoặc hết hạn, robot giữ ngăn hàng khóa và tự quay về phòng SOS.`;
+  if (!canDecline) return `Người nhận có thể thử lại ${retryWindow}.`;
+  return `Người nhận có thể xác thực ${retryWindow} hoặc từ chối. Nếu từ chối hoặc hết hạn, robot giữ ngăn hàng khóa và quay về phòng SOS.`;
 }
 
 export function resolveAuthenticationMethod(mode?: string | null): DeliveryAuthenticationMethod {

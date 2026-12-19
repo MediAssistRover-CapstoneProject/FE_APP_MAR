@@ -126,7 +126,9 @@ test('4. Static guards: SwipeableOverlaySheet khóa giữ cử chỉ, nội suy 
   assert.match(headerSrc, /<SwipeableOverlaySheet/);
 
   const alertSrc = readFile('src/screens/main/AlertScreen.tsx');
-  assert.equal((alertSrc.match(/<SwipeableOverlaySheet/g) || []).length, 2);
+  assert.equal((alertSrc.match(/<SwipeableOverlaySheet/g) || []).length, 1);
+  assert.match(alertSrc, /<SosCompletionSheet/);
+  assert.match(mapSrc, /<SosCompletionSheet/);
 
   const cancelSrc = readFile('src/components/delivery/DeliveryCancelAction.tsx');
   assert.match(cancelSrc, /<SwipeableOverlaySheet/);

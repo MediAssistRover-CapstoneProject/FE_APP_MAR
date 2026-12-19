@@ -277,6 +277,20 @@ test('SOS handover uses the current cargo snapshot, separate step receipts and s
   assert.equal(sos.isSosRecoveredDelivery(job(), null), false);
 });
 
+test('held jobs remain accessible from failed return alerts only for their recipient', () => {
+  const failure = { status: 'OPEN', notificationType: 'DELIVERY_SOS_RETURN_FAILED',
+    recipients: [{ accountId: actor }], dataJson: { job_id: jobId } };
+  assert.deepEqual(sos.extractSosHandoverJobIdsFromAlerts([failure, failure], actor), [jobId]);
+  assert.deepEqual(sos.extractSosHandoverJobIdsFromAlerts([failure], other), []);
+  assert.deepEqual(sos.extractSosHandoverJobIdsFromAlerts([{ ...failure, status: 'CLOSED' }], actor), []);
+  for (const jobStatus of ['CANCELLED', 'FAILED', 'RECOVERY_REQUIRED']) {
+    const view = { jobId, jobStatus, status: 'RECOVERY_REQUIRED', currentStepCode: 'MOVE_SOS' };
+    assert.equal(sos.isActiveSosHandoverView(view), true);
+    assert.equal(sos.canConfirmSosOpen({ ...view, currentStepCode: 'AUTH_SOS', canConfirmOpen: true }, actor), false);
+    assert.equal(sos.isActiveSosHandoverView({ ...view, status: 'MANUALLY_RECOVERED' }), false);
+  }
+});
+
 test('active SOS handover filter excludes stale cancelled/reconciled alerts, detects pre-auth speech, and extracts recipient job IDs', () => {
   // Active running SOS handover views
   assert.equal(sos.isActiveSosHandoverView({ jobId, status: 'AWAITING_SOS_HANDOVER', jobStatus: 'RUNNING' }), true);
@@ -576,6 +590,9 @@ test('D2: cancelled or interrupted job fails closed for running steps, preventin
   // Job interrupted by SOS/emergency
   const interruptedJob = { ...runningJob, cancelRequestedAt: '2026-11-15T00:00:00Z' };
   assert.equal(h.selectedRunningStep(interruptedJob), undefined);
+  for (const stop of [{ stopRequestedAt: '2026-11-15T00:00:00Z' }, { stopStatus: 'PENDING' }, { stopStatus: 'RECOVERY_REQUIRED' }]) {
+    assert.equal(h.selectedRunningStep({ ...runningJob, ...stop }), undefined);
+  }
 
   // Cancellation message explains coordinator / physical safety requirement
   const cancelledSnapshot = { job: cancelledJob, delivery: { request: { serviceRequestId: requestId, requestType: 'DELIVERY' } } };

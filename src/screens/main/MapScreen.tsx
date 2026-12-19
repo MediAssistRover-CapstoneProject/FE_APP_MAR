@@ -96,6 +96,8 @@ import { useAuthStore } from '../../store/useAuthStore';
 import { useStaffProfileStore } from '../../store/useStaffProfileStore';
 import { useSosDutyStore } from '../../store/useSosDutyStore';
 import { useSosContextStore } from '../../store/useSosContextStore';
+import { JobClosePanel } from '../../components/delivery/JobClosePanel';
+import { describeJobClose, needsCloseStatus } from './deliveryCancellation';
 import { DeliverySosHandoverCard } from '../../components/delivery/DeliverySosHandoverCard';
 import { useDeliverySosAlerts } from './useDeliverySosAlerts';
 import { evaluateStaffSosDutyAccess } from './staffSosDuty';
@@ -1584,8 +1586,9 @@ export const MapScreen: React.FC = () => {
         onPress: async () => {
           setCancellingJobId(jobId);
           try {
-            await dispatchApi.cancelJob(jobId, 'Nhân viên y tế hủy từ Staff App');
-            Alert.alert('Thành công', 'Đã gửi yêu cầu hủy nhiệm vụ robot.');
+            const state = await dispatchApi.cancelJob(jobId, 'Nhân viên y tế hủy từ Staff App');
+            const info = describeJobClose(state);
+            Alert.alert(info.title, info.detail);
             await fetchJobs();
           } catch (err: any) {
             Alert.alert('Không thể hủy nhiệm vụ', userMessage(err, 'Vui lòng thử lại.'));
@@ -1893,6 +1896,7 @@ export const MapScreen: React.FC = () => {
               <DeliverySosHandoverCard
                 key={`${sosHandoverScope}:map:${hJobId}`}
                 jobId={hJobId}
+                robotNames={robotData?.robotId ? { [robotData.robotId]: robotData.robotCode || robotData.robotName } : undefined}
                 responderAccountId={currentUser?.accountId}
                 onRecovered={() => {
                   void refreshSosHandoverAlerts();
@@ -2337,7 +2341,7 @@ export const MapScreen: React.FC = () => {
                     sortedQueueJobs.map((job) => {
                       const canCancelJob =
                         ['QUEUED', 'ACCEPTED', 'RUNNING', 'SUSPENDING', 'SUSPENDED'].includes(job.status) &&
-                        !job.cancelRequestedAt;
+                        !needsCloseStatus(job);
                       const isCancelling = cancellingJobId === job.jobId;
                       const statusBadge = formatJobStatusVi(job.status, {
                         cancelRequestedAt: job.cancelRequestedAt,
@@ -2577,6 +2581,12 @@ export const MapScreen: React.FC = () => {
                   </View>
                 )}
               </View>
+
+              {showTimelineSheet && isFocused && appState === 'active' && selectedTimelineJob &&
+                currentUser?.accountId && needsCloseStatus(selectedTimelineJob) && (
+                <JobClosePanel key={selectedTimelineJob.jobId} jobId={selectedTimelineJob.jobId}
+                  accountId={currentUser.accountId} onClosed={() => { void fetchJobs(); }} />
+              )}
 
               {/* Route Card */}
               <View style={styles.routeCard}>

@@ -146,7 +146,7 @@ import {
   getMapSosCompletionUiState,
   getMediaViewerPolicyForMode,
   isBatteryAlert,
-  isDeliverySosArrival,
+  isDeliverySosHandoverAlert,
   isCameraViewOnlyEmergency,
   isNonVoluntaryEndReason,
   isSosButtonIncident,
@@ -1905,7 +1905,7 @@ export const AlertScreen: React.FC = () => {
   const handoverAlerts = React.useMemo(() => {
     const merged = new Map<string, AlertResponse>();
     for (const alert of [...sosAlerts, ...liveAlerts]) {
-      if (!isDeliverySosArrival(alert) || !alert.alertId) continue;
+      if (!isDeliverySosHandoverAlert(alert) || !alert.alertId) continue;
       if (alert.status !== 'OPEN' && alert.status !== 'ACKNOWLEDGED') continue;
       const jobId = (alert.dataJson?.job_id ?? alert.dataJson?.jobId) as unknown;
       if (typeof jobId !== 'string' || !jobId.trim()) continue;
@@ -2027,7 +2027,7 @@ export const AlertScreen: React.FC = () => {
         }
 
         const hasActiveEmergencyOpen = openAlerts.some(
-          (a) => !isDeliveryNotificationAlert(a) && !isDeliverySosArrival(a) && !isBatteryAlert(a)
+          (a) => !isDeliveryNotificationAlert(a) && !isDeliverySosHandoverAlert(a) && !isBatteryAlert(a)
         );
         const now = Date.now();
         if (hasActiveEmergencyOpen || showSOSCallRef.current || now - lastIdleMediaSessionPollAtRef.current >= 18_000) {
@@ -2723,7 +2723,7 @@ export const AlertScreen: React.FC = () => {
     const seenIncidentIds = new Set<string>();
     const result: AlertResponse[] = [];
     for (const a of liveAlerts) {
-      if (isDeliveryNotificationAlert(a) || isDeliverySosArrival(a)) continue;
+      if (isDeliveryNotificationAlert(a) || isDeliverySosHandoverAlert(a)) continue;
       if (a.incidentId && !isBatteryAlert(a)) {
         if (seenIncidentIds.has(a.incidentId)) continue;
         seenIncidentIds.add(a.incidentId);
@@ -3534,7 +3534,7 @@ export const AlertScreen: React.FC = () => {
               }}
             >
               <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '700' }}>
-                Mở thùng & nhận hàng
+                Xem chi tiết thu hồi
               </Text>
             </View>
           )}
@@ -3589,11 +3589,12 @@ export const AlertScreen: React.FC = () => {
       />
 
       {isFocused && appState === 'active' && openHandover && openHandover.scope === sosHandoverScope && (
-          <MobileBottomSheet visible title="Bàn giao hàng tại SOS" onClose={() => setOpenHandover(null)}>
+          <MobileBottomSheet visible title="Thu hồi hàng" onClose={() => setOpenHandover(null)}>
             {({ onScroll }) => <ScrollView onScroll={onScroll} contentContainerStyle={{ padding: 16 }}>
               <DeliverySosHandoverCard
                 key={openHandover.scope + openHandover.jobId}
                 jobId={openHandover.jobId}
+                robotNames={catalog?.robotNames}
                 responderAccountId={currentUser?.accountId}
                 onRecovered={() => { void refreshSosHandoverAlerts(); }}
               />
@@ -3621,6 +3622,7 @@ export const AlertScreen: React.FC = () => {
               {activeSosHandoverJobIds.map((hJobId) => (
                 <DeliverySosHandoverCard
                   key={`${sosHandoverScope}:feed:${hJobId}`}
+                  robotNames={catalog?.robotNames}
                   jobId={hJobId}
                   responderAccountId={currentUser?.accountId}
                   onRecovered={() => { void refreshSosHandoverAlerts(); }}
@@ -3669,6 +3671,7 @@ export const AlertScreen: React.FC = () => {
             {activeSosHandoverJobIds.map((hJobId) => (
               <DeliverySosHandoverCard
                 key={`${sosHandoverScope}:emg:${hJobId}`}
+                robotNames={catalog?.robotNames}
                 jobId={hJobId}
                 responderAccountId={currentUser?.accountId}
                 onRecovered={() => { void refreshSosHandoverAlerts(); }}

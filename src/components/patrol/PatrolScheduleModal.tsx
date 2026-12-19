@@ -1219,15 +1219,7 @@ export const PatrolScheduleModal: React.FC<PatrolScheduleModalProps> = ({
         const next = await patrolApi.resumePatrolJob(controlDialog.jobId, reason);
         setMonitoredDetail((prev) => pickNewerJobDetail(prev, next));
       } else {
-        const targetJob =
-          currentMonitoredDetail?.job?.jobId === controlDialog.jobId
-            ? currentMonitoredDetail.job
-            : patrolJobs.find((item) => item.jobId === controlDialog.jobId);
-        if (!isAdmin && targetJob?.serviceRequestId) {
-          await dispatchApi.cancelServiceRequest(targetJob.serviceRequestId, reason);
-        } else {
-          await patrolApi.cancelPatrolJob(controlDialog.jobId, reason);
-        }
+        await dispatchApi.cancelJob(controlDialog.jobId, reason);
         await fetchMonitoredJobDetail(controlDialog.jobId);
       }
       setControlDialog(null);

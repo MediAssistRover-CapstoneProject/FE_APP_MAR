@@ -5,7 +5,7 @@ import type { AlertResponse, IncidentResponse } from '../../api/types';
 import {
   classifyEmergencyAlertKind,
   isBatteryAlert,
-  isDeliverySosArrival,
+  isDeliverySosHandoverAlert,
   isTerminalIncidentStatus,
 } from './sosDecision';
 import { isDeliveryNotificationAlert } from './staffSosDuty';
@@ -105,7 +105,7 @@ export function collectSosAlertSignalCandidates(params: {
       const id = normalizeKeyPart(alert?.alertId);
       if (!id) continue;
       if (String(alert.status || '').trim().toUpperCase() !== 'OPEN') continue;
-      if (isDeliveryNotificationAlert(alert) || isDeliverySosArrival(alert)) continue;
+      if (isDeliveryNotificationAlert(alert) || isDeliverySosHandoverAlert(alert)) continue;
 
       const battery = isBatteryAlert(alert);
       const linkedInc = alert.incidentId
@@ -169,7 +169,7 @@ export function collectSosAlertSignalCandidates(params: {
     const id = normalizeKeyPart(alert?.alertId);
     if (!id) continue;
     if (String(alert.status || '').trim().toUpperCase() !== 'OPEN') continue;
-    if (!isDeliverySosArrival(alert)) continue;
+    if (!isDeliverySosHandoverAlert(alert)) continue;
     const key = `handover:${id}`;
     if (seenLocal.has(key)) continue;
     seenLocal.add(key);

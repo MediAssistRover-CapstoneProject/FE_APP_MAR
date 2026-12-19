@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { CheckCircle2, Clock, Lock, PackageCheck, RefreshCw, ShieldCheck } from 'lucide-react-native';
 import { deliveryApi, type DeliverySosHandover } from '../../api/modules/delivery.api';
+import { userMessage } from '../../api/userMessage';
+import { JobClosePanel } from './JobClosePanel';
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import type { JobResponse } from '../../api/types';
 import {
@@ -55,12 +57,17 @@ function formatMilestoneTime(iso?: string | null): string {
 export function DeliverySosHandoverCard({
   jobId,
   responderAccountId,
+  robotNames,
+  showCloseStatus = true,
   onRecovered,
 }: {
   jobId: string;
   responderAccountId?: string;
+  robotNames?: Record<string, string>;
+  showCloseStatus?: boolean;
   onRecovered?: () => void;
 }) {
+  const [holdingClosed, setHoldingClosed] = useState(false);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [error, setError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -111,7 +118,7 @@ export function DeliverySosHandoverCard({
       setNow(Date.now());
       setError('');
       const st = next.view.status;
-      activePollRef.current = isActiveSosHandoverView(next.view);
+      activePollRef.current = st !== 'RECOVERY_REQUIRED' && isActiveSosHandoverView(next.view);
       paused.current = ['RECOVERED_AT_SOS', 'MANUALLY_RECOVERED', 'CANCELLED'].includes(st);
       if ((st === 'RECOVERED_AT_SOS' || st === 'MANUALLY_RECOVERED') && !recoveredNotifiedRef.current) {
         recoveredNotifiedRef.current = true;
@@ -133,6 +140,7 @@ export function DeliverySosHandoverCard({
     acting.current = false;
     setBusy(false);
     setSnapshot(null);
+    setHoldingClosed(false);
     setError('');
     setActionError('');
     setAcceptedOpenStepId('');
@@ -161,6 +169,7 @@ export function DeliverySosHandoverCard({
   }, [refresh]);
 
   const view = snapshot?.view;
+  const robot = view?.robotId ? userMessage(robotNames?.[view.robotId] || robotNames?.[view.robotId.toLowerCase()], '') : '';
   useEffect(() => {
     if (!view?.currentStepExpiresAt) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -275,9 +284,10 @@ export function DeliverySosHandoverCard({
         </View>
         <View style={styles.flex}>
           <Text accessibilityRole="header" style={styles.title}>
-            {view ? handoverLabels[view.status] : 'Thu hồi hàng tại SOS'}
+            {holdingClosed ? 'Kết quả thu hồi' : view ? handoverLabels[view.status] : 'Thu hồi hàng'}
           </Text>
-          {!!view?.endpointName && <Text style={styles.endpoint}>Điểm thu hồi · {view.endpointName}</Text>}
+          {!!robot && <Text style={styles.endpoint}>Robot · {robot}</Text>}
+          {!!view?.endpointName && !holdingClosed && <Text style={styles.endpoint}>Điểm SOS · {userMessage(view.endpointName, 'Phòng trực')}</Text>}
         </View>
       </View>
 
@@ -319,6 +329,24 @@ export function DeliverySosHandoverCard({
             ? 'Đang chờ nhân viên phụ trách xác nhận bàn giao tại SOS.'
             : hints[stepCode] || 'Đang chờ bước bàn giao tiếp theo.'}
         </Text>
+      )}
+
+      {view?.status === 'RECOVERY_REQUIRED' && (
+        <>
+          {!holdingClosed && !view.arrivedAt && view.currentStepCode === 'MOVE_SOS' && (
+            <Text style={styles.text}>Robot chưa đến phòng SOS. Liên hệ điều phối viên để xác định vị trí thực tế.</Text>
+          )}
+          {showCloseStatus && responderAccountId && (
+            <JobClosePanel jobId={jobId} accountId={responderAccountId}
+              onClosed={() => {
+                setHoldingClosed(true);
+                paused.current = true;
+                generation.current++;
+                pollPending.current = false;
+                onRecoveredRef.current?.();
+              }} />
+          )}
+        </>
       )}
 
       {isRecovered && (

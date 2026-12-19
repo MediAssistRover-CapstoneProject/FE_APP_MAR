@@ -48,6 +48,7 @@ import { useDeliveryNotificationStore } from '../../store/useDeliveryNotificatio
 import { apiClient } from '../../api/client';
 import { userMessage } from '../../api/userMessage';
 import { StaffOnDutyPicker } from '../../components/staff/StaffOnDutyPicker';
+import { needsCloseStatus } from './deliveryCancellation';
 import { DeliveryCancelAction } from '../../components/delivery/DeliveryCancelAction';
 import { DeliveryListFilter, DeliveryOrderInfo, DeliveryOverview, DeliveryTrackingRow, QrArrivalNotice } from '../../components/delivery/DeliveryTrackingViews';
 import { robotApi } from '../../api/modules/robot.api';
@@ -1462,7 +1463,8 @@ export const MissionScreen: React.FC = () => {
   const myTurn = !assignedAccount || !user?.accountId || assignedAccount === user.accountId.toLowerCase();
   const qrContext = scanContext(activeJob, user?.accountId, snapshot?.delivery);
   const faceContext = isFaceJob ? faceAuthContext(activeJob, user?.accountId, snapshot?.delivery) : undefined;
-  const isFaceStageActive = !isSosHandover && isFaceJob && isCurrentStepFaceStage(activeJob, snapshot?.delivery);
+  const followingClose = !!activeJob && needsCloseStatus(activeJob);
+  const isFaceStageActive = !followingClose && !isSosHandover && isFaceJob && isCurrentStepFaceStage(activeJob, snapshot?.delivery);
   const faceRuntimeState = isFaceStageActive
     ? evaluateFaceAuthRuntimeState({
         job: activeJob,
@@ -2122,6 +2124,11 @@ export const MissionScreen: React.FC = () => {
     ? { x: 0, y: trackingScrollOffset.current }
     : undefined, [section]);
   const activeJobInfo = activeJob ? getJobDisplayInfo(activeJob, snapshot?.delivery) : null;
+  const closeAction = isFocused && appState === 'active' && activeJob ? (
+    <DeliveryCancelAction key={`${scope}:${activeJob.jobId}`} snapshot={{ job: activeJob, delivery: snapshot?.delivery }}
+      accountId={user?.accountId || ''} refresh={id => refreshSelectedJob(id, { forceDeliveryRefresh: true })}
+      unavailable={!!jobError || isSendingStepResponse} />
+  ) : null;
   const qrActor = !isSosHandover && qrContext
     ? qrContext.purpose === 'DELIVERY_RECEIVER' ? 'receiver' : 'sender'
     : undefined;
@@ -2452,12 +2459,13 @@ export const MissionScreen: React.FC = () => {
           {isSosDuty && isFocused && appState === 'active' && activeSosHandoverJobIds.length > 0 && (
             <View style={{ gap: 12, marginBottom: 14 }}>
               <Text style={styles.heading} accessibilityRole="header">
-                Thu hồi hàng giao nhận tại phòng SOS
+                Thu hồi hàng · Trực SOS
               </Text>
               {activeSosHandoverJobIds.map((hJobId) => (
                 <DeliverySosHandoverCard
                   key={`${scope}:sos:${hJobId}`}
                   jobId={hJobId}
+                  robotNames={robotNames}
                   responderAccountId={user?.accountId}
                   onRecovered={() => {
                     void refreshSosHandoverAlerts();
@@ -2979,13 +2987,15 @@ export const MissionScreen: React.FC = () => {
                 <DeliverySosHandoverCard
                   key={scope + activeJob.jobId}
                   jobId={activeJob.jobId}
+                  robotNames={robotNames}
                   responderAccountId={isSosDuty ? user?.accountId : undefined}
+                  showCloseStatus={!followingClose}
                   onRecovered={() => {
                     if (activeJob.jobId) void refreshSelectedJob(activeJob.jobId).catch(() => {});
                   }}
                 />
               )
-            ) : <>
+            ) : followingClose ? null : <>
             {qrActor && <QrArrivalNotice actor={qrActor} robot={activeJobInfo.robotName}
               location={qrActor === 'receiver' ? activeJobInfo.toText : activeJobInfo.fromText} />}
             {!!qrStepFeedback(currentStep) && <Text accessibilityRole="alert" style={styles.error}>{qrStepFeedback(currentStep)}</Text>}
@@ -3010,16 +3020,8 @@ export const MissionScreen: React.FC = () => {
                 <Text style={styles.stepProgressTitle} accessibilityRole="header">
                   {activeJob.status === 'SUCCEEDED'
                     ? 'Nhiệm vụ đã hoàn tất'
-                    : activeJob.status === 'RECOVERY_REQUIRED'
-                    ? 'Cần kiểm tra robot và thùng hàng'
-                    : activeJob.cancelRequestedAt
-                    ? 'Đang xử lý yêu cầu hủy'
                     : isActiveJobSosRecovered
                     ? 'Đã thu hồi hàng tại phòng SOS'
-                    : activeJob.status === 'FAILED'
-                    ? 'Nhiệm vụ gặp lỗi'
-                    : activeJob.status === 'CANCELLED'
-                    ? 'Nhiệm vụ đã hủy'
                     : activeJob.status === 'SUSPENDING'
                     ? 'Đang tạm dừng nhiệm vụ'
                     : activeJob.status === 'SUSPENDED'
@@ -3046,8 +3048,6 @@ export const MissionScreen: React.FC = () => {
                   ? 'Hàng đã được bàn giao tại điểm nhận.'
                   : isActiveJobSosRecovered
                   ? 'Người nhận chưa tiếp nhận nên hàng đã được nhân viên trực SOS thu hồi an toàn tại phòng SOS.'
-                  : activeJob.status === 'FAILED' || activeJob.status === 'CANCELLED'
-                  ? 'Đã kết thúc luồng bàn giao.'
                   : activeJob.status === 'SUSPENDING' || activeJob.status === 'SUSPENDED'
                   ? 'Hệ thống đang tạm giữ nhiệm vụ và sẽ tiếp tục khi robot sẵn sàng.'
                   : activeJob.status === 'QUEUED'
@@ -3251,6 +3251,7 @@ export const MissionScreen: React.FC = () => {
               </View>}
             </View>
             </>}
+            {followingClose && closeAction}
             {!qrActor && <DeliveryMilestones job={activeJob} method={activeJobMethod}
               robotName={activeJobInfo.robotName} destination={activeJobInfo.toText} />}
             <DeliveryOrderInfo key={activeJob.jobId} info={activeJobInfo} delivery={snapshot?.delivery}
@@ -3263,17 +3264,8 @@ export const MissionScreen: React.FC = () => {
                 }
               }}>
               {qrActor && <DeliveryMilestones job={activeJob} method={activeJobMethod} />}
-              {!activeJob.cancelRequestedAt && !['RECOVERY_REQUIRED', 'CANCELLED'].includes(activeJob.status) && (
-                <DeliveryCancelAction snapshot={{ job: activeJob, delivery: snapshot?.delivery }}
-                  accountId={user?.accountId || ''} refresh={refreshSelectedJob}
-                  unavailable={!!jobError || isSendingStepResponse} />
-              )}
             </DeliveryOrderInfo>
-            {(activeJob.cancelRequestedAt || ['RECOVERY_REQUIRED', 'CANCELLED'].includes(activeJob.status)) && (
-              <DeliveryCancelAction key={`${scope}:${activeJob.jobId}`} snapshot={{ job: activeJob, delivery: snapshot?.delivery }}
-                accountId={user?.accountId || ''} refresh={refreshSelectedJob}
-                unavailable={!!jobError || isSendingStepResponse} />
-            )}
+            {!followingClose && closeAction}
           </> : !jobError && (
             <View style={styles.emptyJobsBox}>
               <ActivityIndicator color={Colors.actionSurface} />

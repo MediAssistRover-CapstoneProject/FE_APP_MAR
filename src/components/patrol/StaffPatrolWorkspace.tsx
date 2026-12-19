@@ -1706,7 +1706,7 @@ export const StaffPatrolWorkspace: React.FC<StaffPatrolWorkspaceProps> = ({
       if (!mission.canCancel || cancellingMissionId || busyControlMissionId) return;
       Alert.alert(
         'Hủy nhiệm vụ tuần tra',
-        `Bạn có chắc muốn hủy "${mission.title}"? Robot sẽ dừng các chặng tuần tra còn lại ngay.`,
+        `Bạn có chắc muốn hủy "${mission.title}"? Hãy chờ robot xác nhận dừng sau khi gửi yêu cầu.`,
         [
           { text: 'Giữ lại', style: 'cancel' },
           {

@@ -13,7 +13,7 @@ export const handoverLabels: Record<DeliverySosHandover['status'], string> = {
   AWAITING_SOS_HANDOVER: 'Robot đã đến điểm SOS',
   RECOVERED_AT_SOS: 'Đã thu hồi tại SOS',
   MANUALLY_RECOVERED: 'Đã đối soát và thu hồi thủ công',
-  RECOVERY_REQUIRED: 'Cần quản trị viên kiểm tra robot và ngăn hàng',
+  RECOVERY_REQUIRED: 'Cần kiểm tra và thu hồi hàng',
   CANCELLED: 'Lượt thu hồi đã hủy',
 };
 
@@ -53,7 +53,11 @@ export function isSosRecoveredDelivery(
 }
 
 export function isActiveSosHandoverView(view?: DeliverySosHandover | null): boolean {
-  if (!view?.jobId || view.jobStatus !== 'RUNNING') return false;
+  if (!view?.jobId) return false;
+  if (view.status === 'RECOVERY_REQUIRED') {
+    return ['CANCELLED', 'FAILED', 'RECOVERY_REQUIRED'].includes(view.jobStatus);
+  }
+  if (view.jobStatus !== 'RUNNING') return false;
   return (
     view.status === 'AWAITING_SOS_HANDOVER' ||
     view.status === 'RETURNING_TO_SOS' ||
@@ -111,7 +115,7 @@ export function extractSosHandoverJobIdsFromAlerts(
   for (const alert of alerts || []) {
     if (!alert) continue;
     const typeUpper = String(alert.notificationType || '').trim().toUpperCase();
-    if (typeUpper !== 'DELIVERY_SOS_HANDOVER_ARRIVED') continue;
+    if (typeUpper !== 'DELIVERY_SOS_HANDOVER_ARRIVED' && typeUpper !== 'DELIVERY_SOS_RETURN_FAILED') continue;
     const statusUpper = String(alert.status || '').trim().toUpperCase();
     if (statusUpper !== 'OPEN' && statusUpper !== 'ACKNOWLEDGED') continue;
     const recipients = Array.isArray(alert.recipients) ? alert.recipients : [];

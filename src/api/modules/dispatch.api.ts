@@ -9,7 +9,8 @@ import {
   JobResponse,
   JobDetailResponse,
   JobQueryParams,
-  CancelJobRequest,
+  CargoRecoveryChecks,
+  JobCloseState,
   PageResponse,
 } from '../types';
 
@@ -19,6 +20,96 @@ import {
 function generateIdempotencyKey(): string {
   const s4 = () => Math.floor((1 + Math.random()) * 0x10000).toString(16).substring(1);
   return `${s4()}${s4()}-${s4()}-4${s4().substr(0, 3)}-${s4()}-${s4()}${s4()}${s4()}`;
+}
+
+export function canConfirmJobRecovery(state: JobCloseState): boolean {
+  return state.closed === false && state.nextAction === 'CONFIRM_CARGO_RECOVERY' &&
+    state.cargoStatus === 'WAITING_STAFF' && state.motionStatus === 'STOPPED' &&
+    state.mqttPending === false && state.stopStatus !== 'PENDING' &&
+    ['RECOVERY_REQUIRED', 'FAILED', 'CANCELLED'].includes(state.jobStatus);
+}
+
+function checkedCloseState(jobId: string, state: JobCloseState): JobCloseState {
+  if (!state || state.jobId !== jobId || typeof state.closed !== 'boolean' ||
+      typeof state.mqttPending !== 'boolean' ||
+      !['QUEUED', 'ACCEPTED', 'RUNNING', 'SUSPENDING', 'SUSPENDED', 'FAILED', 'CANCELLED', 'RECOVERY_REQUIRED', 'SUCCEEDED'].includes(state.jobStatus) ||
+      (state.stopStatus != null && !['NOT_REQUIRED', 'PENDING', 'CONFIRMED', 'RECOVERY_REQUIRED'].includes(state.stopStatus)) ||
+      !['STOPPED', 'STOPPING', 'UNKNOWN', 'NOT_REQUIRED'].includes(state.motionStatus) ||
+      !['CLEAR', 'LOADED', 'WAITING_STAFF', 'RECOVERED'].includes(state.cargoStatus) ||
+      !['NONE', 'WAIT_STOP', 'WAIT_PI', 'REVIEW_OPERATION', 'CONFIRM_CARGO_RECOVERY'].includes(state.nextAction) ||
+      (state.closed && (state.mqttPending || state.nextAction !== 'NONE' ||
+        !['FAILED', 'SUCCEEDED', 'CANCELLED'].includes(state.jobStatus) ||
+        state.stopStatus === 'PENDING' || state.stopStatus === 'RECOVERY_REQUIRED' ||
+        !['CLEAR', 'RECOVERED'].includes(state.cargoStatus)))) {
+    throw new Error('Chưa xác minh được trạng thái đóng nhiệm vụ. Vui lòng tải lại.');
+  }
+  return state;
+}
+
+async function getJobCloseStatus(jobId: string): Promise<JobCloseState> {
+  return checkedCloseState(jobId, await apiClient.get<JobCloseState>(ENDPOINTS.JOBS.CLOSE(jobId)));
+}
+
+// A lost HTTP response must not turn a retry into a second operation.
+// Keys are scoped to one login, job and intent. Never persist the operator's note.
+const pendingClose = new Map<string, { reason: string; key: string }>();
+const submittingClose = new Set<string>();
+
+async function sendJobClose(
+  jobId: string, rawReason: string, checks?: CargoRecoveryChecks, stillCurrent?: () => boolean,
+): Promise<JobCloseState> {
+  const reason = rawReason.trim();
+  if (!jobId || !reason || reason.length > 1000) throw new Error('Vui lòng nhập lý do từ 1 đến 1.000 ký tự.');
+  const recover = checks !== undefined;
+  if (recover && (checks?.cargoRemoved !== true || checks.compartmentClosed !== true ||
+      checks.compartmentLocked !== true)) {
+    throw new Error('Hãy kiểm tra hàng, nắp và khóa thùng trước khi xác nhận.');
+  }
+  const session = () => apiClient.getBaseUrl() + ':' + apiClient.getSessionGeneration();
+  const scope = session();
+  const checkSession = () => {
+    if (session() !== scope || (stillCurrent && !stillCurrent())) {
+      throw new Error('Tài khoản hoặc nhiệm vụ đã thay đổi. Vui lòng mở lại.');
+    }
+  };
+  const jobKey = scope + ':' + jobId;
+  const intent = jobKey + (recover ? ':recovery' : ':stop');
+  if (submittingClose.has(jobKey)) throw new Error('Đang xử lý yêu cầu trước đó.');
+  submittingClose.add(jobKey);
+  try {
+    checkSession();
+    const latest = await getJobCloseStatus(jobId);
+    checkSession();
+    if (latest.closed) {
+      pendingClose.delete(intent);
+      return latest;
+    }
+    if (recover) {
+      if (!canConfirmJobRecovery(latest)) {
+        throw new Error('Trạng thái đã thay đổi. Chưa thể xác nhận thu hồi hàng.');
+      }
+    } else if (!['QUEUED', 'ACCEPTED', 'RUNNING', 'SUSPENDING', 'SUSPENDED'].includes(latest.jobStatus) ||
+        latest.stopStatus === 'PENDING' || latest.nextAction === 'WAIT_STOP' ||
+        latest.nextAction === 'WAIT_PI' || latest.nextAction === 'CONFIRM_CARGO_RECOVERY') {
+      return latest;
+    }
+
+    const previous = pendingClose.get(intent);
+    const key = previous?.reason === reason ? previous.key : generateIdempotencyKey();
+    if (!previous && pendingClose.size >= 32) pendingClose.delete(pendingClose.keys().next().value!);
+    pendingClose.set(intent, { key, reason });
+    const result = await apiClient.post<JobCloseState>(
+      ENDPOINTS.JOBS.CLOSE(jobId),
+      recover ? { reason, cargoRecoveryConfirmed: true } : { reason },
+      { 'Idempotency-Key': key },
+    );
+    checkSession();
+    const state = checkedCloseState(jobId, result);
+    pendingClose.delete(intent);
+    return state;
+  } finally {
+    submittingClose.delete(jobKey);
+  }
 }
 
 export const dispatchApi = {
@@ -144,13 +235,15 @@ export const dispatchApi = {
     };
   },
 
-  /**
-   * 7. Hủy nhiệm vụ đang chạy hoặc trong hàng đợi
-   * Endpoint: POST /api/v1/jobs/{id}/cancel
-   */
-  async cancelJob(jobId: string, reason: string): Promise<JobResponse> {
-    const payload: CancelJobRequest = { reason };
-    return apiClient.post<JobResponse>(ENDPOINTS.JOBS.CANCEL(jobId), payload);
+  getJobCloseStatus,
+
+  cancelJob(jobId: string, reason: string, stillCurrent?: () => boolean): Promise<JobCloseState> {
+    return sendJobClose(jobId, reason, undefined, stillCurrent);
+  },
+
+  confirmCargoRecovery(jobId: string, reason: string, checks: CargoRecoveryChecks, stillCurrent: () => boolean) {
+    if (!checks) throw new Error('Thiếu xác nhận thu hồi hàng.');
+    return sendJobClose(jobId, reason, checks, stillCurrent);
   },
 
   /**

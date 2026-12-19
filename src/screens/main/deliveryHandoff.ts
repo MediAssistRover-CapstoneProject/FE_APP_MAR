@@ -196,7 +196,8 @@ export function getDeliveryStepLabel(
 }
 
 export function selectedRunningStep(job: JobResponse | null): JobStepResponse | undefined {
-  if (job?.status !== 'RUNNING' || !job.selectedJobStepId || job.cancelRequestedAt) return;
+  if (job?.status !== 'RUNNING' || !job.selectedJobStepId || job.cancelRequestedAt ||
+      job.stopRequestedAt || job.stopStatus === 'PENDING' || job.stopStatus === 'RECOVERY_REQUIRED') return;
   return allJobSteps(job).find(
     step =>
       step.jobStepId === job.selectedJobStepId &&

@@ -35,6 +35,20 @@ const fbFeed = loadTsModule('src/screens/main/facebookNotificationFeed.ts', {
   './deliveryNotificationOrganizer': organizer,
 });
 
+test('failed SOS return stays in delivery and never claims an arrival or opens an emergency call', () => {
+  const decision = loadTsModule('src/screens/main/sosDecision.ts');
+  const alert = { alertId: 'failed-return', status: 'OPEN', notificationType: 'DELIVERY_SOS_RETURN_FAILED',
+    dataJson: { job_id: 'job-8' } };
+  assert.equal(decision.classifyEmergencyAlertKind(alert), 'OTHER');
+  const feed = fbFeed.buildSosUnifiedFacebookFeed({ emergencyAlerts: [alert], handoverAlerts: [alert],
+    deliveryItems: [], incidents: [], readKeys: [], filter: 'delivery' });
+  assert.equal(feed.sosCount, 0);
+  assert.equal(feed.totalCount, 1);
+  assert.equal(feed.newEntries[0].handoverJobId, 'job-8');
+  assert.match(feed.newEntries[0].title, /chưa về tới/);
+  assert.equal(feed.newEntries[0].isActiveEmergency, false);
+});
+
 test('SOS cargo arrival opens its job from the delivery feed without triggering an emergency', () => {
   const alert = { alertId: 'arrival', status: 'OPEN', notificationType: 'DELIVERY_SOS_HANDOVER_ARRIVED',
     dataJson: { job_id: 'job-7' } };

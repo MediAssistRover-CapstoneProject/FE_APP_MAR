@@ -1,6 +1,6 @@
 import type { AlertResponse, IncidentResponse } from '../../api/types';
 import { userMessage } from '../../api/userMessage';
-import { isBatteryAlert, isDeliverySosArrival } from './sosDecision';
+import { isBatteryAlert, isDeliverySosHandoverAlert, DELIVERY_SOS_RETURN_FAILED } from './sosDecision';
 import { buildDayLabels, getCalendarDateParts } from './deliveryNotificationOrganizer';
 import type {
   DeliveryDayGroup,
@@ -339,14 +339,16 @@ export function buildSosUnifiedFacebookFeed(params: {
   let deliveryCount = 0;
 
   for (const alert of params.handoverAlerts || []) {
-    const jobId = alert.dataJson?.job_id;
-    if (!isDeliverySosArrival(alert) || !alert.alertId || typeof jobId !== 'string' || !jobId.trim()) continue;
+    const jobId = alert.dataJson?.job_id ?? alert.dataJson?.jobId;
+    const failed = alert.notificationType?.trim().toUpperCase() === DELIVERY_SOS_RETURN_FAILED;
+    if (!isDeliverySosHandoverAlert(alert) || !alert.alertId || typeof jobId !== 'string' || !jobId.trim()) continue;
     const id = buildDeliveryReadKey(alert.alertId);
     deliveryCount += 1;
     allEntries.push({
       id, kind: 'DELIVERY', alertId: alert.alertId, handoverJobId: jobId,
       isUnread: alert.status === 'OPEN' && !readSet.has(id), isActiveEmergency: false,
-      title: 'Robot đã đến điểm SOS', subtitle: 'Mở đơn để tiếp nhận hàng tại phòng SOS.',
+      title: failed ? 'Robot chưa về tới phòng SOS' : 'Robot đã đến điểm SOS',
+      subtitle: failed ? 'Kiểm tra trạng thái robot trước khi thu hồi hàng.' : 'Mở đơn để tiếp nhận hàng tại phòng SOS.',
       statusLabel: 'Thu hồi hàng',
       relativeTime: formatFacebookRelativeTime(alert.createdAt, nowMs, params.tzOffsetMinutes),
       timestampMs: parseTimestampMs(alert.createdAt),

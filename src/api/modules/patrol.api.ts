@@ -184,14 +184,4 @@ export const patrolApi = {
     return apiClient.post<JobDetailResponse>(ENDPOINTS.JOBS.RESUME(jobId), payload);
   },
 
-  /**
-   * 10. Kết thúc hẳn lượt tuần tra
-   * Endpoint: POST /api/v1/jobs/{jobId}/cancel
-   */
-  async cancelPatrolJob(jobId: string, reason: string): Promise<JobResponse> {
-    const payload: CancelJobRequest = {
-      reason: reason.trim() || 'Kết thúc lượt tuần tra từ ứng dụng di động',
-    };
-    return apiClient.post<JobResponse>(ENDPOINTS.JOBS.CANCEL(jobId), payload);
-  },
 };

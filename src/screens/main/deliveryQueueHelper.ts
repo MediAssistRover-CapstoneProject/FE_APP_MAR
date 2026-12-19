@@ -128,10 +128,10 @@ export function formatJobStatusVi(
 ): JobStatusBadgeInfo {
   const normalized = String(status || '').trim().toUpperCase();
   const handoverUpper = String(options?.handoverStatus || '').trim().toUpperCase();
-  if (handoverUpper === 'RECOVERED_AT_SOS') {
+  if (handoverUpper === 'RECOVERED_AT_SOS' || handoverUpper === 'MANUALLY_RECOVERED') {
     return {
-      label: 'Đã thu hồi tại SOS',
-      shortLabel: 'Thu hồi SOS',
+      label: handoverUpper === 'RECOVERED_AT_SOS' ? 'Đã thu hồi tại SOS' : 'Đã thu hồi hàng',
+      shortLabel: handoverUpper === 'RECOVERED_AT_SOS' ? 'Thu hồi SOS' : 'Đã thu hồi',
       color: '#0F766E',
       bg: '#CCFBF1',
       borderColor: '#99F6E4',

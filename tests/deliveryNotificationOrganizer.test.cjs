@@ -378,6 +378,25 @@ test('4. Xử lý các đơn/lệnh bị treo hoặc lỗi do test: CANCELLED, F
   });
 
   assert.equal(organized.items.length, 8);
+
+  const changed = (status, extra, handoverStatus) => {
+    const updatedJob = { jobId: jDraft, serviceRequestId: rDraft, status, ...extra };
+    const result = organizer.organizeNormalStaffDeliveryFeed({
+      feed, jobsById: { ...jobsById, [jDraft]: updatedJob },
+      deliveriesByRequestId: { [rDraft]: { ...deliveriesByRequestId[rDraft], handoverStatus } },
+      nowMs: NOW_MS, tzOffsetMinutes: TZ_VN,
+    });
+    return result.items.find(i => i.jobId === jDraft);
+  };
+  const stopping = changed('CANCELLED', { stopStatus: 'PENDING' });
+  assert.equal(stopping.badgeLabel, 'Chờ robot dừng');
+  assert.equal(stopping.canReceive, false);
+  assert.equal(changed('FAILED', { stopStatus: 'RECOVERY_REQUIRED' }).badgeLabel, 'Cần kiểm tra robot');
+  assert.equal(changed('CANCELLED', { stopStatus: 'CONFIRMED' }, 'MANUALLY_RECOVERED').badgeLabel, 'Đã thu hồi hàng');
+  const failedReturn = changed('FAILED', { selectedJobStepId: 'move', steps: [
+    { jobStepId: 'move', stepCodeSnapshot: 'MOVE_SOS', status: 'FAILED' },
+  ] });
+  assert.doesNotMatch(failedReturn.lockReason, /đang.*về phòng SOS/i);
   for (const item of organized.items) {
     assert.equal(item.isLocked, true, `Expected ${item.alertId} to be locked`);
     assert.equal(item.canReceive, false);

@@ -8,7 +8,7 @@ import {
   extractSosHandoverJobIdsFromAlerts,
   isActiveSosHandoverView,
 } from './deliverySosHandover';
-import { DELIVERY_SOS_ARRIVAL, isDeliverySosArrival } from './sosDecision';
+import { DELIVERY_SOS_ARRIVAL, DELIVERY_SOS_RETURN_FAILED, isDeliverySosHandoverAlert } from './sosDecision';
 
 const empty: AlertResponse[] = [];
 const emptyJobIds: string[] = [];
@@ -59,10 +59,16 @@ export function useDeliverySosAlerts(
       if (inFlight) { dirty = true; return; }
       inFlight = true;
       try {
-        // BE giữ DELIVERY_SOS_HANDOVER_ARRIVED ở OPEN hoặc ACKNOWLEDGED cho đến khi VERIFY_SOS chuyển CLOSED.
-        const rows = await alertApi.getAllAlerts({ type: DELIVERY_SOS_ARRIVAL }, current);
+        // A failed return may require recovery at the robot, before it reaches SOS.
+        const alerts = await Promise.allSettled(
+          [DELIVERY_SOS_ARRIVAL, DELIVERY_SOS_RETURN_FAILED].map(type =>
+            alertApi.getAllAlerts({ type }, current))
+        );
+        if (!current()) return;
+        const rows = alerts.flatMap(result => result.status === 'fulfilled' ? result.value : []);
+        if (alerts[0].status === 'rejected' && alerts[1].status === 'rejected') throw alerts[0].reason;
         const filteredRows = rows.filter(
-          a => isDeliverySosArrival(a) && (a.status === 'OPEN' || a.status === 'ACKNOWLEDGED')
+          a => isDeliverySosHandoverAlert(a) && (a.status === 'OPEN' || a.status === 'ACKNOWLEDGED')
         );
 
         let activeJobIds: string[] = [];
@@ -75,7 +81,7 @@ export function useDeliverySosAlerts(
             activeJobIds = candidates.filter((jobId, idx) => {
               const check = checks[idx];
               if (check.status === 'fulfilled') {
-                return isActiveSosHandoverView(check.value);
+                return check.value.jobId === jobId && isActiveSosHandoverView(check.value);
               }
               const errStatus = (check.reason as { status?: number } | null)?.status || 0;
               return ![403, 404, 422].includes(errStatus);

@@ -3,6 +3,7 @@ import {
   EndpointGroupResponse,
   EndpointResponse,
   JobDetailResponse,
+  JobCloseState,
   JobResponse,
   JobStatus,
   MapResponse,
@@ -230,7 +231,7 @@ export interface StaffPatrolDispatchApi {
   submitServiceRequest: (serviceRequestId: string) => Promise<ServiceRequestResponse>;
   getServiceRequest: (serviceRequestId: string) => Promise<ServiceRequestResponse>;
   cancelServiceRequest: (serviceRequestId: string, reason?: string) => Promise<ServiceRequestResponse>;
-  cancelJob: (jobId: string, reason: string) => Promise<JobResponse>;
+  cancelJob: (jobId: string, reason: string) => Promise<JobCloseState>;
   suspendJob?: (jobId: string, reason: string) => Promise<JobDetailResponse>;
   resumeJob?: (jobId: string, reason: string) => Promise<JobDetailResponse>;
   getJobs?: (params?: { requestId?: string; page?: number; size?: number }) => Promise<PageResponse<JobResponse>>;

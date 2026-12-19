@@ -19,7 +19,7 @@ import {
 } from './deliveryNotifications';
 import {
   classifyEmergencyAlertKind,
-  isDeliverySosArrival,
+  isDeliverySosHandoverAlert,
   isTerminalIncidentStatus,
 } from './sosDecision';
 
@@ -266,7 +266,7 @@ export function canStaffSosRequestChargerReturn(
  * Lọc thông báo dành riêng cho luồng giao nhận hàng (không bao giờ trộn SOS/té ngã).
  */
 export function isDeliveryNotificationAlert(alert?: AlertResponse | null): boolean {
-  if (!alert || isDeliverySosArrival(alert)) return false;
+  if (!alert || isDeliverySosHandoverAlert(alert)) return false;
   if (alert.incidentId) return false;
   const emergencyKind = classifyEmergencyAlertKind(alert);
   if (emergencyKind !== 'OTHER') return false;

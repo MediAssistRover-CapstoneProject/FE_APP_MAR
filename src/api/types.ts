@@ -970,6 +970,23 @@ export interface JobResponse {
   steps?: JobStepResponse[];
 }
 
+export interface JobCloseState {
+  jobId: string;
+  jobStatus: JobStatus;
+  stopStatus?: 'NOT_REQUIRED' | 'PENDING' | 'CONFIRMED' | 'RECOVERY_REQUIRED' | null;
+  motionStatus: 'STOPPED' | 'STOPPING' | 'UNKNOWN' | 'NOT_REQUIRED';
+  cargoStatus: 'LOADED' | 'WAITING_STAFF' | 'RECOVERED' | 'CLEAR';
+  nextAction: 'WAIT_STOP' | 'CONFIRM_CARGO_RECOVERY' | 'WAIT_PI' | 'REVIEW_OPERATION' | 'NONE';
+  closed: boolean;
+  mqttPending: boolean;
+}
+
+export interface CargoRecoveryChecks {
+  cargoRemoved: boolean;
+  compartmentClosed: boolean;
+  compartmentLocked: boolean;
+}
+
 export interface CancelJobRequest {
   reason: string;
 }

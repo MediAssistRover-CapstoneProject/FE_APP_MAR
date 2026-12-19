@@ -35,6 +35,11 @@ export class ApiClient {
   private refreshPromise: Promise<boolean> | null = null;
   private sessionListener: ((accessToken: string | null, refreshToken: string | null) => void) | null = null;
 
+  // Lets multi-request actions detect a login change without reading credentials.
+  public getSessionGeneration(): number {
+    return this.sessionGeneration;
+  }
+
   public getBaseUrl(): string {
     return this.customBaseUrl || API_CONFIG.BASE_URL;
   }

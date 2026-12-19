@@ -733,7 +733,21 @@ export function organizeNormalStaffDeliveryFeed(params: {
     let lockedActionLabel: string | null = null;
     let isStaleToday = false;
 
-    if (isCancelled) {
+    const manuallyRecovered = String(delivery?.handoverStatus || '').trim().toUpperCase() === 'MANUALLY_RECOVERED';
+    const stopPending = stopStatusUpper === 'PENDING' ||
+      (!!(job?.cancelRequestedAt || job?.stopRequestedAt) &&
+        ['RUNNING', 'QUEUED', 'ACCEPTED', 'SUSPENDING', 'SUSPENDED'].includes(jobStatusUpper));
+    if (stopPending || stopStatusUpper === 'RECOVERY_REQUIRED' || manuallyRecovered) {
+      lifecycleState = isCancelled ? 'CANCELLED_LOCKED' : 'FAILED_STUCK_LOCKED';
+      isLocked = true;
+      badgeTone = 'slate';
+      badgeLabel = stopPending ? 'Chờ robot dừng' : manuallyRecovered ? 'Đã thu hồi hàng' : 'Cần kiểm tra robot';
+      lockedActionLabel = badgeLabel;
+      lockReason = stopPending ? 'Đã yêu cầu dừng. Chờ robot xác nhận trước khi thao tác với thùng hàng.'
+        : manuallyRecovered ? 'Nhân viên đã xác nhận lấy hàng và kiểm tra khóa thùng.'
+        : 'Mở chi tiết nhiệm vụ để kiểm tra trạng thái dừng và hướng dẫn thu hồi hàng.';
+      message = lockReason;
+    } else if (isCancelled) {
       lifecycleState = 'CANCELLED_LOCKED';
       isLocked = true;
       canReceive = false;
@@ -763,10 +777,11 @@ export function organizeNormalStaffDeliveryFeed(params: {
             String(s?.status || '').trim().toUpperCase() === 'SUCCEEDED'
         );
       const isReturningToSos =
-        !isRecoveredAtSos &&
+        jobStatusUpper === 'RUNNING' && !isRecoveredAtSos &&
         jobSteps.some(
           (s) =>
             Boolean(s?.stepCodeSnapshot?.endsWith('_SOS')) &&
+            !['FAILED', 'CANCELLED', 'INTERRUPTED'].includes(String(s?.status).toUpperCase()) &&
             (s.jobStepId === job?.selectedJobStepId || Boolean(s.selectedAt) || Boolean(s.startedAt))
         );
       if (isManuallyLocked) {

@@ -5,9 +5,10 @@ import { apiClient } from '../../api/client';
 import { userMessage } from '../../api/userMessage';
 import { useAuthStore } from '../../store/useAuthStore';
 import {
-  canCancelDelivery, cancellationMessage, cancellationReason, ownsDelivery,
+  canCancelDelivery, cancellationReason, needsCloseStatus,
   requestDeliveryCancellation, type CancellationSnapshot,
 } from '../../screens/main/deliveryCancellation';
+import { JobClosePanel } from './JobClosePanel';
 import { SwipeableOverlaySheet } from '../common/SwipeableOverlaySheet';
 
 export function DeliveryCancelAction({ snapshot, accountId, refresh, unavailable = false }: {
@@ -20,64 +21,51 @@ export function DeliveryCancelAction({ snapshot, accountId, refresh, unavailable
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [receipt, setReceipt] = useState('');
+  const [tracking, setTracking] = useState(false);
   const mounted = useRef(false);
   const inFlight = useRef(false);
   const baseUrl = apiClient.getBaseUrl();
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const current = () => mounted.current && apiClient.getBaseUrl() === baseUrl &&
     useAuthStore.getState().user?.accountId?.toLowerCase() === accountId.toLowerCase();
-  const owner = ownsDelivery(snapshot, accountId);
   const allowed = canCancelDelivery(snapshot, accountId);
   const isQueued = snapshot.job.status === 'QUEUED';
-  const stateMessage = snapshot.job.cancelRequestedAt ||
-    ['CANCELLED', 'RECOVERY_REQUIRED'].includes(snapshot.job.status) ||
-    (receipt && ['SUCCEEDED', 'FAILED'].includes(snapshot.job.status)) ? cancellationMessage(snapshot) : receipt;
+  const followClose = tracking || needsCloseStatus(snapshot.job);
 
   async function confirm() {
     if (inFlight.current || !current()) return;
     try { cancellationReason(reason); } catch (e) { setError((e as Error).message); return; }
     inFlight.current = true; setBusy(true); setError('');
-    let sent = false;
     try {
-      const job = await requestDeliveryCancellation({
+      await requestDeliveryCancellation({
         jobId: snapshot.job.jobId, accountId, reason, stillCurrent: current,
         loadLatest: refresh, cancelJob: dispatchApi.cancelJob,
       });
-      sent = true;
       if (!current()) return;
-      setReceipt(cancellationMessage({ ...snapshot, job }));
+      setTracking(true);
       setOpen(false);
     } catch (e) {
-      if (current()) {
-        setError(
-          userMessage(e, 'Chưa xác nhận được kết quả. Hãy làm mới trạng thái trước khi thử lại.')
-        );
-      }
+      if (current()) setError(userMessage(e, 'Chưa xác nhận được kết quả. Vui lòng tải lại nhiệm vụ.'));
     } finally {
       if (current()) {
-        try {
-          const latest = await refresh(snapshot.job.jobId);
-          if (current() && (latest.job.cancelRequestedAt || latest.job.status === 'CANCELLED')) {
-            setReceipt(cancellationMessage(latest)); setOpen(false); setError('');
-          }
-        } catch {
-          if (current() && sent) setReceipt('Đã gửi yêu cầu hủy nhưng chưa đọc lại được trạng thái. Bấm Làm mới; chưa xác nhận robot đã dừng.');
-        }
+        await refresh(snapshot.job.jobId).catch(() => undefined);
+        if (current()) setBusy(false);
       }
       inFlight.current = false;
-      if (current()) setBusy(false);
     }
   }
 
-  if (!owner) return null;
+  if (followClose) {
+    return <JobClosePanel jobId={snapshot.job.jobId} accountId={accountId}
+      onClosed={() => { void refresh(snapshot.job.jobId).catch(() => undefined); }} />;
+  }
+  if (!allowed) return null;
   return <View style={styles.section}>
-    {!!stateMessage && <Text accessibilityRole="alert" style={styles.note}>{stateMessage}</Text>}
-    {allowed && <TouchableOpacity accessibilityRole="button" accessibilityLabel="Hủy nhiệm vụ giao hàng"
-      disabled={busy || unavailable || !!receipt} style={[styles.outline, (busy || unavailable || !!receipt) && styles.disabled]}
+    <TouchableOpacity accessibilityRole="button" accessibilityLabel="Hủy nhiệm vụ giao hàng"
+      disabled={busy || unavailable} style={[styles.outline, (busy || unavailable) && styles.disabled]}
       onPress={() => { setReason(''); setError(''); setOpen(true); }}>
       <Text style={styles.danger}>Hủy nhiệm vụ giao hàng</Text>
-    </TouchableOpacity>}
+    </TouchableOpacity>
     <SwipeableOverlaySheet
       visible={open}
       onClose={() => { if (!busy) setOpen(false); }}
@@ -95,8 +83,8 @@ export function DeliveryCancelAction({ snapshot, accountId, refresh, unavailable
           <View style={isQueued ? styles.queueNoteBox : styles.warnNoteBox}>
             <Text style={styles.note}>
               {isQueued
-                ? 'Đơn đang chờ trong hàng đợi — robot chưa xuất phát nên có thể hủy an toàn ngay.'
-                : 'Gửi yêu cầu dừng nhiệm vụ tới BE. Việc hủy không tự mở thùng hoặc thu hồi hàng. Nếu đã đặt hàng vào robot, cần phối hợp người điều phối kiểm tra hàng.'}
+                ? 'Đơn đang xếp hàng. Sau khi gửi, hãy chờ hệ thống xác nhận hủy.'
+                : 'Yêu cầu hủy không tự mở thùng. Nếu còn hàng, hãy chờ robot dừng rồi kiểm tra và xác nhận thu hồi riêng.'}
             </Text>
           </View>
           <TextInput accessibilityLabel="Lý do hủy nhiệm vụ" placeholder="Nhập lý do hủy" value={reason} onChangeText={setReason}

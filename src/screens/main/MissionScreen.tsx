@@ -52,7 +52,10 @@ import { DeliveryListFilter, DeliveryOrderInfo, DeliveryOverview, DeliveryTracki
 import { robotApi } from '../../api/modules/robot.api';
 import { DeliveryMilestones } from '../../components/delivery/DeliveryMilestones';
 import { DeliverySosHandoverCard } from '../../components/delivery/DeliverySosHandoverCard';
-import { hasSosHandover } from './deliverySosHandover';
+import {
+  hasSosHandover,
+  isSosRecoveredDelivery,
+} from './deliverySosHandover';
 
 import {
   Search,
@@ -995,9 +998,11 @@ export const MissionScreen: React.FC = () => {
 
       // 3. Trạng thái & độ ưu tiên bằng tiếng Việt từ helper đồng bộ BE
       const queuePosition = organizedFeed.queuePositions[job.jobId];
+      const recoveredAtSos = isSosRecoveredDelivery(job, d);
       const statusBadge = formatJobStatusVi(job.status, {
         cancelRequestedAt: job.cancelRequestedAt,
         queuePosition,
+        handoverStatus: recoveredAtSos ? 'RECOVERED_AT_SOS' : d?.handoverStatus,
       });
       const priorityBadge = formatPriorityVi(job.priority);
 
@@ -1416,6 +1421,7 @@ export const MissionScreen: React.FC = () => {
   const currentStep = activeJob?.steps?.find(step => step.jobStepId === activeJob.selectedJobStepId);
   const currentStepCode = currentStep?.stepCodeSnapshot;
   const isSosHandover = hasSosHandover(activeJob);
+  const isActiveJobSosRecovered = isSosRecoveredDelivery(activeJob, snapshot?.delivery);
   const runningStep = selectedRunningStep(activeJob);
   const phase = deliveryPhase(runningStep);
   const assignedAccount = expectedDeliveryAccount(activeJob, phase, snapshot?.delivery);
@@ -2861,7 +2867,16 @@ export const MissionScreen: React.FC = () => {
           {activeJob && activeJobInfo ? <>
             <DeliveryOverview info={activeJobInfo} code={activeJob.jobCode} qrActor={qrActor} />
             {isSosHandover ? (
-              isFocused && appState === 'active' && <DeliverySosHandoverCard key={scope + activeJob.jobId} jobId={activeJob.jobId} />
+              isFocused && appState === 'active' && (
+                <DeliverySosHandoverCard
+                  key={scope + activeJob.jobId}
+                  jobId={activeJob.jobId}
+                  responderAccountId={user?.accountId}
+                  onRecovered={() => {
+                    if (activeJob.jobId) void refreshSelectedJob(activeJob.jobId).catch(() => {});
+                  }}
+                />
+              )
             ) : <>
             {qrActor && <QrArrivalNotice actor={qrActor} robot={activeJobInfo.robotName}
               location={qrActor === 'receiver' ? activeJobInfo.toText : activeJobInfo.fromText} />}
@@ -2891,6 +2906,8 @@ export const MissionScreen: React.FC = () => {
                     ? 'Cần kiểm tra robot và thùng hàng'
                     : activeJob.cancelRequestedAt
                     ? 'Đang xử lý yêu cầu hủy'
+                    : isActiveJobSosRecovered
+                    ? 'Đã thu hồi hàng tại phòng SOS'
                     : activeJob.status === 'FAILED'
                     ? 'Nhiệm vụ gặp lỗi'
                     : activeJob.status === 'CANCELLED'
@@ -2919,6 +2936,8 @@ export const MissionScreen: React.FC = () => {
               <Text style={styles.stepProgressDesc}>
                 {activeJob.status === 'SUCCEEDED'
                   ? 'Hàng đã được bàn giao tại điểm nhận.'
+                  : isActiveJobSosRecovered
+                  ? 'Người nhận chưa tiếp nhận nên hàng đã được nhân viên trực SOS thu hồi an toàn tại phòng SOS.'
                   : activeJob.status === 'FAILED' || activeJob.status === 'CANCELLED'
                   ? 'Đã kết thúc luồng bàn giao.'
                   : activeJob.status === 'SUSPENDING' || activeJob.status === 'SUSPENDED'
@@ -3284,10 +3303,10 @@ export const MissionScreen: React.FC = () => {
               <View style={styles.authGuideDetailBox}>
                 <Text style={styles.authGuideDetailText}>
                   {authMode === 'no_auth'
-                    ? 'Khi robot đến nơi, mở nhiệm vụ và hiển thị mã QR để robot quét. Sau đó làm theo hướng dẫn trên màn hình.'
+                    ? '• Người gửi quét mã QR trong 120 giây.\n• Người nhận thường quét mã QR trong 30 giây.\n• Nếu quá 30 giây chưa xác thực, robot giữ khóa ngăn và tự mang hàng về phòng SOS.'
                     : authMode === 'qr'
-                    ? '• Hộc chứa hàng được robot khóa chặt bằng chốt Servo điện tử.\n• Khi robot đến nơi, Staff App sẽ hiển thị mã QR trên màn hình.\n• Đưa mã QR trước camera robot để mở khóa Servo và lấy hàng.'
-                    : '• Người giao tại Điểm A luôn hiển thị mã QR trên điện thoại để Robot quét mở ngăn (không cần avatar READY).\n• Chỉ người nhận tại Điểm B phải có ảnh đại diện được Admin duyệt (READY) và đứng trước Camera Robot để xác thực khuôn mặt mở khóa Servo.'}
+                    ? '• Hộc chứa hàng được robot khóa chặt bằng chốt Servo điện tử.\n• Người gửi quét mã QR trong 120 giây; người nhận thường quét mã QR trong 30 giây.\n• Nếu quá 30 giây chưa xác thực, robot giữ khóa ngăn và tự mang hàng về phòng SOS.'
+                    : '• Người gửi tại Điểm A luôn quét mã QR trong 120 giây (không cần avatar READY).\n• Người nhận quan trọng tại Điểm B có 30 giây xác thực khuôn mặt qua Camera Robot.\n• Nếu quá 30 giây chưa xác thực, robot giữ khóa ngăn và tự mang hàng về phòng SOS.'}
                 </Text>
               </View>
             )}

@@ -1884,10 +1884,11 @@ export const AlertScreen: React.FC = () => {
   const alertPollingPlan = getAlertPollingPlan({ isFocused, appState });
   const zoneShift = signedIn ? activeRestrictedAlertShift(currentUser, staffMe, rooms) : undefined;
   const intrusionScope = zoneShift ? deliveryScopeKey + ':' + zoneShift.shiftId : '';
-  const { alerts: sosAlerts, loaded: sosAlertsLoaded } = useDeliverySosAlerts(intrusionScope, appState === 'active', currentServerUrl, token);
-  const handoverAlerts = React.useMemo(() => sosAlerts.filter(alert =>
-    !!alert.dataJson?.job_id && alertRecipientsIncludesAccount(alert, currentUser?.accountId)
-  ), [sosAlerts, currentUser?.accountId]);
+  const { alerts: sosAlerts, loaded: sosAlertsLoaded, refresh: refreshSosHandoverAlerts } = useDeliverySosAlerts(intrusionScope, appState === 'active', currentServerUrl, token);
+  const handoverAlerts = React.useMemo(() => sosAlerts.filter(alert => {
+    const jobId = (alert.dataJson?.job_id ?? alert.dataJson?.jobId) as unknown;
+    return typeof jobId === 'string' && jobId.trim().length > 0 && alertRecipientsIncludesAccount(alert, currentUser?.accountId);
+  }), [sosAlerts, currentUser?.accountId]);
   const shiftEndsAt = zoneShift?.endsAt;
   useEffect(() => {
     if (!shiftEndsAt) return;
@@ -3598,6 +3599,7 @@ export const AlertScreen: React.FC = () => {
     } else {
       void fetchAlerts(userAccountIdRef.current);
     }
+    if (intrusionScope) void refreshSosHandoverAlerts();
     void fetchIncidents(userAccountIdRef.current);
   };
 
@@ -3637,7 +3639,12 @@ export const AlertScreen: React.FC = () => {
       {isFocused && appState === 'active' && openHandover && openHandover.scope === intrusionScope && (
           <MobileBottomSheet visible title="Bàn giao hàng tại SOS" onClose={() => setOpenHandover(null)}>
             {({ onScroll }) => <ScrollView onScroll={onScroll} contentContainerStyle={{ padding: 16 }}>
-              <DeliverySosHandoverCard key={openHandover.scope + openHandover.jobId} jobId={openHandover.jobId} responderAccountId={currentUser?.accountId} />
+              <DeliverySosHandoverCard
+                key={openHandover.scope + openHandover.jobId}
+                jobId={openHandover.jobId}
+                responderAccountId={currentUser?.accountId}
+                onRecovered={() => { void refreshSosHandoverAlerts(); }}
+              />
             </ScrollView>}
           </MobileBottomSheet>
       )}
@@ -3693,6 +3700,41 @@ export const AlertScreen: React.FC = () => {
           refreshControl={<RefreshControl refreshing={isLoadingAlerts} onRefresh={refreshSosInbox}
             tintColor={Colors.primary} colors={[Colors.primary]} />}
         >
+        {handoverAlerts.length > 0 && intrusionScope && handoverAlerts.map((alert) => {
+          const handoverJobId = String(alert.dataJson?.job_id ?? alert.dataJson?.jobId ?? '').trim();
+          if (!handoverJobId) return null;
+          return (
+            <TouchableOpacity
+              key={`sos-handover-banner-${alert.alertId}`}
+              accessibilityRole="button"
+              activeOpacity={0.85}
+              onPress={() => setOpenHandover({ scope: intrusionScope, jobId: handoverJobId })}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 12,
+                padding: 14,
+                marginBottom: 12,
+                borderRadius: 14,
+                backgroundColor: '#CCFBF1',
+                borderWidth: 1,
+                borderColor: '#5EEAD4',
+              }}
+            >
+              <View style={{ width: 40, height: 40, borderRadius: 12, backgroundColor: '#99F6E4', alignItems: 'center', justifyContent: 'center' }}>
+                <PackageCheck size={22} color="#0F766E" />
+              </View>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={{ fontSize: 15, fontWeight: '700', color: '#115E59' }}>
+                  Robot đã mang hàng thu hồi về phòng SOS
+                </Text>
+                <Text style={{ fontSize: 13, color: '#0F766E', marginTop: 2 }}>
+                  Bấm để xác nhận mở thùng nhận hàng
+                </Text>
+              </View>
+            </TouchableOpacity>
+          );
+        })}
         {emergencyCards.length > 0 ? (
           emergencyCards.map(({ alertItem, batteryAlert, linkedIncident, alertKind, summaryStatus, isCritical }) => {
             const isFall = alertKind === 'AUTO_FALL';

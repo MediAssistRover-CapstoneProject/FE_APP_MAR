@@ -542,6 +542,7 @@ export interface DeliveryResponse {
   deliveryPayloadConfirmedAt?: string;
   deliveryNote?: string;
   authenticationMethod?: DeliveryAuthenticationMethod;
+  handoverStatus?: 'RECOVERED_AT_SOS' | 'MANUALLY_RECOVERED' | string | null;
   items?: DeliveryItemResponse[];
 }
 

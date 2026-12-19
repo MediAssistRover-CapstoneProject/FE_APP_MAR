@@ -51,18 +51,53 @@ test('SOS return starts only on a visited branch and disallows the ordinary rece
   assert.equal(h.handoffResponse(payload), undefined);
 });
 
-test('SOS QR requires server permission, matching step, purpose and both expiry times', () => {
-  const view = { jobId, status: 'AWAITING_SOS_HANDOVER', jobStatus: 'RUNNING', currentStepCode: 'AUTH_SOS',
-    currentJobStepId: stepId, canRequestQr: true, currentStepExpiresAt: '2026-12-07T10:02:00Z' };
-  const now = Date.parse('2026-12-07T10:00:00Z');
-  const qr = { purpose: 'DELIVERY_SOS', authJobStepId: stepId, expiresAt: '2026-12-07T10:01:00Z', rows: ['01','11'] };
-  assert.equal(sos.validSosQr(view, qr, now), true);
-  for (const change of [{ canRequestQr: false }, { status: 'RETURNING_TO_SOS' }, { currentStepCode: 'PAYLOAD_SOS' },
-    { jobStatus: 'FAILED' }, { currentStepExpiresAt: new Date(now).toISOString() }])
-    assert.equal(sos.validSosQr({ ...view, ...change }, qr, now), false);
-  for (const change of [{ purpose: 'DELIVERY_RECEIVER' }, { authJobStepId: other }, { rows: ['001','1'] }])
-    assert.equal(sos.validSosQr(view, { ...qr, ...change }, now), false);
-  assert.equal(sos.validSosQr(view, qr, Date.parse(qr.expiresAt)), false);
+test('SOS open confirmation requires active AUTH_SOS, responder account and canConfirmOpen', () => {
+  const view = {
+    jobId,
+    status: 'AWAITING_SOS_HANDOVER',
+    jobStatus: 'RUNNING',
+    currentStepCode: 'AUTH_SOS',
+    currentJobStepId: stepId,
+    canRequestQr: false,
+    canConfirmOpen: true,
+    currentStepExpiresAt: '2026-12-07T10:00:00Z',
+  };
+  // Even if the 300s step window elapsed, BE renews it inside confirm-open as long as canConfirmOpen=true
+  assert.equal(sos.canConfirmSosOpen(view, actor), true);
+  assert.equal(sos.canConfirmSosOpen(view, ''), false);
+  for (const change of [
+    { canConfirmOpen: false },
+    { status: 'RETURNING_TO_SOS' },
+    { status: 'RECOVERED_AT_SOS' },
+    { currentStepCode: 'PAYLOAD_SOS' },
+    { jobStatus: 'FAILED' },
+    { currentJobStepId: null },
+  ]) {
+    assert.equal(sos.canConfirmSosOpen({ ...view, ...change }, actor), false);
+  }
+});
+
+test('SOS handover card uses confirm-open API (no QR), FaceScanModal reflects dynamic timeout, and no receiver decline UI exists', () => {
+  const cardSrc = fs.readFileSync(
+    path.resolve(__dirname, '../src/components/delivery/DeliverySosHandoverCard.tsx'),
+    'utf8',
+  );
+  assert.equal(cardSrc.includes('confirmSosHandoverOpen'), true);
+  assert.equal(cardSrc.includes('issueStaffPhoneQr'), false);
+  assert.equal(cardSrc.includes('StaffQrMatrix'), false);
+
+  const faceSrc = fs.readFileSync(
+    path.resolve(__dirname, '../src/components/scanning/FaceScanModal.tsx'),
+    'utf8',
+  );
+  assert.equal(faceSrc.includes('(tối đa 120s)'), false);
+  assert.equal(faceSrc.includes('hasSosHandover'), true);
+
+  for (const rel of ['../src/screens/main/MissionScreen.tsx', '../src/components/scanning/QRScannerModal.tsx']) {
+    const src = fs.readFileSync(path.resolve(__dirname, rel), 'utf8');
+    assert.equal(src.includes('Từ chối nhận hàng'), false, `${rel} should not render receiver decline UI`);
+    assert.equal(src.includes('DeliveryReceiverDeclineSheet'), false, `${rel} should not import DeliveryReceiverDeclineSheet`);
+  }
 });
 
 test('SOS handover uses the current cargo snapshot, separate step receipts and server terminal state', () => {
@@ -71,21 +106,27 @@ test('SOS handover uses the current cargo snapshot, separate step receipts and s
   const now = Date.parse('2026-12-07T10:01:00Z');
   const items = [{ item_code: 'A', quantity: 2, batch: 'B', unit: 'gói' }];
   const stepData = { ...step(), stepCodeSnapshot: 'PAYLOAD_SOS', resolvedInputsJson: { items } };
-  const latest = { ...job(), steps: [stepData] };
-  const confirm = sos.handoverConfirmation(view, latest, now);
+  const latest = { ...job(), assignedStaffAccountId: actor, steps: [stepData] };
+  const confirm = sos.handoverConfirmation(view, latest, now, actor);
   assert.deepEqual(confirm.payload, { responseType: 'PAYLOAD_CONFIRMED', data: { confirmed: true, items } });
-  assert.equal(sos.handoverConfirmation(view, { ...latest, selectedJobStepId: other }, now), null);
-  assert.equal(sos.handoverConfirmation(view, { ...latest, steps: [] }, now), null);
+  // Non-assigned staff cannot confirm SOS payload/close/verify steps
+  assert.equal(sos.handoverConfirmation(view, latest, now, other), null);
+  assert.equal(sos.handoverConfirmation(view, { ...latest, selectedJobStepId: other }, now, actor), null);
+  assert.equal(sos.handoverConfirmation(view, { ...latest, steps: [] }, now, actor), null);
   const key = sos.sosResponseKey(stepId, actor, confirm.payload);
   assert.equal(key, sos.sosResponseKey(stepId, actor, structuredClone(confirm.payload)));
   assert.notEqual(key, sos.sosResponseKey(other, actor, confirm.payload));
   assert.notEqual(key, sos.sosResponseKey(stepId, actor, { ...confirm.payload, data: { confirmed: true, items: [] } }));
   for (const [code, responseType, data] of [['CLOSE_SOS','DOOR_CLOSED',{closed:true}], ['VERIFY_SOS','LOCK_CHECKED',{locked:true}]])
-    assert.deepEqual(sos.handoverConfirmation({ ...view, currentStepCode: code }, null, now).payload, { responseType, data });
-  for (const status of ['WAITING_FOR_LOCALIZATION','RETURNING_TO_SOS','RECOVERY_REQUIRED','CANCELLED','RECOVERED_AT_SOS'])
-    assert.equal(sos.handoverConfirmation({ ...view, status }, latest, now), null);
-  assert.equal(sos.handoverConfirmation(view, latest, Date.parse(view.currentStepExpiresAt)), null);
+    assert.deepEqual(sos.handoverConfirmation({ ...view, currentStepCode: code }, null, now, actor).payload, { responseType, data });
+  for (const status of ['WAITING_FOR_LOCALIZATION','RETURNING_TO_SOS','RECOVERY_REQUIRED','CANCELLED','RECOVERED_AT_SOS','MANUALLY_RECOVERED'])
+    assert.equal(sos.handoverConfirmation({ ...view, status }, latest, now, actor), null);
+  assert.equal(sos.handoverConfirmation(view, latest, Date.parse(view.currentStepExpiresAt), actor), null);
   assert.equal(sos.handoverLabels.RECOVERED_AT_SOS, 'Đã thu hồi tại SOS');
+  assert.equal(sos.handoverLabels.MANUALLY_RECOVERED, 'Đã đối soát và thu hồi thủ công');
+  assert.equal(sos.isSosRecoveredDelivery(null, { handoverStatus: 'RECOVERED_AT_SOS' }), true);
+  assert.equal(sos.isSosRecoveredDelivery({ ...job(), steps: [{ stepCodeSnapshot: 'VERIFY_SOS', status: 'SUCCEEDED' }] }), true);
+  assert.equal(sos.isSosRecoveredDelivery(job(), null), false);
 });
 const proof = (parts = {}) => {
   const claims = [other, parts.jobId ?? jobId, stepId, parts.purpose ?? 'DELIVERY_SENDER', parts.expires ?? '2100000000'].join('|');

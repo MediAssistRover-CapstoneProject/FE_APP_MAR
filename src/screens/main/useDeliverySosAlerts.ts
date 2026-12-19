@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetch as streamFetch } from 'expo/fetch';
 import { ENDPOINTS } from '../../api/endpoints';
 import { alertApi } from '../../api/modules/alert.api';
@@ -31,8 +31,13 @@ async function watchAlerts(baseUrl: string, token: string, signal: AbortSignal, 
 
 export function useDeliverySosAlerts(scope: string, active: boolean, baseUrl: string, token: string | null) {
   const [result, setResult] = useState<{ scope: string; rows: AlertResponse[] } | null>(null);
+  const refreshFnRef = useRef<() => Promise<void>>(async () => {});
+
   useEffect(() => {
-    if (!scope || !active || !token) return;
+    if (!scope || !active || !token) {
+      refreshFnRef.current = async () => {};
+      return;
+    }
     const controller = new AbortController();
     const current = () => !controller.signal.aborted;
     let inFlight = false;
@@ -42,8 +47,16 @@ export function useDeliverySosAlerts(scope: string, active: boolean, baseUrl: st
       if (inFlight) { dirty = true; return; }
       inFlight = true;
       try {
-        const rows = await alertApi.getAllAlerts({ type: DELIVERY_SOS_ARRIVAL, status: 'OPEN' }, current);
-        if (current()) setResult({ scope, rows: rows.filter(a => isDeliverySosArrival(a) && a.status === 'OPEN') });
+        // BE giữ DELIVERY_SOS_HANDOVER_ARRIVED ở OPEN hoặc ACKNOWLEDGED cho đến khi VERIFY_SOS chuyển CLOSED.
+        const rows = await alertApi.getAllAlerts({ type: DELIVERY_SOS_ARRIVAL }, current);
+        if (current()) {
+          setResult({
+            scope,
+            rows: rows.filter(
+              a => isDeliverySosArrival(a) && (a.status === 'OPEN' || a.status === 'ACKNOWLEDGED')
+            ),
+          });
+        }
       } catch (e) {
         if (current() && [401, 403].includes((e as { status?: number })?.status || 0)) setResult(null);
       } finally {
@@ -51,6 +64,7 @@ export function useDeliverySosAlerts(scope: string, active: boolean, baseUrl: st
         if (dirty) { dirty = false; void refresh(); }
       }
     };
+    refreshFnRef.current = refresh;
     let reconnect: ReturnType<typeof setTimeout>;
     const connect = async () => {
       try { await watchAlerts(baseUrl, token, controller.signal, refresh); }
@@ -60,10 +74,21 @@ export function useDeliverySosAlerts(scope: string, active: boolean, baseUrl: st
     void refresh();
     void connect();
     const poll = setInterval(refresh, 20_000);
-    return () => { controller.abort(); clearTimeout(reconnect); clearInterval(poll); };
+    return () => {
+      controller.abort();
+      clearTimeout(reconnect);
+      clearInterval(poll);
+      refreshFnRef.current = async () => {};
+    };
   }, [scope, active, baseUrl, token]);
+
+  const refresh = useCallback(async () => {
+    await refreshFnRef.current();
+  }, []);
+
   return {
     alerts: scope && token && result?.scope === scope ? result.rows : empty,
     loaded: Boolean(scope && token && result?.scope === scope),
+    refresh,
   };
 }

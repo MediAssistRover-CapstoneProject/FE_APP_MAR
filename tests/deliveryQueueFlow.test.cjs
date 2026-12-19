@@ -87,6 +87,11 @@ test('3. formatJobStatusVi & formatServiceRequestStatusVi Việt hóa đầy đ�
   assert.equal(queueHelper.formatJobStatusVi('SUSPENDED').label, 'Tạm hoãn chờ');
   assert.equal(queueHelper.formatJobStatusVi('RECOVERY_REQUIRED').label, 'Cần kiểm tra');
   assert.equal(queueHelper.formatJobStatusVi('SUCCEEDED').label, 'Hoàn tất');
+  assert.equal(queueHelper.formatJobStatusVi('FAILED').label, 'Thất bại');
+  assert.equal(
+    queueHelper.formatJobStatusVi('FAILED', { handoverStatus: 'RECOVERED_AT_SOS' }).label,
+    'Đã thu hồi tại SOS'
+  );
 
   assert.equal(queueHelper.formatServiceRequestStatusVi('SUBMITTED').label, 'Đã gửi');
   assert.equal(queueHelper.formatServiceRequestStatusVi('QUEUED').label, 'Trong hàng đợi');

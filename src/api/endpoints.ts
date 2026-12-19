@@ -96,6 +96,8 @@ export const ENDPOINTS = {
     QR_CHALLENGE: (jobId: string) => `/jobs/${jobId}/qr-challenges`,
     QR_VERIFY: (jobId: string) => `/jobs/${jobId}/qr-verifications`,
     AUTH_VERIFY: (jobId: string) => `/jobs/${jobId}/auth-verifications`,
+    SOS_HANDOVER: (jobId: string) => `/jobs/${encodeURIComponent(jobId)}/delivery-sos-handover`,
+    SOS_CONFIRM_OPEN: (jobId: string) => `/jobs/${encodeURIComponent(jobId)}/delivery-sos-handover/confirm-open`,
   },
 
   // 6. Cảnh báo (Alerts - Staff alert lifecycle)

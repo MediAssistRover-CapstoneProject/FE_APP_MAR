@@ -124,9 +124,20 @@ export function computeQueuePositions(jobs: JobResponse[]): Record<string, numbe
 
 export function formatJobStatusVi(
   status?: string | null,
-  options?: { cancelRequestedAt?: string | null; queuePosition?: number }
+  options?: { cancelRequestedAt?: string | null; queuePosition?: number; handoverStatus?: string | null }
 ): JobStatusBadgeInfo {
   const normalized = String(status || '').trim().toUpperCase();
+  const handoverUpper = String(options?.handoverStatus || '').trim().toUpperCase();
+  if (handoverUpper === 'RECOVERED_AT_SOS') {
+    return {
+      label: 'Đã thu hồi tại SOS',
+      shortLabel: 'Thu hồi SOS',
+      color: '#0F766E',
+      bg: '#CCFBF1',
+      borderColor: '#99F6E4',
+      tone: 'neutral',
+    };
+  }
   const isTerminal =
     normalized === 'CANCELLED' ||
     normalized === 'SUCCEEDED' ||

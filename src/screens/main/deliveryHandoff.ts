@@ -91,7 +91,7 @@ export function receiverTimeoutGuidance(step?: JobStepResponse): string {
   const timeout = step?.timeoutSecSnapshot;
   const retryWindow = typeof timeout === 'number' && Number.isInteger(timeout) && timeout > 0
     ? `trong ${timeout} giây` : 'trước khi hết thời gian xác thực';
-  return `Người nhận có thể thử lại ${retryWindow}. Nếu hết hạn, robot giữ ngăn hàng khóa và chuyển sang quy trình thu hồi tại SOS.`;
+  return `Người nhận có thể thử lại ${retryWindow}. Nếu hết hạn, robot giữ ngăn hàng khóa và tự quay về phòng SOS.`;
 }
 
 export function resolveAuthenticationMethod(mode?: string | null): DeliveryAuthenticationMethod {
@@ -886,6 +886,10 @@ export function evaluateFaceAuthRuntimeState(input: {
     Boolean(job.cancelRequestedAt) ||
     ['FAILED', 'CANCELLED', 'RECOVERY_REQUIRED'].includes(job.status);
 
+  const hasSosBranch = allSteps.some(
+    step => step.stepCodeSnapshot === 'PREPARE_SOS' || Boolean(step.stepCodeSnapshot?.endsWith('_SOS')),
+  );
+
   if (stepOrJobFailed) {
     if (expiredByCode || (remainingSeconds !== null && remainingSeconds <= 0)) {
       return {
@@ -902,7 +906,9 @@ export function evaluateFaceAuthRuntimeState(input: {
         title: 'Phiên quét khuôn mặt đã hết hạn',
         message:
           (failureDetail || 'Quá thời hạn xác thực khuôn mặt.') +
-          ' Ngăn hàng vẫn khóa và không tự chuyển sang QR.',
+          (hasSosBranch
+            ? ' Ngăn hàng vẫn khóa và robot tự mang hàng về phòng SOS.'
+            : ' Ngăn hàng vẫn khóa và không tự chuyển sang QR.'),
         canRetryRefresh: true,
       };
     }
@@ -987,8 +993,9 @@ export function evaluateFaceAuthRuntimeState(input: {
         remainingSeconds: 0,
         reasonCode,
         title: 'Cửa sổ quét khuôn mặt đã hết hạn',
-        message:
-          'Thời gian xác thực đã hết. Đang chờ máy chủ cập nhật trạng thái bước. Ngăn hàng vẫn khóa và không tự chuyển sang QR.',
+        message: hasSosBranch
+          ? 'Thời gian xác thực đã hết. Robot giữ ngăn hàng khóa và tự mang hàng về phòng SOS.'
+          : 'Thời gian xác thực đã hết. Đang chờ máy chủ cập nhật trạng thái bước. Ngăn hàng vẫn khóa và không tự chuyển sang QR.',
         canRetryRefresh: true,
       };
     }

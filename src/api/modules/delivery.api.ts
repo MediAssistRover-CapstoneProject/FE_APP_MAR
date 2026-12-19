@@ -78,6 +78,7 @@ export interface DeliveryResponse {
   deliveryNote?: string;
   rowVersion: number;
   authenticationMethod?: DeliveryAuthenticationMethod;
+  handoverStatus?: 'RECOVERED_AT_SOS' | 'MANUALLY_RECOVERED' | string | null;
   items: DeliveryItemResponse[];
 }
 
@@ -93,23 +94,59 @@ export interface StaffPhoneQrResponse {
   rows: string[];
 }
 
+export type DeliverySosHandoverStatus =
+  | 'NOT_STARTED'
+  | 'RETURNING_TO_SOS'
+  | 'WAITING_FOR_LOCALIZATION'
+  | 'AWAITING_SOS_HANDOVER'
+  | 'RECOVERED_AT_SOS'
+  | 'MANUALLY_RECOVERED'
+  | 'RECOVERY_REQUIRED'
+  | 'CANCELLED';
+
+export type DeliverySosMilestoneKind =
+  | 'PICKED_UP'
+  | 'RECEIVER_DECLINED'
+  | 'RECEIVER_TIMEOUT'
+  | 'DELIVERED'
+  | 'SOS_ARRIVED'
+  | 'SOS_RECOVERED'
+  | 'STEP_TIMEOUT'
+  | 'STEP_FAILED'
+  | 'MANUALLY_RECOVERED';
+
+export interface DeliverySosMilestone {
+  kind: DeliverySosMilestoneKind | string;
+  at: string;
+  actor?: string | null;
+  location?: string | null;
+  reason?: string | null;
+}
+
+export interface DeliverySosOpenReceipt {
+  jobId: string;
+  authJobStepId: string;
+  acceptedAt: string;
+}
+
 export interface DeliverySosHandover {
   jobId: string;
   deliveryRequestId: string;
   robotId: string | null;
   endpointId: string | null;
   endpointName: string | null;
-  status: 'NOT_STARTED' | 'RETURNING_TO_SOS' | 'WAITING_FOR_LOCALIZATION' |
-    'AWAITING_SOS_HANDOVER' | 'RECOVERED_AT_SOS' | 'RECOVERY_REQUIRED' | 'CANCELLED';
+  status: DeliverySosHandoverStatus;
   jobStatus: string;
   currentJobStepId: string | null;
   currentStepCode: string | null;
-  canRequestQr: boolean;
+  canRequestQr?: boolean;
+  canConfirmOpen?: boolean;
   currentStepExpiresAt: string | null;
   arrivedAt: string | null;
   recoveredAt: string | null;
   recoveredByAccountId: string | null;
   errorCode: string | null;
+  history?: DeliverySosMilestone[];
 }
 
 export interface AuthVerificationResponse {
@@ -169,6 +206,13 @@ export interface JobStepResponseReceipt {
 export const deliveryApi = {
   getSosHandover(jobId: string): Promise<DeliverySosHandover> {
     return apiClient.get<DeliverySosHandover>(`/jobs/${encodeURIComponent(jobId)}/delivery-sos-handover`);
+  },
+
+  confirmSosHandoverOpen(jobId: string, authJobStepId: string): Promise<DeliverySosOpenReceipt> {
+    return apiClient.post<DeliverySosOpenReceipt>(
+      `/jobs/${encodeURIComponent(jobId)}/delivery-sos-handover/confirm-open`,
+      { authJobStepId, confirmOpen: true },
+    );
   },
 
   /**

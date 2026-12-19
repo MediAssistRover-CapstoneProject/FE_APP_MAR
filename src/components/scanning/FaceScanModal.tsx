@@ -35,6 +35,7 @@ import {
   evaluateFaceAuthRuntimeState,
   isAuthStepCompleted,
 } from '../../screens/main/deliveryHandoff';
+import { hasSosHandover } from '../../screens/main/deliverySosHandover';
 import { playNativeSuccessChime, preloadNativeSuccessChime } from './nativeSuccessChime';
 import { playWebScanSignal, QR_SUCCESS_AUDIO_HTML } from './qrSuccessSound';
 
@@ -86,9 +87,14 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
   const audioWebViewLoadedRef = useRef(false);
   const redirectCompletedRef = useRef(false);
   const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onCloseRef = useRef(onClose);
   const audioWebViewRef = useRef<any>(null);
   const pulseAnim = useRef(new Animated.Value(1)).current;
   const tickScaleAnim = useRef(new Animated.Value(0.45)).current;
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   const clearRedirectTimer = useCallback(() => {
     if (redirectTimerRef.current) {
@@ -268,6 +274,11 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
       try {
         const freshJob = await dispatchApi.getJobDetail(jobId);
         if (!mountedRef.current) return;
+        if (purpose === 'DELIVERY_RECEIVER' && hasSosHandover(freshJob)) {
+          clearRedirectTimer();
+          onCloseRef.current();
+          return;
+        }
         setLatestJob(freshJob);
         setPollError('');
         if (onRefreshJob) {
@@ -341,6 +352,16 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
     : runtimeState.stage === 'WAITING_OTHER_STAFF'
     ? { bg: 'rgba(14,91,126,0.55)', border: '#38BDF8', text: '#BAE6FD', label: 'CHỜ ĐÚNG NHÂN VIÊN' }
     : { bg: 'rgba(14,165,233,0.18)', border: '#38BDF8', text: '#7DD3FC', label: 'CHỜ CAMERA ROBOT QUÉT' };
+
+  const activeAuthStep = effectiveJob?.steps?.find(
+    (s) => s.jobStepId === (runtimeState.authStepId || stepId)
+  );
+  const maxWindowSec =
+    typeof activeAuthStep?.timeoutSecSnapshot === 'number' && activeAuthStep.timeoutSecSnapshot > 0
+      ? activeAuthStep.timeoutSecSnapshot
+      : purpose === 'DELIVERY_RECEIVER'
+      ? 30
+      : 120;
 
   return (
     <Modal visible={visible} animationType="slide" transparent={false} onRequestClose={onClose}>
@@ -486,7 +507,7 @@ export const FaceScanModal: React.FC<FaceScanModalProps> = ({
                   <Clock size={15} color="#7DD3FC" />
                   <Text style={styles.timerText}>
                     {runtimeState.remainingSeconds > 0
-                      ? `Cửa sổ xác thực còn ${runtimeState.remainingSeconds}s (tối đa 120s)`
+                      ? `Cửa sổ xác thực còn ${runtimeState.remainingSeconds}s (tối đa ${maxWindowSec}s)`
                       : 'Cửa sổ thời gian phiên quét đã hết'}
                   </Text>
                 </View>

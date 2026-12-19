@@ -755,11 +755,35 @@ export function organizeNormalStaffDeliveryFeed(params: {
       canReceive = false;
       isUnread = false;
       badgeTone = 'slate';
+      const isRecoveredAtSos =
+        String(delivery?.handoverStatus || '').trim().toUpperCase() === 'RECOVERED_AT_SOS' ||
+        jobSteps.some(
+          (s) =>
+            s?.stepCodeSnapshot === 'VERIFY_SOS' &&
+            String(s?.status || '').trim().toUpperCase() === 'SUCCEEDED'
+        );
+      const isReturningToSos =
+        !isRecoveredAtSos &&
+        jobSteps.some(
+          (s) =>
+            Boolean(s?.stepCodeSnapshot?.endsWith('_SOS')) &&
+            (s.jobStepId === job?.selectedJobStepId || Boolean(s.selectedAt) || Boolean(s.startedAt))
+        );
       if (isManuallyLocked) {
         badgeLabel = 'Đã khóa lệnh treo';
         lockedActionLabel = 'Đã khóa lệnh nhận hàng';
         lockReason =
           'Lệnh nhận hàng bị treo đã được khóa để không gây nhầm lẫn.';
+      } else if (isRecoveredAtSos) {
+        badgeLabel = 'Đã thu hồi tại SOS';
+        lockedActionLabel = 'Đã thu hồi tại phòng SOS';
+        lockReason =
+          'Đơn chưa bàn giao tại điểm nhận và đã được nhân viên trực SOS thu hồi an toàn.';
+      } else if (isReturningToSos) {
+        badgeLabel = 'Chuyển về SOS · Đã khóa';
+        lockedActionLabel = 'Đang chuyển thu hồi về SOS';
+        lockReason =
+          'Đã quá thời gian chờ 30 giây tại điểm nhận. Robot đang giữ khóa ngăn và mang hàng về phòng SOS.';
       } else if (isMissingOnServer || isOrphanAlert) {
         badgeLabel = 'Lệnh treo · Đã khóa';
         lockedActionLabel = 'Lệnh lỗi · Đã khóa';

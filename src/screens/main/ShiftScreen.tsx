@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, AppState, RefreshControl, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useFocusEffect, useIsFocused } from '@react-navigation/native';
-import { CalendarDays, RefreshCw } from 'lucide-react-native';
+import { AlertTriangle, CalendarDays, RefreshCw } from 'lucide-react-native';
 import { staffApi } from '../../api/modules/staff.api';
 import type { ShiftResponse } from '../../api/types';
 import { userMessage } from '../../api/userMessage';
@@ -13,7 +13,17 @@ import { Colors } from '../../constants/theme';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useSosDutyStore } from '../../store/useSosDutyStore';
 import { useStaffProfileStore } from '../../store/useStaffProfileStore';
-import { formatDayMonth, getShiftAction, getShiftState, shiftsForDay, type ShiftAction } from './shiftCalendar';
+import {
+  findOverdueShifts,
+  findUncheckedOutPriorShifts,
+  formatDayMonth,
+  formatShiftHours,
+  formatUncheckedOutShiftPrompt,
+  getShiftAction,
+  getShiftState,
+  shiftsForDay,
+  type ShiftAction,
+} from './shiftCalendar';
 
 const weekday = new Intl.DateTimeFormat('vi-VN', { weekday: 'long' });
 
@@ -32,12 +42,18 @@ export function ShiftScreen() {
   const writing = useRef(false);
   const confirming = useRef(false);
   const openShift = shifts?.find((item) => item.shiftId === openId);
+  const shiftsRef = useRef(shifts);
+  shiftsRef.current = shifts;
   const openShiftRef = useRef(openShift);
   openShiftRef.current = openShift;
 
   const today = new Date(now);
   const selectedDay = chosenDate ?? today;
   const agenda = shifts ? shiftsForDay(shifts, selectedDay) : [];
+  const overdueShifts = shifts ? findOverdueShifts(shifts, now) : [];
+  const blockingPriorShifts = shifts && openShift ? findUncheckedOutPriorShifts(shifts, openShift, now) : [];
+  const latestOverdue = overdueShifts[0];
+  const latestOverdueStart = latestOverdue ? new Date(latestOverdue.startsAt) : null;
 
   useEffect(() => {
     mounted.current = true;
@@ -93,13 +109,48 @@ export function ShiftScreen() {
     return () => clearTimeout(timer);
   }, [isFocused, now, shifts]);
 
+  const focusShift = (target: ShiftResponse) => {
+    const nowMs = Date.now();
+    const start = new Date(target.startsAt);
+    if (Number.isFinite(start.getTime())) {
+      const day = new Date(start.getFullYear(), start.getMonth(), start.getDate(), 12);
+      setChosenDate(day.toDateString() === new Date(nowMs).toDateString() ? null : day);
+    }
+    setNow(nowMs);
+    setOpenId(target.shiftId);
+  };
+
+  const promptUncheckedOutPriorShifts = (priorShifts: readonly ShiftResponse[]) => {
+    if (confirming.current) return;
+    confirming.current = true;
+    const done = () => { confirming.current = false; };
+    Alert.alert(
+      'Cần check-out ca trước',
+      formatUncheckedOutShiftPrompt(priorShifts),
+      [
+        { text: 'Để sau', style: 'cancel', onPress: done },
+        { text: 'Check-out ca trước', onPress: () => { done(); focusShift(priorShifts[0]); } },
+      ],
+      { cancelable: true, onDismiss: done },
+    );
+  };
+
   const submit = async (id: string, action: ShiftAction) => {
     const current = openShiftRef.current;
     if (writing.current || !mounted.current || current?.shiftId !== id) return;
-    const available = getShiftAction(getShiftState(current, Date.now()));
+    const nowMs = Date.now();
+    const available = getShiftAction(getShiftState(current, nowMs));
     if (!available?.enabled || available.type !== action) {
-      setNow(Date.now());
+      setNow(nowMs);
       return;
+    }
+    if (action === 'checkIn') {
+      const prior = findUncheckedOutPriorShifts(shiftsRef.current ?? [], current, nowMs);
+      if (prior.length > 0) {
+        setNow(nowMs);
+        promptUncheckedOutPriorShifts(prior);
+        return;
+      }
     }
     writing.current = true;
     setBusy(true);
@@ -129,6 +180,13 @@ export function ShiftScreen() {
     if (!openShift || confirming.current || writing.current) return;
     const id = openShift.shiftId;
     if (action === 'checkIn') {
+      const nowMs = Date.now();
+      const prior = findUncheckedOutPriorShifts(shiftsRef.current ?? [], openShift, nowMs);
+      if (prior.length > 0) {
+        setNow(nowMs);
+        promptUncheckedOutPriorShifts(prior);
+        return;
+      }
       void submit(id, action);
       return;
     }
@@ -169,6 +227,30 @@ export function ShiftScreen() {
         )}
         {shifts !== null && (
           <>
+            {latestOverdue && (
+              <TouchableOpacity
+                style={styles.overdueBanner}
+                accessibilityRole="button"
+                activeOpacity={0.8}
+                onPress={() => focusShift(latestOverdue)}
+              >
+                <AlertTriangle size={19} color={Colors.warningText} />
+                <View style={styles.overdueBannerBody}>
+                  <Text style={styles.overdueBannerTitle}>
+                    {overdueShifts.length === 1
+                      ? 'Có 1 ca trước chưa check-out'
+                      : `Có ${overdueShifts.length} ca trước chưa check-out`}
+                  </Text>
+                  <Text style={styles.overdueBannerText}>
+                    {(latestOverdue.shiftName || latestOverdue.shiftCode)}
+                    {latestOverdueStart && Number.isFinite(latestOverdueStart.getTime())
+                      ? ` · ${formatDayMonth(latestOverdueStart)}`
+                      : ''}
+                    {` (${formatShiftHours(latestOverdue)})`} — Chạm để check-out.
+                  </Text>
+                </View>
+              </TouchableOpacity>
+            )}
             <ShiftMonthCalendar shifts={shifts} today={today} selectedDay={selectedDay}
               onSelectDay={(day) => setChosenDate(day.toDateString() === today.toDateString() ? null : day)} />
             <View style={styles.agendaHeading}>
@@ -189,8 +271,15 @@ export function ShiftScreen() {
         )}
       </ScrollView>
       {openShift && (
-        <ShiftDetailSheet shift={openShift} state={getShiftState(openShift, now)} busy={busy}
-          onClose={() => setOpenId(null)} onAction={handleAction} />
+        <ShiftDetailSheet
+          shift={openShift}
+          state={getShiftState(openShift, now)}
+          busy={busy}
+          uncheckedOutPriorShifts={blockingPriorShifts}
+          onOpenPriorShift={focusShift}
+          onClose={() => setOpenId(null)}
+          onAction={handleAction}
+        />
       )}
     </View>
   );
@@ -200,6 +289,20 @@ const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.background },
   content: { paddingHorizontal: 14, paddingVertical: 14, paddingBottom: 22, gap: 9 },
   refreshButton: { width: 44, height: 44, justifyContent: 'center', alignItems: 'center', borderRadius: 10, borderWidth: 1, borderColor: Colors.border, backgroundColor: Colors.surface },
+  overdueBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#FCD34D',
+    backgroundColor: Colors.warningSurface,
+  },
+  overdueBannerBody: { flex: 1, gap: 2 },
+  overdueBannerTitle: { color: Colors.warningText, fontSize: 14, lineHeight: 20, fontWeight: '700' },
+  overdueBannerText: { color: Colors.warningText, fontSize: 13, lineHeight: 18 },
   agendaHeading: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 8, marginBottom: 2, paddingHorizontal: 3 },
   agendaDate: { flex: 1, color: Colors.textPrimary, fontWeight: '700', fontSize: 19, lineHeight: 26 },
   count: { borderRadius: 12, paddingHorizontal: 10, paddingVertical: 3, backgroundColor: '#EAF3FD' },

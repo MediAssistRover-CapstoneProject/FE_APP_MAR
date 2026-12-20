@@ -1,10 +1,17 @@
 import React from 'react';
 import { ActivityIndicator, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { CheckCircle, ChevronRight, Clock3, LogIn, LogOut, MapPin, X, type LucideIcon } from 'lucide-react-native';
+import { AlertTriangle, CheckCircle, ChevronRight, Clock3, LogIn, LogOut, MapPin, X, type LucideIcon } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { ShiftResponse } from '../../api/types';
 import { Colors } from '../../constants/theme';
-import { formatDayMonth, getShiftAction, type ShiftAction, type ShiftState } from '../../screens/main/shiftCalendar';
+import {
+  formatDayMonth,
+  formatShiftHours,
+  formatUncheckedOutShiftPrompt,
+  getShiftAction,
+  type ShiftAction,
+  type ShiftState,
+} from '../../screens/main/shiftCalendar';
 import { SwipeableOverlaySheet } from '../common/SwipeableOverlaySheet';
 
 const badges = {
@@ -20,14 +27,6 @@ const badges = {
 
 const timeFormat = new Intl.DateTimeFormat('vi-VN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const longDate = new Intl.DateTimeFormat('vi-VN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
-
-function shiftHours(shift: ShiftResponse): string {
-  const start = new Date(shift.startsAt);
-  const end = new Date(shift.endsAt);
-  if (!(end.getTime() > start.getTime())) return '—';
-  if (start.toDateString() === end.toDateString()) return `${timeFormat.format(start)} – ${timeFormat.format(end)}`;
-  return `${formatDayMonth(start)} ${timeFormat.format(start)} – ${formatDayMonth(end)} ${timeFormat.format(end)}`;
-}
 
 function recordedTime(iso: string, start: string): string {
   const date = new Date(iso);
@@ -46,7 +45,7 @@ type ShiftProps = { shift: ShiftResponse; state: ShiftState };
 
 export function ShiftAgendaRow({ shift, state, onPress }: ShiftProps & { onPress: () => void }) {
   const name = shift.shiftName || shift.shiftCode;
-  const hours = shiftHours(shift);
+  const hours = formatShiftHours(shift);
   return (
     <TouchableOpacity onPress={onPress} activeOpacity={0.75} style={styles.agendaRow} accessibilityRole="button"
       accessibilityLabel={[name, hours, shift.roomCode, badges[state].label].filter(Boolean).join(', ')}>
@@ -77,16 +76,27 @@ function DetailRow({ icon: Icon, label, value }: { icon: LucideIcon; label: stri
   );
 }
 
-export function ShiftDetailSheet({ shift, state, busy, onClose, onAction }: ShiftProps & {
+export function ShiftDetailSheet({
+  shift,
+  state,
+  busy,
+  onClose,
+  onAction,
+  uncheckedOutPriorShifts,
+  onOpenPriorShift,
+}: ShiftProps & {
   busy: boolean;
   onClose: () => void;
   onAction: (action: ShiftAction) => void;
+  uncheckedOutPriorShifts?: readonly ShiftResponse[];
+  onOpenPriorShift?: (shift: ShiftResponse) => void;
 }) {
   const { bottom } = useSafeAreaInsets();
   const action = getShiftAction(state);
   const checkOut = action?.type === 'checkOut';
   const ActionIcon = checkOut ? LogOut : LogIn;
   const start = new Date(shift.startsAt);
+  const hasPriorShiftBlock = state === 'ready' && !!uncheckedOutPriorShifts && uncheckedOutPriorShifts.length > 0;
   return (
     <SwipeableOverlaySheet visible onClose={onClose} dismissEnabled={!busy} variant="bottom" showHandle
       backdropColor="rgba(16, 39, 53, 0.36)" handleColor="#B7CBD5"
@@ -104,7 +114,7 @@ export function ShiftDetailSheet({ shift, state, busy, onClose, onAction }: Shif
             </TouchableOpacity>
           </View>
           <ScrollView style={styles.detailBody} onScroll={onScroll} scrollEventThrottle={16} bounces={false}>
-            <DetailRow label="Khung giờ" icon={Clock3} value={shiftHours(shift)} />
+            <DetailRow label="Khung giờ" icon={Clock3} value={formatShiftHours(shift)} />
             {!!shift.roomCode && <DetailRow label="Phòng trực" icon={MapPin} value={shift.roomCode} />}
             {!!shift.checkedInAt && <DetailRow label="Đã check-in" icon={CheckCircle} value={recordedTime(shift.checkedInAt, shift.startsAt)} />}
             {!!shift.checkedOutAt && <DetailRow label="Đã check-out" icon={CheckCircle} value={recordedTime(shift.checkedOutAt, shift.startsAt)} />}
@@ -112,6 +122,28 @@ export function ShiftDetailSheet({ shift, state, busy, onClose, onAction }: Shif
             {state === 'active' && <Text style={styles.hint}>Có thể check-out từ {recordedTime(shift.endsAt, shift.startsAt)}.</Text>}
             {state === 'overdue' && <Text style={styles.hint}>Ca đã hết giờ. Check-out để hoàn tất ca.</Text>}
             {state === 'missed' && <Text style={styles.hint}>Ca đã kết thúc mà chưa check-in.</Text>}
+            {hasPriorShiftBlock && (
+              <View style={styles.priorWarningBox} accessibilityRole="alert">
+                <View style={styles.priorWarningRow}>
+                  <AlertTriangle size={18} color={Colors.warningText} />
+                  <Text style={styles.priorWarningText}>
+                    {formatUncheckedOutShiftPrompt(uncheckedOutPriorShifts)}
+                  </Text>
+                </View>
+                {onOpenPriorShift && (
+                  <TouchableOpacity
+                    style={[styles.priorWarningButton, busy && styles.priorWarningButtonDisabled]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Mở ca chưa check-out"
+                    activeOpacity={0.78}
+                    disabled={busy}
+                    onPress={() => onOpenPriorShift(uncheckedOutPriorShifts[0])}
+                  >
+                    <Text style={styles.priorWarningButtonText}>Mở ca chưa check-out</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            )}
           </ScrollView>
           {action && (
             <TouchableOpacity style={[styles.actionButton, !action.enabled && styles.disabledAction]}
@@ -159,6 +191,29 @@ const styles = StyleSheet.create({
   detailLabel: { flex: 1, color: Colors.textSecondary, fontSize: 14, lineHeight: 20 },
   detailValue: { flexShrink: 1, maxWidth: '58%', color: Colors.textPrimary, textAlign: 'right', fontSize: 15, lineHeight: 21, fontWeight: '700' },
   hint: { marginTop: 10, color: Colors.textMuted, fontSize: 13, lineHeight: 19 },
+  priorWarningBox: {
+    marginTop: 12,
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#FCD34D',
+    backgroundColor: Colors.warningSurface,
+    gap: 10,
+  },
+  priorWarningRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 8 },
+  priorWarningText: { flex: 1, color: Colors.warningText, fontSize: 13, lineHeight: 19, fontWeight: '600' },
+  priorWarningButton: {
+    alignSelf: 'flex-start',
+    minHeight: 38,
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+    borderRadius: 9,
+    backgroundColor: Colors.surface,
+    borderWidth: 1,
+    borderColor: '#F59E0B',
+  },
+  priorWarningButtonDisabled: { opacity: 0.5 },
+  priorWarningButtonText: { color: Colors.warningText, fontSize: 13, fontWeight: '700' },
   actionButton: { minHeight: 48, marginTop: 16, padding: 12, borderRadius: 12, backgroundColor: Colors.actionSurface, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
   actionText: { fontSize: 16, fontWeight: '700', color: Colors.surface },
   disabledAction: { backgroundColor: Colors.surfaceMuted },

@@ -782,6 +782,14 @@ test('F1: Delivery payload, Idempotency retry, method change discard, and BE met
   assert.equal(h.resolveAuthenticationMethod('no_auth'), 'QR_CODE');
   assert.equal(h.resolveAuthenticationMethod(undefined), 'QR_CODE');
 
+  const missionSrc = fs.readFileSync(
+    path.resolve(__dirname, '../src/screens/main/MissionScreen.tsx'),
+    'utf8',
+  );
+  assert.equal(missionSrc.includes("export type DeliveryAuthMode = 'qr' | 'face';"), true);
+  assert.equal(missionSrc.includes('Giao tài liệu · Mã QR'), false);
+  assert.equal(missionSrc.includes("id: 'no_auth'"), false);
+
   // deliveryApi.createDeliveryRequest forwards authenticationMethod: FACE_VERIFICATION to POST /delivery-requests
   const posted = [];
   const { deliveryApi } = loadApiWithClientMock('src/api/modules/delivery.api.ts', {

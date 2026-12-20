@@ -186,7 +186,7 @@ const submissionApi = {
 };
 
 // ===== Kiểu dữ liệu =====
-export type DeliveryAuthMode = 'no_auth' | 'qr' | 'face';
+export type DeliveryAuthMode = 'qr' | 'face';
 
 type TaskType =
   | 'dan_benh_nhan'
@@ -229,14 +229,6 @@ const AUTH_MODE_OPTIONS = [
     icon: Camera,
     color: Colors.warningText,
     background: Colors.warningSurface,
-  },
-  {
-    id: 'no_auth',
-    title: 'Giao tài liệu · Mã QR',
-    description: 'Dùng mã QR ở cả điểm lấy và điểm giao. Chọn sẵn loại hàng là tài liệu.',
-    icon: FileText,
-    color: Colors.primaryDark,
-    background: Colors.primaryLight,
   },
 ] as const;
 
@@ -1833,10 +1825,7 @@ export const MissionScreen: React.FC = () => {
       void saveDeliveryAttempt(scopeRef.current, null).catch(() => {});
     }
     if (editedItem.current) return;
-    if (mode === 'no_auth') {
-      setSelectedTasks(['van_chuyen_tai_lieu']);
-      setItemName('Tài liệu y tế / Hồ sơ bệnh án');
-    } else if (mode === 'qr') {
+    if (mode === 'qr') {
       setSelectedTasks(['van_chuyen_thuoc']);
       setItemName('Thuốc theo toa / Vật tư y tế');
     } else if (mode === 'face') {
@@ -2055,9 +2044,7 @@ export const MissionScreen: React.FC = () => {
       const { category: itemCategory, unit } = getItemCategoryAndUnit(selectedTasks);
 
       const modeTag =
-        authMode === 'no_auth'
-          ? '[CHẾ ĐỘ: GIAO TÀI LIỆU · XÁC NHẬN QR]'
-          : authMode === 'qr'
+        authMode === 'qr'
           ? '[CHẾ ĐỘ: CẦN XÁC NHẬN QR - MỞ KHÓA SERVO]'
           : `[CHẾ ĐỘ: HÀNG QUAN TRỌNG · GỬI QR / NHẬN KHUÔN MẶT (${receiver.trim()})]`;
       const deliveryNote = notes.trim() ? `${modeTag} ${notes.trim()}` : modeTag;
@@ -3414,9 +3401,7 @@ export const MissionScreen: React.FC = () => {
             {showAuthGuideDetail && (
               <View style={styles.authGuideDetailBox}>
                 <Text style={styles.authGuideDetailText}>
-                  {authMode === 'no_auth'
-                    ? '• Người gửi quét mã QR trong 120 giây.\n• Người nhận thường quét mã QR trong 30 giây.\n• Nếu người nhận từ chối hoặc quá 30 giây chưa xác thực, robot giữ khóa ngăn và tự mang hàng về phòng SOS.'
-                    : authMode === 'qr'
+                  {authMode === 'qr'
                     ? '• Hộc chứa hàng được robot khóa chặt bằng chốt Servo điện tử.\n• Người gửi quét mã QR trong 120 giây; người nhận thường quét mã QR trong 30 giây.\n• Nếu người nhận từ chối hoặc quá 30 giây chưa xác thực, robot giữ khóa ngăn và tự mang hàng về phòng SOS.'
                     : '• Người gửi tại Điểm A luôn quét mã QR trong 120 giây (không cần avatar READY).\n• Người nhận quan trọng tại Điểm B có 30 giây xác thực khuôn mặt qua Camera Robot.\n• Nếu người nhận từ chối hoặc quá 30 giây chưa xác thực, robot giữ khóa ngăn và tự mang hàng về phòng SOS.'}
                 </Text>

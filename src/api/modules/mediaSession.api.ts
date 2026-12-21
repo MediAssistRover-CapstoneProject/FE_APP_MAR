@@ -137,6 +137,20 @@ export const isSharedManualMonitorSession = (
   );
 };
 
+export const isObservableMonitorSession = (
+  session: MediaSessionResponse | null | undefined,
+  robotId: string,
+  now = Date.now()
+): boolean => {
+  return Boolean(
+    session &&
+      robotId &&
+      session.robotId === robotId &&
+      session.mode === 'MONITOR' &&
+      isOpenCameraSession(session, now)
+  );
+};
+
 export const isOwnMonitorSession = (
   session: MediaSessionResponse | null | undefined,
   robotId: string,
@@ -309,14 +323,26 @@ export const mediaSessionApi = {
       try {
         session = await this.createSession({ robotId, mode: 'MONITOR' });
       } catch (error) {
-        if (signal.aborted || (error as { status?: number }).status !== 409) throw error;
-        session = await findShared();
+        const isConflict =
+          (error as { status?: number })?.status === 409 ||
+          String((error as { message?: string })?.message || '')
+            .toUpperCase()
+            .includes('ROBOT_MEDIA_SESSION_ALREADY_OPEN');
+        if (signal.aborted || !isConflict) throw error;
+        const latest = await this.getSessions();
+        session =
+          latest.find(item => isSharedManualMonitorSession(item, robotId)) ||
+          latest.find(item => isObservableMonitorSession(item, robotId));
         if (!session) throw error;
       }
     }
     if (signal.aborted) throw createAbortError();
-    if (!isSharedManualMonitorSession(session, robotId)) {
+    if (!isObservableMonitorSession(session, robotId)) {
       throw new Error('Chưa có phiên camera phù hợp cho robot này.');
+    }
+    if (session.state === 'RINGING' || (session.state === 'CONNECTING' && !session.staffAccountId)) {
+      session = await this.acceptSession(session.sessionId);
+      if (signal.aborted) throw createAbortError();
     }
     const credentials = await this.waitForObserverToken(session.sessionId, { signal });
     if (!credentials.url || !credentials.token ||

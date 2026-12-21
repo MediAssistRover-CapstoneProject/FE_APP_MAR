@@ -461,17 +461,16 @@ function webSignalHarness(t, initialState = 'running') {
 }
 
 test('web does not schedule a backlog on suspended audio or play it after answering', async t => {
-  const { audio, sos, nodes, setState } = webSignalHarness(t, 'suspended');
+  const { sos, nodes, setState } = webSignalHarness(t, 'suspended');
   for (let i = 0; i < 3; i++) {
     assert.equal((await sos.triggerSosAlertSignal('emergency')).sounded, false);
   }
-  assert.equal(audio.staffAudioStatus(), 'locked');
-  const delayedTest = audio.testStaffAudio();
   sos.stopSosAlertSignal();
   setState('running');
-  assert.equal(await delayedTest, false);
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(nodes.length, 0);
-  assert.equal(audio.staffAudioStatus(), 'ready');
+  assert.equal((await sos.triggerSosAlertSignal('emergency')).sounded, true);
+  assert.equal(nodes.length, 4);
 });
 
 test('web deduplicates alert and incoming call, then detaches all scheduled notes on stop', async t => {
@@ -485,16 +484,113 @@ test('web deduplicates alert and incoming call, then detaches all scheduled note
   assert.equal(nodes.length, 8);
 });
 
-test('Safari interruption discards scheduled notes and allows a single new test after resume', async t => {
+test('Safari interruption discards scheduled notes and only plays new notifications after resume', t => {
   const { audio, nodes, setState } = webSignalHarness(t);
   assert.equal(audio.playStaffTone('delivery'), true);
   setState('interrupted');
   assert.ok(nodes.every(n => n.detached));
   assert.equal(audio.playStaffTone('scan'), false);
-  const testSound = audio.testStaffAudio();
   setState('running');
-  assert.equal(await testSound, true);
+  assert.equal(nodes.length, 2);
+  assert.equal(audio.playStaffTone('notice'), true);
   assert.equal(nodes.length, 4);
+});
+
+test('Staff web hides sound test and wake buttons while keeping live alerts and silent wake lock', async t => {
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const state = { notice: null, alertsUnavailable: false, sessionsUnavailable: false };
+  const { StaffWebSignals } = loadTsModule('src/components/common/StaffWebSignals.web.tsx', {
+    react: React,
+    'react-native': require('react-native-web'),
+    'lucide-react-native': { BellRing: () => null, ChevronRight: () => null, WifiOff: () => null },
+    '../../constants/theme': { Colors: {} },
+    '../../store/useWebAlertStore': { useWebAlertStore: () => state },
+    '../../utils/staffAudio': { playStaffTone() {} },
+  });
+  const render = duty => renderToStaticMarkup(React.createElement(StaffWebSignals, { duty, openInbox() {} }));
+  assert.equal(render(false), '');
+  assert.equal(render(true), '');
+  state.sessionsUnavailable = true;
+  assert.equal(render(false), '');
+  assert.match(render(true), /Chưa kiểm tra được cuộc gọi SOS/);
+  state.sessionsUnavailable = false;
+  state.notice = { kind: 'delivery' };
+  assert.match(render(false), /Có đơn giao mới.*Xem ngay/);
+  state.notice = { kind: 'emergency' };
+  assert.match(render(true), /Cảnh báo khẩn cấp.*Xem ngay/);
+
+  // Verify silent wake lock activates automatically when duty=true and releases on cleanup
+  const prevNav = globalThis.navigator;
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  let requests = 0;
+  let releases = 0;
+  t.after(() => {
+    Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true });
+    Object.defineProperty(globalThis, 'document', { value: prevDoc, configurable: true });
+    Object.defineProperty(globalThis, 'window', { value: prevWin, configurable: true });
+  });
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      onLine: true,
+      wakeLock: {
+        request: async type => {
+          assert.equal(type, 'screen');
+          requests += 1;
+          return {
+            released: false,
+            addEventListener() {},
+            release: async () => { releases += 1; },
+          };
+        },
+      },
+    },
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: { hidden: false, addEventListener() {}, removeEventListener() {} },
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { addEventListener() {}, removeEventListener() {} },
+  });
+
+  const cleanups = [];
+  const fakeReact = {
+    Fragment: Symbol('Fragment'),
+    createElement: () => null,
+    useState: init => [typeof init === 'function' ? init() : init, () => {}],
+    useEffect: fn => {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') cleanups.push(cleanup);
+    },
+  };
+  const { StaffWebSignals: HookSignals } = loadTsModule('src/components/common/StaffWebSignals.web.tsx', {
+    react: fakeReact,
+    'react-native': { StyleSheet: { create: v => v }, Text: 'text', TouchableOpacity: 'button', View: 'view' },
+    'lucide-react-native': { BellRing: () => null, ChevronRight: () => null, WifiOff: () => null },
+    '../../constants/theme': { Colors: {} },
+    '../../store/useWebAlertStore': { useWebAlertStore: () => ({ notice: null, alertsUnavailable: false, sessionsUnavailable: false }) },
+    '../../utils/staffAudio': { playStaffTone() {} },
+  });
+  HookSignals({ duty: false, openInbox() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 0);
+
+  cleanups.splice(0).forEach(fn => fn());
+  HookSignals({ duty: true, openInbox() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 1);
+
+  cleanups.splice(0).forEach(fn => fn());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(releases, 1);
+
+  // Confirm silent wake lock and pointerdown unlock exist in MediaPlayer.web & staffAudio
+  assert.match(readWorkspaceFile('src/components/media/MediaPlayer.web.tsx'), /navigator\.wakeLock\?\.request/);
+  assert.match(readWorkspaceFile('src/utils/staffAudio.ts'), /pointerdown/);
 });
 
 test('Static guards: AlertScreen, SOSCallModal, storage & deliverySignal isolation', () => {

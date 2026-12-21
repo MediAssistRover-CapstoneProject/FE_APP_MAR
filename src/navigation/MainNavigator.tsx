@@ -43,8 +43,7 @@ function StaffTabBar({ state, descriptors, navigation, duty }: BottomTabBarProps
 
   return (
     <>
-    <StaffWebSignals duty={duty} inbox={state.routes[state.index].name === 'Favorites'}
-      openInbox={() => navigation.navigate('Favorites')} />
+    <StaffWebSignals duty={duty} openInbox={() => navigation.navigate('Favorites')} />
     <View style={[styles.dock, { paddingBottom: Math.max(insets.bottom, 7) }]}>
       {state.routes.map((route, index) => {
         const { options } = descriptors[route.key];

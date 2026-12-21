@@ -109,7 +109,7 @@ function showModal(props = {}) {
       Animated: { Value: class {}, timing: noop, sequence: noop, loop: () => ({ start: noop }) },
     },
     'lucide-react-native': {}, 'react-native-safe-area-context': {}, '../../constants/theme': { Colors: {} },
-    '../common/StaffWebSignals': {}, '../../api/modules/alert.api': { alertApi: {
+    '../../api/modules/alert.api': { alertApi: {
       acknowledgeAlert: () => new Promise(() => {}),
     } },
     '../../screens/main/sosAlertSignal': {

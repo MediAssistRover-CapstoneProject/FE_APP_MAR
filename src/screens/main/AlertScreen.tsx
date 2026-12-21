@@ -166,6 +166,11 @@ import {
   mergeBackgroundOpenAlerts,
   pickNextUrgentAlertToPrompt,
 } from './sosAlertWatchdog';
+import {
+  buildRestrictedMapMarker,
+  isRestrictedIntrusionActive,
+  isRestrictedIntrusionUnread,
+} from './restrictedIntrusionHelper';
 
 const MODAL_DISMISS_SETTLE_MS = Platform.OS === 'ios' ? 480 : 120;
 
@@ -354,6 +359,7 @@ export const AlertScreen: React.FC = () => {
   const clearCompletedCall = useSosContextStore((s) => s.clearCompletedCall);
   const setActiveSosIncident = useSosContextStore((s) => s.setActiveSosIncident);
   const clearActiveSosIncident = useSosContextStore((s) => s.clearActiveSosIncident);
+  const setActiveRestrictedZone = useSosContextStore((s) => s.setActiveRestrictedZone);
   const invalidateRouteForIncident = useSosContextStore((s) => s.invalidateRouteForIncident);
 
   const staffMe = useStaffProfileStore((s) => s.staffMe);
@@ -772,26 +778,36 @@ export const AlertScreen: React.FC = () => {
         typeof alertItem.dataJson?.media_session_id === 'string'
           ? alertItem.dataJson.media_session_id.trim()
           : '';
-      const openMonitorSessions = (sessions || []).filter(
-        (s) =>
-          s.robotId === targetRobotId &&
-          s.mode === 'MONITOR' &&
-          (!incidentId || !s.incidentId || s.incidentId === incidentId) &&
-          (s.state === 'RINGING' ||
-            s.state === 'CONNECTING' ||
-            s.state === 'ACTIVE' ||
-            s.state === 'RECONNECTING')
-      );
-      let targetSession =
-        (hintedSessionId
-          ? openMonitorSessions.find((s) => s.sessionId === hintedSessionId)
-          : undefined) ||
-        openMonitorSessions.find(
+      const pickMatchingMonitorSession = (
+        list: MediaSessionResponse[] | null | undefined,
+        allowManualFallback = false
+      ): MediaSessionResponse | undefined => {
+        const candidates = (list || []).filter(
           (s) =>
-            !actorAccountId ||
-            !s.staffAccountId ||
-            s.staffAccountId === actorAccountId
+            s.robotId === targetRobotId &&
+            s.mode === 'MONITOR' &&
+            (incidentId
+              ? s.incidentId === incidentId || (allowManualFallback && !s.incidentId)
+              : !s.incidentId) &&
+            (s.state === 'RINGING' ||
+              s.state === 'CONNECTING' ||
+              s.state === 'ACTIVE' ||
+              s.state === 'RECONNECTING')
         );
+        return (
+          (hintedSessionId
+            ? candidates.find((s) => s.sessionId === hintedSessionId)
+            : undefined) ||
+          candidates.find(
+            (s) =>
+              (!incidentId || s.incidentId === incidentId) &&
+              (!actorAccountId || !s.staffAccountId || s.staffAccountId === actorAccountId)
+          ) ||
+          (allowManualFallback ? candidates.find((s) => !s.incidentId) : undefined)
+        );
+      };
+      let latestSessions = sessions;
+      let targetSession = pickMatchingMonitorSession(sessions, false);
 
       if (!targetSession) {
         try {
@@ -801,29 +817,43 @@ export const AlertScreen: React.FC = () => {
             mode: 'MONITOR',
           });
         } catch (createErr: any) {
-          const friendlyError = classifyCameraMonitorOpenError(
-            createErr,
-            sessions,
-            targetRobotId,
-            currentIncident
-          );
-          if (incidentId) {
-            setCallFeedbackByIncident((prev) => ({
-              ...prev,
-              [incidentId]: friendlyError,
-            }));
+          const isConflict =
+            createErr?.status === 409 ||
+            String(createErr?.message || '')
+              .toUpperCase()
+              .includes('ROBOT_MEDIA_SESSION_ALREADY_OPEN');
+          if (isConflict) {
+            latestSessions = await mediaSessionApi.getSessions().catch(() => sessions);
+            targetSession = pickMatchingMonitorSession(
+              latestSessions,
+              verifiedKind !== 'AUTO_FALL'
+            );
           }
-          setActiveCall({
-            robotId: targetRobotId,
-            robotName: robotDisplayName,
-            mode: 'MONITOR',
-            incidentId,
-            alertId: alertItem.alertId,
-            startedAt: new Date().toISOString(),
-            externalError: friendlyError,
-            alertItem,
-          });
-          return;
+          if (!targetSession) {
+            const friendlyError = classifyCameraMonitorOpenError(
+              createErr,
+              latestSessions,
+              targetRobotId,
+              currentIncident
+            );
+            if (incidentId) {
+              setCallFeedbackByIncident((prev) => ({
+                ...prev,
+                [incidentId]: friendlyError,
+              }));
+            }
+            setActiveCall({
+              robotId: targetRobotId,
+              robotName: robotDisplayName,
+              mode: 'MONITOR',
+              incidentId,
+              alertId: alertItem.alertId,
+              startedAt: new Date().toISOString(),
+              externalError: friendlyError,
+              alertItem,
+            });
+            return;
+          }
         }
       }
 
@@ -2948,10 +2978,31 @@ export const AlertScreen: React.FC = () => {
     [displayAlerts, handoverAlerts, liveIncidents, organizedDeliveryFeed.items, bellReadKeys, sosFeedFilter, nowMs]
   );
 
-  const intrusionKeys = React.useMemo(() => intrusions.map(a => 'zone:' + a.alertId), [intrusions]);
-  const unreadZoneIds = React.useMemo(() => new Set(
-    intrusions.filter(a => !bellReadKeys.includes('zone:' + a.alertId)).map(a => a.alertId)
-  ), [intrusions, bellReadKeys]);
+  const activeIntrusions = React.useMemo(
+    () => intrusions.filter(isRestrictedIntrusionActive),
+    [intrusions]
+  );
+  const intrusionKeys = React.useMemo(
+    () => activeIntrusions.map(a => 'zone:' + a.alertId),
+    [activeIntrusions]
+  );
+  const unreadZoneIds = React.useMemo(
+    () => new Set(activeIntrusions.filter(a => isRestrictedIntrusionUnread(a, bellReadKeys)).map(a => a.alertId)),
+    [activeIntrusions, bellReadKeys]
+  );
+  const handleOpenRestrictedOnMap = useCallback(
+    (targetAlert: AlertResponse) => {
+      if (!targetAlert?.alertId) return;
+      markBellKeysRead(['zone:' + targetAlert.alertId]);
+      const marker = buildRestrictedMapMarker(targetAlert);
+      setActiveRestrictedZone(marker, currentServerUrl, currentAccountKey);
+      navigation.navigate('Home', {
+        focusRestrictedAlertId: targetAlert.alertId,
+        restrictedRequestNonce: Date.now(),
+      });
+    },
+    [markBellKeysRead, setActiveRestrictedZone, currentServerUrl, currentAccountKey, navigation]
+  );
   const bellCandidateIds = React.useMemo(
     () =>
       collectStaffBellCandidateIds({
@@ -3632,7 +3683,7 @@ export const AlertScreen: React.FC = () => {
           )}
           {isFocused && appState === 'active' && <SosFeedFilter value={sosFeedFilter} onChange={setSosFeedFilter}
             counts={{ all: sosUnifiedFeed.totalCount + intrusions.length, unread: sosUnifiedFeed.unreadCount + unreadZoneIds.size,
-              sos: sosUnifiedFeed.sosCount, delivery: sosUnifiedFeed.deliveryCount }} />}
+              sos: sosUnifiedFeed.sosCount + intrusions.length, delivery: sosUnifiedFeed.deliveryCount }} />}
 
           {isFocused && appState === 'active' && (
             <SosNotificationTimeline
@@ -3640,11 +3691,12 @@ export const AlertScreen: React.FC = () => {
               feed={sosUnifiedFeed}
               nowMs={nowMs}
               renderEntry={renderSosNotification}
-              alerts={sosFeedFilter === 'all' || sosFeedFilter === 'unread' ? intrusions : []}
-              error={sosFeedFilter === 'all' || sosFeedFilter === 'unread' ? intrusionError : undefined}
+              alerts={sosFeedFilter === 'delivery' ? [] : intrusions}
+              error={sosFeedFilter === 'delivery' ? undefined : intrusionError}
               onRefresh={refreshIntrusions}
               onUpdate={updateIntrusion}
               onRead={id => markBellKeysRead(['zone:' + id])}
+              onOpenRestrictedOnMap={handleOpenRestrictedOnMap}
               unreadIds={sosFeedFilter === 'unread' ? unreadZoneIds : undefined}
               emptyState={
                 <View style={styles.emptyContainer}>

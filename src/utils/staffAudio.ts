@@ -8,30 +8,12 @@ const tones = {
   error: [[494, 0, .12, .18], [330, .12, .17, .2]],
 } as const;
 type Tone = keyof typeof tones;
-type AudioStatus = 'unsupported' | 'locked' | 'ready';
 let context: AudioContext | undefined;
 const active = new Map<OscillatorNode, GainNode>();
-const listeners = new Set<() => void>();
-let generation = 0;
-let failed = false;
 let pendingResume = false;
 
 function constructorForAudio() {
   return globalThis.AudioContext || (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-}
-
-function update() {
-  listeners.forEach(listener => listener());
-}
-
-export function watchStaffAudio(listener: () => void) {
-  listeners.add(listener);
-  return () => { listeners.delete(listener); };
-}
-
-export function staffAudioStatus(): AudioStatus {
-  if (!constructorForAudio()) return 'unsupported';
-  return !failed && context?.state === 'running' ? 'ready' : 'locked';
 }
 
 export function vibrateWeb(pattern: number | number[]): boolean {
@@ -50,14 +32,13 @@ function detach(osc: OscillatorNode, gain: GainNode) {
 }
 
 export function stopStaffTones() {
-  generation++;
   active.forEach((gain, osc) => {
     try { osc.stop(); } catch {}
     detach(osc, gain);
   });
 }
 
-export function unlockStaffAudio() {
+function unlockStaffAudio() {
   const AudioCtor = constructorForAudio();
   if (!AudioCtor || (typeof document !== 'undefined' && document.hidden)) return;
   try {
@@ -65,31 +46,24 @@ export function unlockStaffAudio() {
       const next = new AudioCtor();
       context = next;
       next.onstatechange = () => {
-        if (context !== next) return;
-        if (next.state !== 'running') stopStaffTones();
-        update();
+        if (context === next && next.state !== 'running') stopStaffTones();
       };
-      update();
     }
     // Safari also enters "interrupted" on lock or after changing apps.
     if (context.state !== 'running') {
       const current = context;
       pendingResume = true;
       void current.resume().catch(() => {}).finally(() => {
-        if (current === context) {
-          pendingResume = false;
-          update();
-        }
+        if (current === context) pendingResume = false;
       });
     }
   } catch {
     pendingResume = false;
-    update();
   }
 }
 
 export function installStaffAudio() {
-  const gestures = ['touchend', 'click', 'keydown'];
+  const gestures = ['pointerdown', 'touchend', 'click', 'keydown'];
   const stop = () => {
     stopStaffTones();
     vibrateWeb(0);
@@ -139,35 +113,9 @@ export function playStaffTone(kind: Tone): boolean {
       osc.start(start);
       osc.stop(start + duration + .02);
     }
-    failed = false;
-    update();
     return true;
   } catch {
     stopStaffTones();
-    failed = true;
-    update();
     return false;
   }
-}
-
-// Only an explicit test can wait briefly for resume. Ending a ring invalidates it too.
-export async function testStaffAudio(): Promise<boolean> {
-  stopStaffTones();
-  const request = generation;
-  unlockStaffAudio();
-  if (!context) return false;
-  if (context.state !== 'running') {
-    await new Promise<void>(resolve => {
-      const finish = () => {
-        unsubscribe();
-        clearTimeout(timer);
-        resolve();
-      };
-      const timer = setTimeout(finish, 1200);
-      const unsubscribe = watchStaffAudio(() => {
-        if (context?.state === 'running' || request !== generation) finish();
-      });
-    });
-  }
-  return request === generation && context?.state === 'running' && playStaffTone('notice');
 }

@@ -14,6 +14,7 @@ import {
   Clock,
   Navigation,
   RefreshCw,
+  ShieldAlert,
 } from 'lucide-react-native';
 import { useNavigation } from '@react-navigation/native';
 import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
@@ -23,7 +24,7 @@ import { apiClient } from '../../api/client';
 import { incidentApi } from '../../api/modules/incident.api';
 import { alertApi, isRestrictedIntrusion } from '../../api/modules/alert.api';
 import { userMessage } from '../../api/userMessage';
-import { IncidentResponse } from '../../api/types';
+import { AlertResponse, IncidentResponse } from '../../api/types';
 import { MainTabParamList } from '../../types/navigation';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useStaffProfileStore } from '../../store/useStaffProfileStore';
@@ -31,6 +32,10 @@ import { useSosDutyStore } from '../../store/useSosDutyStore';
 import { useSosContextStore } from '../../store/useSosContextStore';
 import { classifyEmergencyAlertKind } from './sosDecision';
 import { evaluateStaffSosDutyAccess } from './staffSosDuty';
+import {
+  buildRestrictedMapMarker,
+  parseRestrictedIntrusionAlert,
+} from './restrictedIntrusionHelper';
 
 export const IncidentScreen: React.FC = () => {
   const navigation = useNavigation<BottomTabNavigationProp<MainTabParamList>>();
@@ -39,6 +44,7 @@ export const IncidentScreen: React.FC = () => {
   const shifts = useStaffProfileStore((s) => s.shifts);
   const rooms = useSosDutyStore((s) => s.rooms);
   const setActiveSosIncident = useSosContextStore((s) => s.setActiveSosIncident);
+  const setActiveRestrictedZone = useSosContextStore((s) => s.setActiveRestrictedZone);
 
   const isSosDuty = useMemo(
     () =>
@@ -53,21 +59,24 @@ export const IncidentScreen: React.FC = () => {
 
   const [filter, setFilter] = useState<'all' | 'pending' | 'resolved'>('all');
   const [incidents, setIncidents] = useState<IncidentResponse[]>([]);
+  const [restrictedAlerts, setRestrictedAlerts] = useState<AlertResponse[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const fetchIncidents = useCallback(async () => {
     if (!isSosDuty) {
       setIncidents([]);
+      setRestrictedAlerts([]);
       setLoadError(null);
       return;
     }
     setIsLoading(true);
     setLoadError(null);
     try {
-      const [listResult, alertsResult] = await Promise.all([
+      const [listResult, alertsResult, restrictedFeed] = await Promise.all([
         incidentApi.getAllIncidents().catch(() => [] as IncidentResponse[]),
         alertApi.getAllAlerts().catch(() => []),
+        alertApi.getRestrictedIntrusionFeed(50).catch(() => [] as AlertResponse[]),
       ]);
 
       const byId = new Map<string, IncidentResponse>();
@@ -99,9 +108,11 @@ export const IncidentScreen: React.FC = () => {
           new Date(b.occurredAt || 0).getTime() - new Date(a.occurredAt || 0).getTime()
       );
       setIncidents(merged);
+      setRestrictedAlerts(restrictedFeed.filter(isRestrictedIntrusion));
     } catch (err: any) {
       setLoadError(userMessage(err, 'Không thể tải sự cố. Vui lòng thử lại.'));
       setIncidents([]);
+      setRestrictedAlerts([]);
     } finally {
       setIsLoading(false);
     }
@@ -110,27 +121,51 @@ export const IncidentScreen: React.FC = () => {
   useEffect(() => {
     if (!isSosDuty) {
       setIncidents([]);
+      setRestrictedAlerts([]);
       setLoadError(null);
       return;
     }
     fetchIncidents();
   }, [isSosDuty, fetchIncidents]);
 
-  const filteredIncidents = useMemo(
+  const timelineEntries = useMemo(() => {
+    const incidentEntries = incidents.map((incident) => ({
+      kind: 'INCIDENT' as const,
+      id: `inc:${incident.incidentId}`,
+      timestampMs: Date.parse(incident.occurredAt || '') || 0,
+      isResolved: ['RESOLVED', 'CLOSED', 'FALSE_ALARM'].includes(incident.status),
+      incident,
+    }));
+    const restrictedEntries = restrictedAlerts
+      .filter(isRestrictedIntrusion)
+      .map((alert) => {
+        const parsed = parseRestrictedIntrusionAlert(alert);
+        return {
+          kind: 'RESTRICTED' as const,
+          id: `zone:${alert.alertId}`,
+          timestampMs: parsed.timestampMs,
+          isResolved: parsed.isTerminal,
+          alert,
+          parsed,
+        };
+      });
+    return [...incidentEntries, ...restrictedEntries].sort(
+      (a, b) => b.timestampMs - a.timestampMs
+    );
+  }, [incidents, restrictedAlerts]);
+
+  const filteredEntries = useMemo(
     () =>
-      incidents.filter((item) => {
-        const resolved = ['RESOLVED', 'CLOSED', 'FALSE_ALARM'].includes(item.status);
-        if (filter === 'pending') return !resolved;
-        if (filter === 'resolved') return resolved;
+      timelineEntries.filter((entry) => {
+        if (filter === 'pending') return !entry.isResolved;
+        if (filter === 'resolved') return entry.isResolved;
         return true;
       }),
-    [filter, incidents]
+    [filter, timelineEntries]
   );
 
-  const pendingCount = incidents.filter(
-    (item) => !['RESOLVED', 'CLOSED', 'FALSE_ALARM'].includes(item.status)
-  ).length;
-  const resolvedCount = incidents.length - pendingCount;
+  const pendingCount = timelineEntries.filter((entry) => !entry.isResolved).length;
+  const resolvedCount = timelineEntries.length - pendingCount;
 
   const getIncidentTitle = (type?: string) => {
     switch (type) {
@@ -176,7 +211,7 @@ export const IncidentScreen: React.FC = () => {
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
         <View style={styles.filterRow}>
           {([
-            { id: 'all', label: `Tất cả (${incidents.length})` },
+            { id: 'all', label: `Tất cả (${timelineEntries.length})` },
             { id: 'pending', label: `Đang xử lý (${pendingCount})` },
             { id: 'resolved', label: `Đã giải quyết (${resolvedCount})` },
           ] as const).map((tab) => (
@@ -198,10 +233,97 @@ export const IncidentScreen: React.FC = () => {
         <View style={styles.listContainer}>
           {isLoading && <ActivityIndicator size="small" color={Colors.primary} />}
           {!isLoading && loadError && <Text style={styles.emptyText}>{loadError}</Text>}
-          {!isLoading && !loadError && filteredIncidents.length === 0 && (
+          {!isLoading && !loadError && filteredEntries.length === 0 && (
             <Text style={styles.emptyText}>Chưa có sự cố trong mục này.</Text>
           )}
-          {filteredIncidents.map((incident) => {
+          {filteredEntries.map((entry) => {
+            if (entry.kind === 'RESTRICTED') {
+              const { alert, parsed } = entry;
+              const isResolved = parsed.isTerminal;
+              const time = parsed.timestampMs
+                ? new Date(parsed.timestampMs).toLocaleString('vi-VN')
+                : 'Chưa có thời gian';
+              const location = parsed.personLocation
+                ? `X ${parsed.personLocation.xM.toFixed(2)} · Y ${parsed.personLocation.yM.toFixed(2)}`
+                : parsed.zoneName;
+              const badgeColor = isResolved
+                ? parsed.isFalseAlarm
+                  ? '#92400E'
+                  : Colors.successText
+                : Colors.danger;
+              const badgeBg = isResolved
+                ? parsed.isFalseAlarm
+                  ? '#FFFBEB'
+                  : Colors.successSurface
+                : Colors.dangerSurface;
+
+              return (
+                <View
+                  key={entry.id}
+                  style={[
+                    styles.incidentCard,
+                    !isResolved && styles.incidentCardHigh,
+                  ]}
+                >
+                  <View style={styles.incidentCardHeader}>
+                    <View style={styles.cardIdentity}>
+                      <Text style={styles.incidentTitle}>
+                        Xâm nhập vùng cấm: {parsed.zoneName}
+                      </Text>
+                      <Text style={styles.metaText}>{time}</Text>
+                    </View>
+                    <View style={[styles.statusBadge, { backgroundColor: badgeBg }]}>
+                      {isResolved ? (
+                        <CheckCircle2 size={13} color={badgeColor} />
+                      ) : (
+                        <Clock size={13} color={badgeColor} />
+                      )}
+                      <Text style={[styles.statusBadgeText, { color: badgeColor }]}>
+                        {parsed.statusLabel}
+                      </Text>
+                    </View>
+                  </View>
+                  <View style={styles.metaRow}>
+                    <MapPin size={14} color={Colors.textSecondary} />
+                    <Text style={styles.metaText}>{location}</Text>
+                    <ShieldAlert size={14} color={Colors.textSecondary} />
+                    <Text style={styles.metaText}>
+                      {parsed.robotId ? 'Đã gắn robot' : 'Vùng cấm tuần tra'}
+                    </Text>
+                  </View>
+                  <Text style={styles.incidentDesc}>
+                    {userMessage(alert.message, 'Phát hiện người đi vào khu vực vùng cấm.')}
+                  </Text>
+                  {parsed.reviewReason ? (
+                    <Text style={styles.metaText}>Lý do ghi nhận: {parsed.reviewReason}</Text>
+                  ) : null}
+                  <TouchableOpacity
+                    style={styles.mapBtn}
+                    accessibilityRole="button"
+                    onPress={() => {
+                      const marker = buildRestrictedMapMarker(alert);
+                      setActiveRestrictedZone(
+                        marker,
+                        apiClient.getBaseUrl(),
+                        user?.accountId || user?.username
+                      );
+                      navigation.navigate('Home', {
+                        focusRestrictedAlertId: alert.alertId,
+                        restrictedRequestNonce: Date.now(),
+                      });
+                    }}
+                    activeOpacity={0.85}
+                  >
+                    <Navigation size={14} color={Colors.primary} />
+                    <Text style={styles.mapBtnText}>
+                      {isResolved ? 'Xem lại vị trí trên bản đồ' : 'Xem vị trí trên bản đồ'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              );
+            }
+
+            const { incident } = entry;
             const isHigh =
               incident.severity === 'CRITICAL' ||
               incident.incidentType === 'SUSPECTED_FALL' ||

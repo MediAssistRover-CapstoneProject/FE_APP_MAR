@@ -1,7 +1,14 @@
 import { NavigatorScreenParams } from '@react-navigation/native';
 
 export type MainTabParamList = {
-  Home: { focusSosIncidentId?: string; sosRequestNonce?: number } | undefined;
+  Home:
+    | {
+        focusSosIncidentId?: string;
+        sosRequestNonce?: number;
+        focusRestrictedAlertId?: string;
+        restrictedRequestNonce?: number;
+      }
+    | undefined;
   Explore:
     | {
         focusJobId?: string;

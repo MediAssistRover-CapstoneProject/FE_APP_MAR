@@ -45,6 +45,7 @@ import {
 import { RobotCameraStreamView } from '../camera/RobotCameraStreamView';
 import { BATTERY_REFRESH_INTERVAL_MS, MQTT_PREVIEW_POLL_MS } from '../../api/pollingPolicy';
 import {
+  isObservableMonitorSession,
   isSharedManualMonitorSession,
   mediaSessionApi,
 } from '../../api/modules/mediaSession.api';
@@ -234,6 +235,26 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
               createErr?.status === 409 ||
               String(createErr?.message || '').includes('ROBOT_MEDIA_SESSION_ALREADY_OPEN')
             ) {
+              const latestSessions = await mediaSessionApi
+                .getSessions(viewerAuth.token)
+                .catch(() => []);
+              if (!isMounted) return null;
+              let fallbackSession =
+                latestSessions.find((s) => isSharedManualMonitorSession(s, robot.robotId)) ||
+                latestSessions.find((s) => isObservableMonitorSession(s, robot.robotId));
+              if (
+                fallbackSession &&
+                (fallbackSession.state === 'RINGING' ||
+                  (fallbackSession.state === 'CONNECTING' && !fallbackSession.staffAccountId))
+              ) {
+                fallbackSession = await mediaSessionApi
+                  .acceptSession(fallbackSession.sessionId, viewerAuth.token)
+                  .catch(() => undefined);
+                if (!isMounted) return null;
+              }
+              if (fallbackSession && isObservableMonitorSession(fallbackSession, robot.robotId)) {
+                return fallbackSession;
+              }
               setCallStatus('ERROR');
               setErrorMsg('Camera đang được sử dụng. Vui lòng thử lại sau.');
               setIsNegotiating(false);
@@ -288,7 +309,7 @@ export const BackendRobotMonitorModal: React.FC<Props> = ({
           throw new Error('Máy chủ chưa cho phép kết nối camera.');
         }
 
-        if (web && (!isSharedManualMonitorSession(activeSession, robot.robotId) ||
+        if (web && (!isObservableMonitorSession(activeSession, robot.robotId) ||
             (creds.session && (creds.session.sessionId !== activeSession.sessionId ||
               creds.session.robotId !== robot.robotId || creds.session.mode !== 'MONITOR')))) {
           throw new Error('Thông tin phiên không khớp với camera đã chọn.');

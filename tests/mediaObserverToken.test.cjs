@@ -471,3 +471,74 @@ test('Contract checks across BackendRobotMonitorModal, AlertScreen, and MediaCal
   assert.match(callSrc, /if \(mode === 'MONITOR' && !incidentId\)/);
   assert.match(html, /attachRobotVideoTrack/);
 });
+
+test('openRobotObserver falls back on 409 to an observable incident MONITOR session and accepts RINGING first', async () => {
+  const { mediaSessionApi: api } = createMediaSessionModule(() => assert.fail('unexpected POST'));
+  const incidentMonitor = {
+    sessionId: VALID_SESSION_ID,
+    robotId: 'robot-A',
+    incidentId: 'inc-fall-1',
+    mode: 'MONITOR',
+    state: 'RINGING',
+    staffAccountId: null,
+  };
+  const manualMonitor = {
+    sessionId: '33333333-3333-4333-8333-333333333333',
+    robotId: 'robot-A',
+    incidentId: null,
+    mode: 'MONITOR',
+    state: 'ACTIVE',
+    staffAccountId: 'staff-other',
+  };
+
+  let acceptedId = null;
+  let tokenSessionId = null;
+  let lists = 0;
+  api.getSessions = async () => (++lists === 1 ? [] : [incidentMonitor]);
+  api.createSession = async () => {
+    throw Object.assign(new Error('ROBOT_MEDIA_SESSION_ALREADY_OPEN'), { status: 409 });
+  };
+  api.acceptSession = async (id) => {
+    acceptedId = id;
+    return { ...incidentMonitor, state: 'CONNECTING', staffAccountId: 'acc-1' };
+  };
+  api.waitForObserverToken = async (id) => {
+    tokenSessionId = id;
+    return {
+      url: 'wss://camera.example.test',
+      token: 'obs-token',
+      session: { ...incidentMonitor, state: 'ACTIVE', staffAccountId: 'acc-1' },
+    };
+  };
+
+  const signal = new AbortController().signal;
+  const res = await api.openRobotObserver('robot-A', signal);
+  assert.equal(acceptedId, incidentMonitor.sessionId);
+  assert.equal(tokenSessionId, incidentMonitor.sessionId);
+  assert.equal(res.sessionId, incidentMonitor.sessionId);
+
+  // When both manual MONITOR and incident MONITOR exist on 409, manual MONITOR wins
+  lists = 0;
+  acceptedId = null;
+  api.getSessions = async () => (++lists === 1 ? [] : [incidentMonitor, manualMonitor]);
+  api.waitForObserverToken = async (id) => {
+    tokenSessionId = id;
+    return { url: 'wss://camera.example.test', token: 'obs-token', session: manualMonitor };
+  };
+  const resManual = await api.openRobotObserver('robot-A', signal);
+  assert.equal(acceptedId, null);
+  assert.equal(tokenSessionId, manualMonitor.sessionId);
+  assert.equal(resManual.sessionId, manualMonitor.sessionId);
+});
+
+test('AlertScreen and BackendRobotMonitorModal enforce strict incident matching and 409 recovery', () => {
+  const alertSrc = readWorkspaceFile('src/screens/main/AlertScreen.tsx');
+  assert.match(alertSrc, /pickMatchingMonitorSession/);
+  assert.match(alertSrc, /s\.incidentId === incidentId \|\| \(allowManualFallback && !s\.incidentId\)/);
+  assert.match(alertSrc, /verifiedKind !== 'AUTO_FALL'/);
+  assert.match(alertSrc, /if \(isConflict\)\s*\{\s*latestSessions = await mediaSessionApi\.getSessions\(\)/);
+
+  const monitorSrc = readWorkspaceFile('src/components/map/BackendRobotMonitorModal.tsx');
+  assert.match(monitorSrc, /isObservableMonitorSession/);
+  assert.match(monitorSrc, /latestSessions\.find\(\(s\) => isSharedManualMonitorSession\(s, robot\.robotId\)\)\s*\|\|\s*latestSessions\.find\(\(s\) => isObservableMonitorSession\(s, robot\.robotId\)\)/);
+});

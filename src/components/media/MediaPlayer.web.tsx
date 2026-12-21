@@ -21,6 +21,8 @@ export const MediaPlayer = forwardRef<MediaPlayerHandle, MediaPlayerProps>(funct
 
   useEffect(() => {
     let disposed = false;
+    let wakeLock: WakeLockSentinel | undefined;
+    let wakeLockPending = false;
     const video = videoRef.current;
     const audio = audioRef.current;
     if (!video) return;
@@ -28,8 +30,46 @@ export const MediaPlayer = forwardRef<MediaPlayerHandle, MediaPlayerProps>(funct
       listener.current({ type: 'status', status: 'ERROR', error: 'Trình duyệt chưa hỗ trợ cuộc gọi trực tiếp. Hãy mở trang HTTPS trong Safari hoặc Chrome.' });
       return;
     }
+    const acquireWakeLock = async () => {
+      if (
+        disposed ||
+        typeof navigator === 'undefined' ||
+        typeof document === 'undefined' ||
+        document.hidden ||
+        wakeLockPending ||
+        (wakeLock && !wakeLock.released) ||
+        typeof navigator.wakeLock?.request !== 'function'
+      ) {
+        return;
+      }
+      wakeLockPending = true;
+      try {
+        const lock = await navigator.wakeLock.request('screen');
+        if (disposed || document.hidden) {
+          void lock.release().catch(() => {});
+          return;
+        }
+        wakeLock = lock;
+        lock.addEventListener('release', () => {
+          if (wakeLock === lock) wakeLock = undefined;
+        }, { once: true });
+      } catch {
+        // Silent fallback when browser denies wake lock
+      } finally {
+        wakeLockPending = false;
+      }
+    };
+    const releaseWakeLock = () => {
+      const current = wakeLock;
+      wakeLock = undefined;
+      void current?.release().catch(() => {});
+    };
+    const onVisibility = () => {
+      if (!document.hidden && !disposed) void acquireWakeLock();
+    };
     const leave = () => {
       disposed = true;
+      releaseWakeLock();
       room.current?.close();
       room.current = null;
     };
@@ -37,6 +77,8 @@ export const MediaPlayer = forwardRef<MediaPlayerHandle, MediaPlayerProps>(funct
       leave();
       listener.current({ type: 'status', status: 'ERROR', error: 'Đã rời phiên. Nhấn Thử lại để kết nối.' });
     };
+    void acquireWakeLock();
+    document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pagehide', pageHidden);
     // Only load LiveKit for staff who actually open a camera or answer an SOS.
     void import('./webRoom').then(({ startWebRoom }) => {
@@ -49,6 +91,7 @@ export const MediaPlayer = forwardRef<MediaPlayerHandle, MediaPlayerProps>(funct
       if (!disposed) listener.current({ type: 'status', status: 'ERROR', error: 'Không thể tải trình phát camera. Tải lại trang và thử lại.' });
     });
     return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', pageHidden);
       leave();
     };

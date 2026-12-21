@@ -33,6 +33,8 @@ import { scheduleApi } from '../../api/modules/schedule.api';
 import { facilityApi } from '../../api/modules/facility.api';
 import { dispatchApi } from '../../api/modules/dispatch.api';
 import { incidentApi } from '../../api/modules/incident.api';
+import { alertApi, isRestrictedIntrusion } from '../../api/modules/alert.api';
+import { buildRestrictedMapMarker } from './restrictedIntrusionHelper';
 import { apiClient } from '../../api/client';
 import { userMessage } from '../../api/userMessage';
 import {
@@ -130,6 +132,7 @@ import {
   Send,
   UserCheck,
   Bot,
+  ShieldAlert,
   X,
   Package,
 } from 'lucide-react-native';
@@ -390,8 +393,14 @@ export const MapScreen: React.FC = () => {
   );
   const setActiveSosIncident = useSosContextStore((state) => state.setActiveSosIncident);
   const clearActiveSosIncident = useSosContextStore((state) => state.clearActiveSosIncident);
+  const activeRestrictedZone = useSosContextStore(
+    (state) => state.activeRestrictedByUserScope[activeUserScopeKey] || null
+  );
+  const setActiveRestrictedZone = useSosContextStore((state) => state.setActiveRestrictedZone);
+  const clearActiveRestrictedZone = useSosContextStore((state) => state.clearActiveRestrictedZone);
   const clearCompletedCall = useSosContextStore((state) => state.clearCompletedCall);
   const invalidateRouteForIncident = useSosContextStore((state) => state.invalidateRouteForIncident);
+  const [isResolvingRestrictedOnMap, setIsResolvingRestrictedOnMap] = useState(false);
 
   const handleSelectBackendEndpoint = useCallback((endpoint: EndpointResponse) => {
     setSelectedEndpointId(endpoint.endpointId);
@@ -1137,6 +1146,87 @@ export const MapScreen: React.FC = () => {
       setSosRouteReloadTick((t) => t + 1);
     }
   }, [route.params?.focusSosIncidentId, route.params?.sosRequestNonce]);
+
+  // Nhận điều hướng từ cảnh báo vùng cấm (AlertScreen / IncidentScreen) để đồng bộ vị trí ghim mới nhất
+  useEffect(() => {
+    const alertId = route.params?.focusRestrictedAlertId;
+    if (!alertId || !authToken || !canViewRobotCamera) return;
+    let cancelled = false;
+    void alertApi
+      .getAlertDetail(alertId)
+      .then((detail) => {
+        if (cancelled || !detail || detail.alertId !== alertId || !isRestrictedIntrusion(detail)) {
+          return;
+        }
+        setActiveRestrictedZone(
+          buildRestrictedMapMarker(detail),
+          serverUrlRef.current,
+          accountKeyRef.current
+        );
+      })
+      .catch(() => {
+        // Giữ nguyên ghim vùng cấm đã nạp trong store nếu không đủ quyền lấy lại detail (ví dụ 403)
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    route.params?.focusRestrictedAlertId,
+    route.params?.restrictedRequestNonce,
+    authToken,
+    canViewRobotCamera,
+    setActiveRestrictedZone,
+  ]);
+
+  // Tự chuyển sang đúng bản đồ của vùng cấm đang ghim
+  useEffect(() => {
+    if (!canViewRobotCamera || !activeRestrictedZone?.mapId) return;
+    if (activeMap?.mapId === activeRestrictedZone.mapId) return;
+    const targetMap = availableMaps.find((m) => m.mapId === activeRestrictedZone.mapId);
+    if (targetMap) {
+      handleSelectBackendMap(targetMap);
+    }
+  }, [
+    canViewRobotCamera,
+    activeRestrictedZone?.alertId,
+    activeRestrictedZone?.mapId,
+    activeMap?.mapId,
+    availableMaps,
+    handleSelectBackendMap,
+  ]);
+
+  const handleResolveRestrictedOnMap = useCallback(async () => {
+    if (!activeRestrictedZone || isResolvingRestrictedOnMap) return;
+    setIsResolvingRestrictedOnMap(true);
+    try {
+      if (activeRestrictedZone.status === 'OPEN') {
+        await alertApi.acknowledgeAlert(activeRestrictedZone.alertId);
+      }
+      const resolved = await alertApi.resolveAlert(activeRestrictedZone.alertId);
+      setActiveRestrictedZone(
+        buildRestrictedMapMarker(resolved),
+        currentServerUrl,
+        currentAccountKey
+      );
+      Alert.alert(
+        'Đã hoàn tất xử lý',
+        'Cảnh báo vùng cấm đã được giải quyết và lưu vào lịch sử.'
+      );
+    } catch (err) {
+      Alert.alert(
+        'Chưa thể cập nhật',
+        userMessage(err, 'Không thể hoàn tất cảnh báo vùng cấm.')
+      );
+    } finally {
+      setIsResolvingRestrictedOnMap(false);
+    }
+  }, [
+    activeRestrictedZone,
+    isResolvingRestrictedOnMap,
+    setActiveRestrictedZone,
+    currentServerUrl,
+    currentAccountKey,
+  ]);
 
   // Tự động đồng bộ sự cố nghi té ngã OPEN / SOS IN_PROGRESS khi mở Bản đồ và bắt cập nhật RGB-D muộn
   useEffect(() => {
@@ -2214,6 +2304,118 @@ export const MapScreen: React.FC = () => {
             </View>
           ) : null}
 
+          {/* Thẻ cảnh báo vùng cấm đang ghim trên bản đồ */}
+          {canViewRobotCamera && activeRestrictedZone ? (
+            <View
+              style={[
+                styles.sosRouteCard,
+                activeRestrictedZone.isFalseAlarm
+                  ? styles.sosRouteCardWarning
+                  : styles.sosRouteCardError,
+              ]}
+            >
+              <View style={styles.sosRouteHeaderRow}>
+                <ShieldAlert
+                  size={16}
+                  color={activeRestrictedZone.isFalseAlarm ? '#B45309' : '#DC2626'}
+                />
+                <Text
+                  style={[
+                    styles.sosRouteTitle,
+                    { color: activeRestrictedZone.isFalseAlarm ? '#92400E' : '#991B1B' },
+                  ]}
+                  numberOfLines={2}
+                >
+                  Xâm nhập vùng cấm · {activeRestrictedZone.zoneName}
+                </Text>
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel="Đóng ghim vùng cấm"
+                  hitSlop={10}
+                  onPress={() =>
+                    clearActiveRestrictedZone(
+                      activeRestrictedZone.alertId,
+                      currentServerUrl,
+                      currentAccountKey
+                    )
+                  }
+                >
+                  <X size={16} color="#64748B" />
+                </TouchableOpacity>
+              </View>
+              <Text style={styles.sosRouteMeta}>
+                Trạng thái: {activeRestrictedZone.statusLabel}
+              </Text>
+              <Text style={styles.sosRouteMeta}>
+                {activeRestrictedZone.xM !== null && activeRestrictedZone.yM !== null
+                  ? `Tọa độ: X ${activeRestrictedZone.xM.toFixed(2)}m · Y ${activeRestrictedZone.yM.toFixed(2)}m${
+                      activeRestrictedZone.rangeM !== null
+                        ? ` · Cách camera ${activeRestrictedZone.rangeM.toFixed(2)}m`
+                        : ''
+                    }`
+                  : 'Đang đánh dấu theo tâm vùng cấm trên bản đồ.'}
+              </Text>
+              {activeRestrictedZone.reviewReason ? (
+                <Text style={styles.sosRouteSubHint}>
+                  Lý do: {activeRestrictedZone.reviewReason}
+                </Text>
+              ) : null}
+              <View style={styles.sosRouteActions}>
+                {(activeRestrictedZone.robotId || robotData) ? (
+                  <TouchableOpacity
+                    style={styles.sosRouteRetryBtn}
+                    onPress={() => setShowRobotMonitor(true)}
+                    activeOpacity={0.85}
+                    accessibilityRole="button"
+                  >
+                    <Video size={13} color="#0369A1" />
+                    <Text style={[styles.sosRouteRetryText, { color: '#0369A1' }]}>
+                      Xem camera
+                    </Text>
+                  </TouchableOpacity>
+                ) : null}
+                {activeRestrictedZone.status === 'OPEN' ||
+                activeRestrictedZone.status === 'ACKNOWLEDGED' ? (
+                  <TouchableOpacity
+                    style={[
+                      styles.sosRouteCompleteBtn,
+                      isResolvingRestrictedOnMap && { opacity: 0.65 },
+                    ]}
+                    onPress={() => void handleResolveRestrictedOnMap()}
+                    disabled={isResolvingRestrictedOnMap}
+                    activeOpacity={0.85}
+                    accessibilityRole="button"
+                  >
+                    {isResolvingRestrictedOnMap ? (
+                      <ActivityIndicator size="small" color="#FFFFFF" />
+                    ) : (
+                      <>
+                        <CheckCircle2 size={13} color="#FFFFFF" />
+                        <Text style={styles.sosRouteCompleteText}>Hoàn tất xử lý</Text>
+                      </>
+                    )}
+                  </TouchableOpacity>
+                ) : null}
+                <TouchableOpacity
+                  style={styles.sosRouteRetryBtn}
+                  onPress={() =>
+                    clearActiveRestrictedZone(
+                      activeRestrictedZone.alertId,
+                      currentServerUrl,
+                      currentAccountKey
+                    )
+                  }
+                  activeOpacity={0.85}
+                  accessibilityRole="button"
+                >
+                  <Text style={[styles.sosRouteRetryText, { color: '#475569' }]}>
+                    Đóng ghim
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          ) : null}
+
           {/* Map Viewer */}
           <View style={styles.mapInnerContainer}>
             {activeMap ? (
@@ -2231,6 +2433,7 @@ export const MapScreen: React.FC = () => {
                 poseEpoch={poseEpoch}
                 plannedPath={robotSnapshot?.navigationPlan?.points || null}
                 sosRoute={renderableSosRoute}
+                restrictedMarker={canViewRobotCamera ? activeRestrictedZone : null}
               />
             ) : isLoadingFacility ? (
               <View style={styles.backendMapState}>

@@ -28,6 +28,7 @@ import {
   ZoneDto,
 } from '../../api/types';
 import { normalizeRobotPose } from './robotPose';
+import type { RestrictedMapMarker } from '../../screens/main/restrictedIntrusionHelper';
 import { SosRenderableRoute } from './sosResponseRoute';
 import {
   analyzeSlamMapGeometry,
@@ -87,6 +88,7 @@ interface BackendHospitalMapProps {
   plannedPath?: MapPlanPoint[] | null;
   patrolWaypoints?: PatrolMapWaypoint[] | null;
   sosRoute?: SosRenderableRoute | null;
+  restrictedMarker?: RestrictedMapMarker | null;
 }
 
 interface MapPoint {
@@ -392,6 +394,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
   plannedPath,
   patrolWaypoints,
   sosRoute,
+  restrictedMarker,
 }) => {
   const [isLoadingImage, setIsLoadingImage] = useState(true);
   const [imageFailed, setImageFailed] = useState(false);
@@ -531,6 +534,12 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
     }
     return sosRoute;
   }, [map.mapId, sosRoute]);
+
+  const validRestrictedMarker = useMemo(() => {
+    if (!restrictedMarker) return null;
+    if (restrictedMarker.mapId && restrictedMarker.mapId !== map.mapId) return null;
+    return restrictedMarker;
+  }, [map.mapId, restrictedMarker]);
 
   const presentationFeatures = presentation?.document?.features || [];
   const hasPresentation = presentationFeatures.length > 0;
@@ -1085,9 +1094,35 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
             (endpoint) => endpoint.zoneId === zone.zoneId
           );
           const isKeepOut = zone.zoneType === 'KEEP_OUT';
-          const strokeColor = isKeepOut ? '#EF4444' : '#0284C7';
-          const innerDashColor = isKeepOut ? '#FCA5A5' : '#38BDF8';
-          const badgeBg = isKeepOut ? 'rgba(153, 27, 27, 0.90)' : 'rgba(3, 105, 161, 0.90)';
+          const isFocusedRestrictedZone = Boolean(
+            validRestrictedMarker &&
+              ((validRestrictedMarker.zoneId && zone.zoneId === validRestrictedMarker.zoneId) ||
+                (!validRestrictedMarker.zoneId &&
+                  validRestrictedMarker.zoneName &&
+                  (zone.zoneName || '').trim().toLowerCase() ===
+                    validRestrictedMarker.zoneName.trim().toLowerCase()))
+          );
+          const strokeColor = isFocusedRestrictedZone
+            ? validRestrictedMarker?.isFalseAlarm
+              ? '#D97706'
+              : '#DC2626'
+            : isKeepOut
+            ? '#EF4444'
+            : '#0284C7';
+          const innerDashColor = isFocusedRestrictedZone
+            ? validRestrictedMarker?.isFalseAlarm
+              ? '#FDE68A'
+              : '#FECACA'
+            : isKeepOut
+            ? '#FCA5A5'
+            : '#38BDF8';
+          const badgeBg = isFocusedRestrictedZone
+            ? validRestrictedMarker?.isFalseAlarm
+              ? 'rgba(180, 83, 9, 0.95)'
+              : 'rgba(185, 28, 28, 0.96)'
+            : isKeepOut
+            ? 'rgba(153, 27, 27, 0.90)'
+            : 'rgba(3, 105, 161, 0.90)';
           const zoneLabel = (zone.zoneName || zone.zoneCode || '').trim();
           const zoneFontSize = Math.max(4.6, viewWidth / 38);
           const badgeW = Math.max(zoneLabel.length * zoneFontSize * 0.58 + 7, 18);
@@ -1100,15 +1135,31 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
             >
               <Polygon
                 points={pointsText}
-                fill={isKeepOut ? 'url(#ottoHazardStripe)' : 'url(#ottoSpeedPattern)'}
+                fill={
+                  isFocusedRestrictedZone
+                    ? validRestrictedMarker?.isFalseAlarm
+                      ? 'rgba(217, 119, 6, 0.16)'
+                      : 'rgba(220, 38, 38, 0.18)'
+                    : isKeepOut
+                    ? 'url(#ottoHazardStripe)'
+                    : 'url(#ottoSpeedPattern)'
+                }
                 stroke={strokeColor}
-                strokeWidth={Math.max(1.3, viewWidth / 165)}
+                strokeWidth={
+                  isFocusedRestrictedZone
+                    ? Math.max(2.4, viewWidth / 95)
+                    : Math.max(1.3, viewWidth / 165)
+                }
               />
               <Polygon
                 points={pointsText}
                 fill="none"
                 stroke={innerDashColor}
-                strokeWidth={Math.max(0.7, viewWidth / 280)}
+                strokeWidth={
+                  isFocusedRestrictedZone
+                    ? Math.max(1.0, viewWidth / 210)
+                    : Math.max(0.7, viewWidth / 280)
+                }
                 strokeDasharray="3,2"
               />
               <Rect
@@ -1146,6 +1197,7 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
     viewWidth,
     visibleEndpoints,
     visibleZones,
+    validRestrictedMarker,
   ]);
 
   const endpointsHitLayer = useMemo(
@@ -1700,6 +1752,105 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
             );
           })()}
 
+          {/* 1c. Ghim cảnh báo xâm nhập vùng cấm (hoặc lịch sử xem lại) */}
+          {(() => {
+            if (!validRestrictedMarker) return null;
+            let pinWorld: { x: number; y: number } | null = null;
+            if (
+              validRestrictedMarker.xM !== null &&
+              validRestrictedMarker.yM !== null &&
+              Number.isFinite(validRestrictedMarker.xM) &&
+              Number.isFinite(validRestrictedMarker.yM)
+            ) {
+              pinWorld = { x: validRestrictedMarker.xM, y: validRestrictedMarker.yM };
+            } else {
+              const matchedZone = visibleZones.find(
+                ({ zone }) =>
+                  (validRestrictedMarker.zoneId &&
+                    zone.zoneId === validRestrictedMarker.zoneId) ||
+                  (!validRestrictedMarker.zoneId &&
+                    validRestrictedMarker.zoneName &&
+                    (zone.zoneName || '').trim().toLowerCase() ===
+                      validRestrictedMarker.zoneName.trim().toLowerCase())
+              );
+              if (matchedZone && matchedZone.points.length > 0) {
+                pinWorld = {
+                  x:
+                    matchedZone.points.reduce((sum, p) => sum + p.x, 0) /
+                    matchedZone.points.length,
+                  y:
+                    matchedZone.points.reduce((sum, p) => sum + p.y, 0) /
+                    matchedZone.points.length,
+                };
+              }
+            }
+            if (!pinWorld) return null;
+            const pinPx = geometry.toViewPixel(pinWorld);
+            const pinColor = validRestrictedMarker.isFalseAlarm ? '#D97706' : '#DC2626';
+            const haloFill = validRestrictedMarker.isFalseAlarm
+              ? 'rgba(217, 119, 6, 0.24)'
+              : 'rgba(220, 38, 38, 0.24)';
+            const pinRadius = Math.max(4.6, viewWidth / 52);
+            const haloRadius = pinRadius * 2.1;
+            const labelFont = Math.max(4.8, viewWidth / 46);
+            const pillText = `${validRestrictedMarker.isFalseAlarm ? 'Báo nhầm' : 'Vùng cấm'} · ${validRestrictedMarker.zoneName}`;
+            const pillW = Math.max(pillText.length * labelFont * 0.56 + 9, 32);
+            const pillH = labelFont + 4.4;
+            const pillY = pinPx.y - pinRadius - pillH - 3;
+
+            return (
+              <G key={`restricted-pin-${validRestrictedMarker.alertId}`}>
+                <Circle
+                  cx={pinPx.x}
+                  cy={pinPx.y}
+                  r={haloRadius}
+                  fill={haloFill}
+                  stroke={pinColor}
+                  strokeWidth={Math.max(0.7, viewWidth / 290)}
+                  strokeDasharray="2.5,2"
+                />
+                <Circle
+                  cx={pinPx.x}
+                  cy={pinPx.y}
+                  r={pinRadius}
+                  fill={pinColor}
+                  stroke="#FFFFFF"
+                  strokeWidth={Math.max(0.9, viewWidth / 240)}
+                />
+                <SvgText
+                  x={pinPx.x}
+                  y={pinPx.y + labelFont * 0.34}
+                  textAnchor="middle"
+                  fontSize={labelFont}
+                  fontWeight="800"
+                  fill="#FFFFFF"
+                >
+                  !
+                </SvgText>
+                <Rect
+                  x={pinPx.x - pillW / 2}
+                  y={pillY}
+                  width={pillW}
+                  height={pillH}
+                  rx={pillH / 2}
+                  fill={pinColor}
+                  stroke="#FFFFFF"
+                  strokeWidth={0.6}
+                />
+                <SvgText
+                  x={pinPx.x}
+                  y={pillY + pillH / 2 + labelFont * 0.32}
+                  textAnchor="middle"
+                  fontSize={labelFont}
+                  fontWeight="800"
+                  fill="#FFFFFF"
+                >
+                  {pillText}
+                </SvgText>
+              </G>
+            );
+          })()}
+
           {/* 2 + 4. Lớp động 60 FPS: Đường dẫn Nav2 (đã đi / còn lại / điểm đích) + Thân xe AMR trượt mượt */}
           <LiveRobotAndPathOverlay
             robotPose={validRobotPose}
@@ -1807,10 +1958,45 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                   </Text>
                 </View>
               )}
+              {validRestrictedMarker && (
+                <View style={styles.legendItem}>
+                  <View
+                    style={[
+                      styles.legendDot,
+                      { backgroundColor: validRestrictedMarker.isFalseAlarm ? '#D97706' : '#DC2626' },
+                    ]}
+                  />
+                  <Text style={styles.legendLabel}>
+                    {validRestrictedMarker.isFalseAlarm
+                      ? 'Vùng cấm (báo nhầm)'
+                      : 'Vị trí xâm nhập vùng cấm'}
+                  </Text>
+                </View>
+              )}
             </View>
           </View>
         );
       })()}
+
+      {!validSosRoute && validRestrictedMarker && (
+        <View style={styles.legendBar}>
+          <View style={styles.legendRow}>
+            <View style={styles.legendItem}>
+              <View
+                style={[
+                  styles.legendDot,
+                  { backgroundColor: validRestrictedMarker.isFalseAlarm ? '#D97706' : '#DC2626' },
+                ]}
+              />
+              <Text style={styles.legendLabel}>
+                {validRestrictedMarker.isFalseAlarm
+                  ? `Báo nhầm vùng cấm · ${validRestrictedMarker.zoneName}`
+                  : `Vị trí xâm nhập vùng cấm · ${validRestrictedMarker.zoneName}`}
+              </Text>
+            </View>
+          </View>
+        </View>
+      )}
     </View>
   );
 };

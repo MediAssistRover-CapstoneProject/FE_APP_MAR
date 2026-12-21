@@ -103,6 +103,14 @@ interface MediaCallModalProps {
   onFalseAlarmWhileViewing?: () => void;
   /** Mở bản đồ tuyến đường đến SOS ngay sau khi xác nhận trên camera */
   onOpenMapRouteWhileViewing?: () => void;
+  /** Bật thanh Xác nhận / Báo nhầm ngay cả khi cảnh báo không gắn incidentId (ví dụ vùng cấm) */
+  showVerificationBar?: boolean;
+  /** Nhãn tùy chỉnh cho nút xác nhận trên camera */
+  confirmActionLabel?: string;
+  /** Nhãn tùy chỉnh khi đã xác nhận trên camera */
+  confirmedStatusLabel?: string;
+  /** Nhãn tùy chỉnh cho nút mở bản đồ trên camera */
+  openMapActionLabel?: string;
   /** Callback khi phiên kết thúc (đính kèm metadata đã khử lặp) */
   onSessionEnd?: (payload?: MediaSessionEndPayload) => void;
 }
@@ -186,6 +194,10 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
   onConfirmWhileViewing,
   onFalseAlarmWhileViewing,
   onOpenMapRouteWhileViewing,
+  showVerificationBar = false,
+  confirmActionLabel = 'Xác nhận sự cố',
+  confirmedStatusLabel = 'Đã xác nhận sự cố (IN_PROGRESS)',
+  openMapActionLabel = 'Xem đường đến SOS',
   onSessionEnd,
 }) => {
   const playerRef = useRef<MediaPlayerHandle>(null);
@@ -647,13 +659,13 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
         </View>
 
         {/* Active-review verification bar while MONITOR session is active */}
-        {!isAssist && incidentId && (
+        {!isAssist && (Boolean(incidentId) || Boolean(showVerificationBar)) && (
           <View style={styles.verifyBar}>
-            {incidentStatus === 'IN_PROGRESS' ? (
+            {incidentStatus === 'IN_PROGRESS' || (showVerificationBar && incidentStatus === 'ACKNOWLEDGED') ? (
               <View style={styles.verifyConfirmedRow}>
                 <View style={styles.verifyConfirmedTextWrap}>
                   <CheckCircle2 size={16} color="#10B981" />
-                  <Text style={styles.verifyConfirmedText}>Đã xác nhận sự cố (IN_PROGRESS)</Text>
+                  <Text style={styles.verifyConfirmedText}>{confirmedStatusLabel}</Text>
                 </View>
                 {onOpenMapRouteWhileViewing ? (
                   <TouchableOpacity
@@ -662,7 +674,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
                     activeOpacity={0.85}
                   >
                     <Navigation size={14} color="#fff" />
-                    <Text style={styles.verifyBtnText}>Xem đường đến SOS</Text>
+                    <Text style={styles.verifyBtnText}>{openMapActionLabel}</Text>
                   </TouchableOpacity>
                 ) : null}
               </View>
@@ -676,7 +688,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
               <View style={styles.verifyActionContainer}>
                 {!isConnected && !isErrorState ? (
                   <Text style={styles.verifyHintText}>
-                    Đang chờ hình ảnh trực tiếp từ camera để bật nút Xác nhận sự cố...
+                    Đang chờ hình ảnh trực tiếp từ camera để bật nút {confirmActionLabel}...
                   </Text>
                 ) : null}
                 <View style={styles.verifyBtnRow}>
@@ -697,7 +709,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
                     ) : (
                       <>
                         <CheckCircle2 size={16} color="#fff" />
-                        <Text style={styles.verifyBtnText}>Xác nhận sự cố</Text>
+                        <Text style={styles.verifyBtnText}>{confirmActionLabel}</Text>
                       </>
                     )}
                   </TouchableOpacity>

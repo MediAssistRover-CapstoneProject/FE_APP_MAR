@@ -44,6 +44,8 @@ test('bản đồ giải thích rõ khi đã xác nhận té ngã nhưng thiếu
 });
 const pollingPolicy = loadTsModule('src/api/pollingPolicy.ts');
 
+const restrictedIntrusionHelper = loadTsModule('src/screens/main/restrictedIntrusionHelper.ts');
+
 test('restricted-zone review pages both active states and posts the reason to the alert', async () => {
   const calls = [];
   const type = 'PATROL_RESTRICTED_INTRUSION';
@@ -51,6 +53,7 @@ test('restricted-zone review pages both active states and posts the reason to th
   const endpoints = loadTsModule('src/api/endpoints.ts');
   const { alertApi } = loadTsModule('src/api/modules/alert.api.ts', {
     '../endpoints': endpoints,
+    '../../screens/main/restrictedIntrusionHelper': restrictedIntrusionHelper,
     '../client': { apiClient: {
       get: async path => {
         const url = new URL(path, 'https://local.test');
@@ -78,6 +81,7 @@ test('đổi tài khoản trong khi tải vùng cấm không lấy trang kế ti
   let current = true;
   const { alertApi } = loadTsModule('src/api/modules/alert.api.ts', {
     '../endpoints': loadTsModule('src/api/endpoints.ts'),
+    '../../screens/main/restrictedIntrusionHelper': restrictedIntrusionHelper,
     '../client': { apiClient: { get: async path => {
       calls.push(path);
       await Promise.resolve();
@@ -2316,4 +2320,155 @@ test('MapScreen direct completion for confirmed fall/SOS events: UI state gating
   assert.equal(mapSrc.includes('SosCompletionSheet'), true);
   assert.equal(mapSrc.includes('focusedSosIncident'), true);
   assert.equal(mapSrc.includes('resolvedPendingCloseIncident'), true);
+});
+
+test('restrictedIntrusionHelper parses real payloads, excludes terminal items from unread, merges history, and builds map marker', () => {
+  const activeAlert = {
+    alertId: 'zone-open-1',
+    notificationType: 'PATROL_RESTRICTED_INTRUSION',
+    status: 'OPEN',
+    createdAt: '2026-12-21T07:35:00Z',
+    rowVersion: 1,
+    message: 'Phát hiện người trong vùng cấm cấm vào',
+    dataJson: {
+      map_id: '42ed0d96-7814-4c96-9e06-e530c3d109c3',
+      zone_id: 'e36d5a88-bb1c-480c-9326-f392c0b50e6d',
+      zone_name: 'cấm vào',
+      robot_id: '0e3f1083-2546-4f45-8004-5eda5cb75a6f',
+      detected_at: '2026-12-21T07:34:59Z',
+      person_location: {
+        xM: 0.9188,
+        yM: -4.3297,
+        rangeM: 1.379,
+        mapId: '42ed0d96-7814-4c96-9e06-e530c3d109c3',
+      },
+    },
+  };
+  const falseAlarmAlert = {
+    alertId: 'zone-false-1',
+    notificationType: 'PATROL_RESTRICTED_INTRUSION',
+    status: 'RESOLVED',
+    createdAt: '2026-12-21T07:30:13.422145Z',
+    rowVersion: 3,
+    message: 'Phát hiện người trong vùng cấm cấm vào',
+    dataJson: {
+      map_id: '42ed0d96-7814-4c96-9e06-e530c3d109c3',
+      zone_id: 'e36d5a88-bb1c-480c-9326-f392c0b50e6d',
+      zone_name: 'cấm vào',
+      robot_id: '0e3f1083-2546-4f45-8004-5eda5cb75a6f',
+      review_outcome: 'FALSE_ALARM',
+      review_reason: 'Staff xác minh đây là cảnh báo vùng cấm bị nhầm.',
+      person_location: {
+        xM: 1.3936,
+        yM: -4.6064,
+        rangeM: 0.818,
+      },
+    },
+  };
+
+  const parsedOpen = restrictedIntrusionHelper.parseRestrictedIntrusionAlert(activeAlert);
+  assert.equal(parsedOpen.isActive, true);
+  assert.equal(parsedOpen.statusLabel, 'Mới phát hiện');
+  assert.equal(parsedOpen.zoneName, 'cấm vào');
+  assert.equal(parsedOpen.personLocation.xM, 0.9188);
+  assert.equal(parsedOpen.personLocation.yM, -4.3297);
+  assert.equal(parsedOpen.personLocation.rangeM, 1.379);
+
+  const parsedFalse = restrictedIntrusionHelper.parseRestrictedIntrusionAlert(falseAlarmAlert);
+  assert.equal(parsedFalse.isActive, false);
+  assert.equal(parsedFalse.isTerminal, true);
+  assert.equal(parsedFalse.isFalseAlarm, true);
+  assert.equal(parsedFalse.statusLabel, 'Đã báo nhầm');
+  assert.match(parsedFalse.reviewReason, /nhầm/);
+
+  assert.equal(restrictedIntrusionHelper.isRestrictedIntrusionUnread(activeAlert, []), true);
+  assert.equal(restrictedIntrusionHelper.isRestrictedIntrusionUnread(activeAlert, ['ZONE:zone-open-1']), false);
+  assert.equal(restrictedIntrusionHelper.isRestrictedIntrusionUnread(falseAlarmAlert, []), false);
+
+  const staleFalse = { ...falseAlarmAlert, status: 'OPEN', rowVersion: 1 };
+  const merged = restrictedIntrusionHelper.mergeRestrictedIntrusionLists(
+    [activeAlert, staleFalse],
+    [falseAlarmAlert]
+  );
+  assert.deepEqual(
+    merged.map((a) => [a.alertId, a.status]),
+    [
+      ['zone-open-1', 'OPEN'],
+      ['zone-false-1', 'RESOLVED'],
+    ]
+  );
+
+  const marker = restrictedIntrusionHelper.buildRestrictedMapMarker(falseAlarmAlert);
+  assert.equal(marker.alertId, 'zone-false-1');
+  assert.equal(marker.mapId, '42ed0d96-7814-4c96-9e06-e530c3d109c3');
+  assert.equal(marker.xM, 1.3936);
+  assert.equal(marker.yM, -4.6064);
+  assert.equal(marker.isFalseAlarm, true);
+  assert.equal(marker.statusLabel, 'Đã báo nhầm');
+});
+
+test('alertApi.getRestrictedIntrusionFeed keeps RESOLVED history while getRestrictedIntrusions stays active-only', async () => {
+  const type = 'PATROL_RESTRICTED_INTRUSION';
+  const openItem = { alertId: 'z-open', notificationType: type, status: 'OPEN', createdAt: '2026-12-21T08:00:00Z' };
+  const ackItem = { alertId: 'z-ack', notificationType: type, status: 'ACKNOWLEDGED', createdAt: '2026-12-21T07:50:00Z' };
+  const resolvedItem = { alertId: 'z-res', notificationType: type, status: 'RESOLVED', createdAt: '2026-12-21T07:40:00Z', dataJson: { review_outcome: 'FALSE_ALARM' } };
+  const endpoints = loadTsModule('src/api/endpoints.ts');
+  const { alertApi } = loadTsModule('src/api/modules/alert.api.ts', {
+    '../endpoints': endpoints,
+    '../../screens/main/restrictedIntrusionHelper': restrictedIntrusionHelper,
+    '../client': {
+      apiClient: {
+        get: async (reqPath) => {
+          const url = new URL(reqPath, 'https://local.test');
+          const status = url.searchParams.get('status');
+          if (status === 'OPEN') return { content: [openItem], totalPages: 1 };
+          if (status === 'ACKNOWLEDGED') return { content: [ackItem], totalPages: 1 };
+          return { content: [openItem, ackItem, resolvedItem], totalPages: 1 };
+        },
+      },
+    },
+  });
+
+  const activeOnly = await alertApi.getRestrictedIntrusions();
+  assert.deepEqual(activeOnly.map((a) => a.alertId), ['z-open', 'z-ack']);
+
+  const feed = await alertApi.getRestrictedIntrusionFeed(50);
+  assert.deepEqual(feed.map((a) => [a.alertId, a.status]), [
+    ['z-open', 'OPEN'],
+    ['z-ack', 'ACKNOWLEDGED'],
+    ['z-res', 'RESOLVED'],
+  ]);
+});
+
+test('Restricted-zone camera actions, map pin/highlight, and history stay wired across screens', () => {
+  const hookSrc = readWorkspaceFile('src/screens/main/useRestrictedIntrusions.ts');
+  assert.match(hookSrc, /getRestrictedIntrusionFeed/);
+  assert.doesNotMatch(hookSrc, /previous\.alerts\.filter\(/);
+
+  const modalSrc = readWorkspaceFile('src/components/media/MediaCallModal.tsx');
+  assert.match(modalSrc, /showVerificationBar/);
+  assert.match(modalSrc, /confirmActionLabel/);
+  assert.match(modalSrc, /confirmedStatusLabel/);
+  assert.match(modalSrc, /openMapActionLabel/);
+
+  const timelineSrc = readWorkspaceFile('src/components/alerts/SosNotificationTimeline.tsx');
+  assert.match(timelineSrc, /Xác nhận & Xem bản đồ/);
+  assert.match(timelineSrc, /Xem lại vị trí trên bản đồ/);
+  assert.match(timelineSrc, /onOpenRestrictedOnMap/);
+  assert.match(timelineSrc, /showVerificationBar/);
+
+  const mapSrc = readWorkspaceFile('src/screens/main/MapScreen.tsx');
+  assert.match(mapSrc, /focusRestrictedAlertId/);
+  assert.match(mapSrc, /restrictedMarker=/);
+  assert.match(mapSrc, /activeRestrictedZone/);
+
+  const svgMapSrc = readWorkspaceFile('src/components/map/BackendHospitalMap.tsx');
+  assert.match(svgMapSrc, /restrictedMarker\?: RestrictedMapMarker \| null/);
+  assert.match(svgMapSrc, /isFocusedRestrictedZone/);
+  assert.match(svgMapSrc, /restricted-pin-/);
+
+  const incidentSrc = readWorkspaceFile('src/screens/main/IncidentScreen.tsx');
+  assert.match(incidentSrc, /getRestrictedIntrusionFeed/);
+  assert.match(incidentSrc, /focusRestrictedAlertId/);
+  assert.match(incidentSrc, /Xem lại vị trí trên bản đồ/);
 });

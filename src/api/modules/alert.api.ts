@@ -1,6 +1,7 @@
 import { apiClient } from '../client';
 import { ENDPOINTS } from '../endpoints';
 import { AlertResponse, AlertQueryParams, PageResponse } from '../types';
+import { mergeRestrictedIntrusionLists } from '../../screens/main/restrictedIntrusionHelper';
 
 /**
  * Staff Alerts API Module
@@ -74,6 +75,22 @@ export const alertApi = {
       }
     }
     return [...byId.values()].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  },
+
+  async getRestrictedIntrusionFeed(
+    historySize = 50,
+    isCurrent: () => boolean = () => true
+  ): Promise<AlertResponse[]> {
+    const [active, recentPage] = await Promise.all([
+      this.getRestrictedIntrusions(isCurrent),
+      this.getAlerts({
+        type: RESTRICTED_INTRUSION_TYPE,
+        page: 0,
+        size: historySize,
+      }),
+    ]);
+    if (!isCurrent()) return [];
+    return mergeRestrictedIntrusionLists(active, recentPage?.content || []);
   },
 
   async markFalseAlarm(id: string, reason: string): Promise<AlertResponse> {

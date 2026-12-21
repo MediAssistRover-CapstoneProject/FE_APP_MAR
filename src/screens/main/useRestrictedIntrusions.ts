@@ -26,7 +26,7 @@ export function useRestrictedIntrusions(scope: string, intervalMs: number) {
     pending.current = true;
     const request = ++revision.current;
     try {
-      const alerts = await alertApi.getRestrictedIntrusions(() => request === revision.current);
+      const alerts = await alertApi.getRestrictedIntrusionFeed(50, () => request === revision.current);
       if (request === revision.current) setSnapshot({ scope, alerts });
     } catch (err) {
       if (request === revision.current) {
@@ -63,10 +63,11 @@ export function useRestrictedIntrusions(scope: string, intervalMs: number) {
     pending.current = false;
     setSnapshot(previous => {
       if (previous?.scope !== scope) return previous;
-      const active = alert.status === 'OPEN' || alert.status === 'ACKNOWLEDGED';
-      return { scope, alerts: active
-        ? previous.alerts.map(item => item.alertId === alert.alertId ? alert : item)
-        : previous.alerts.filter(item => item.alertId !== alert.alertId) };
+      const exists = previous.alerts.some(item => item.alertId === alert.alertId);
+      const nextAlerts = exists
+        ? previous.alerts.map(item => (item.alertId === alert.alertId ? alert : item))
+        : [alert, ...previous.alerts];
+      return { scope, alerts: nextAlerts };
     });
   }, [scope]);
 

@@ -13,7 +13,6 @@ import { Phone, PhoneOff, MapPin, Siren } from 'lucide-react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Colors } from '../../constants/theme';
 import { alertApi } from '../../api/modules/alert.api';
-import { IncomingSoundControl } from '../common/StaffWebSignals';
 import {
   SOS_CALL_RING_INTERVAL_MS,
   stopSosAlertSignal,
@@ -130,7 +129,6 @@ export const SOSCallModal: React.FC<SOSCallModalProps> = ({
           <Text style={styles.robotIdText}>{robotName} · {timestamp || 'Vừa xong'}</Text>
         </View>
 
-        <IncomingSoundControl />
         {/* Thẻ vị trí */}
         <View style={styles.locationCard}>
           <View style={styles.locationHeaderRow}>

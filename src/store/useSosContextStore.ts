@@ -7,6 +7,7 @@ import {
   normalizeScopePart,
   SosCompletedCallRecord,
 } from '../screens/main/sosDecision';
+import type { RestrictedMapMarker } from '../screens/main/restrictedIntrusionHelper';
 
 export interface ActiveSosIncidentContext {
   incidentId: string;
@@ -22,6 +23,7 @@ interface SosContextState {
   completedCallsByScope: Record<string, SosCompletedCallRecord>;
   routeInvalidationCounterByScope: Record<string, number>;
   activeIncidentByUserScope: Record<string, ActiveSosIncidentContext>;
+  activeRestrictedByUserScope: Record<string, RestrictedMapMarker>;
   recordCompletedCall: (
     record: SosCompletedCallRecord,
     serverUrl?: string | null,
@@ -51,6 +53,20 @@ interface SosContextState {
     serverUrl?: string | null,
     accountId?: string | null
   ) => void;
+  setActiveRestrictedZone: (
+    marker: RestrictedMapMarker,
+    serverUrl?: string | null,
+    accountId?: string | null
+  ) => void;
+  getActiveRestrictedZone: (
+    serverUrl?: string | null,
+    accountId?: string | null
+  ) => RestrictedMapMarker | null;
+  clearActiveRestrictedZone: (
+    alertId?: string | null,
+    serverUrl?: string | null,
+    accountId?: string | null
+  ) => void;
   resetAll: () => void;
 }
 
@@ -58,6 +74,7 @@ export const useSosContextStore = create<SosContextState>((set, get) => ({
   completedCallsByScope: {},
   routeInvalidationCounterByScope: {},
   activeIncidentByUserScope: {},
+  activeRestrictedByUserScope: {},
 
   recordCompletedCall: (record, serverUrl, accountId) =>
     set((state) => {
@@ -168,10 +185,45 @@ export const useSosContextStore = create<SosContextState>((set, get) => ({
       };
     }),
 
+  setActiveRestrictedZone: (marker, serverUrl, accountId) =>
+    set((state) => {
+      const normalizedId = normalizeScopePart(marker?.alertId);
+      if (!normalizedId) return state;
+      const userScopeKey = buildSosUserScopeKey({ serverUrl, accountId });
+      return {
+        activeRestrictedByUserScope: {
+          ...state.activeRestrictedByUserScope,
+          [userScopeKey]: {
+            ...marker,
+            alertId: marker.alertId.trim(),
+            updatedAt: marker.updatedAt || Date.now(),
+          },
+        },
+      };
+    }),
+
+  getActiveRestrictedZone: (serverUrl, accountId) => {
+    const userScopeKey = buildSosUserScopeKey({ serverUrl, accountId });
+    return get().activeRestrictedByUserScope[userScopeKey] || null;
+  },
+
+  clearActiveRestrictedZone: (alertId, serverUrl, accountId) =>
+    set((state) => {
+      const userScopeKey = buildSosUserScopeKey({ serverUrl, accountId });
+      const existing = state.activeRestrictedByUserScope[userScopeKey];
+      if (!existing) return state;
+      const targetId = normalizeScopePart(alertId);
+      if (targetId && normalizeScopePart(existing.alertId) !== targetId) return state;
+      const next = { ...state.activeRestrictedByUserScope };
+      delete next[userScopeKey];
+      return { activeRestrictedByUserScope: next };
+    }),
+
   resetAll: () =>
     set({
       completedCallsByScope: {},
       routeInvalidationCounterByScope: {},
       activeIncidentByUserScope: {},
+      activeRestrictedByUserScope: {},
     }),
 }));

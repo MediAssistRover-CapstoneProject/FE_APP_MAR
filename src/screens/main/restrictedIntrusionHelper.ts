@@ -173,6 +173,9 @@ export function mergeRestrictedIntrusionLists(
     const candidateActive = isRestrictedIntrusionActive(candidate);
     if (existingActive && !candidateActive) return candidate;
     if (!existingActive && candidateActive) return existing;
+    // An older inbox snapshot must not re-enable actions on an acknowledged or closed alert.
+    if (existingActive && existing.status === 'ACKNOWLEDGED' && candidate.status === 'OPEN') return existing;
+    if (existing.status === 'CLOSED' && candidate.status !== 'CLOSED') return existing;
     return candidate;
   };
 
@@ -209,4 +212,48 @@ export function buildRestrictedMapMarker(alert: AlertResponse): RestrictedMapMar
     message: readTrimmedString(alert.message),
     updatedAt: Date.now(),
   };
+}
+
+export function translateRestrictedCameraError(error: unknown): string | null {
+  const errObj =
+    typeof error === 'object' && error !== null
+      ? (error as { code?: unknown; message?: unknown })
+      : null;
+  const raw = String(
+    errObj ? [errObj.code, errObj.message].join(' ') : (typeof error === 'string' ? error : '')
+  )
+    .trim()
+    .toUpperCase();
+  if (!raw) return null;
+
+  if (raw.includes('MEDIA_CAMERA_CONNECTING')) {
+    return 'Robot đang khởi động luồng camera trực tiếp. Vui lòng bấm Thử lại sau vài giây.';
+  }
+  if (raw.includes('MEDIA_DEVICE_NOT_CONNECTED')) {
+    return 'Chưa nhận được kết nối truyền camera trực tiếp từ robot lên máy chủ.';
+  }
+  if (raw.includes('MEDIA_WAITING_FOR_STAFF')) {
+    return 'Phiên camera đang chờ tiếp nhận trên máy chủ. Hãy bấm Thử lại.';
+  }
+  if (raw.includes('MEDIA_OBSERVERS_REQUIRE_MONITOR')) {
+    return 'Robot đang bận phiên đàm thoại SOS hai chiều nên tạm thời chưa mở được chế độ chỉ xem.';
+  }
+  if (raw.includes('ROBOT_MEDIA_SESSION_ALREADY_OPEN')) {
+    return 'Robot đang có phiên camera khác trên hệ thống. Hãy bấm Thử lại để đồng bộ.';
+  }
+  if (
+    raw.includes('MEDIA_SESSION_CLOSED') ||
+    raw.includes('SESSION_EXPIRED') ||
+    raw.includes('DEVICE_MEDIA_TIMEOUT')
+  ) {
+    return 'Phiên camera vừa kết thúc hoặc robot phản hồi chậm. Hãy bấm Thử lại.';
+  }
+  if (
+    raw.includes('MEDIA_DISABLED') ||
+    raw.includes('MEDIA_SERVER_UNAVAILABLE') ||
+    raw.includes('MEDIA_CONFIGURATION_INVALID')
+  ) {
+    return 'Dịch vụ camera trực tiếp trên máy chủ hiện chưa sẵn sàng.';
+  }
+  return null;
 }

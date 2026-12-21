@@ -11,6 +11,11 @@ const source = fs.readFileSync(path.resolve(__dirname, '../src/components/media/
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
 });
+const originSource = fs.readFileSync(path.resolve(__dirname, '../src/components/media/secureMediaOrigin.ts'), 'utf8');
+const origin = {};
+new Function('exports', ts.transpileModule(originSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(origin);
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function participant(id) {
@@ -46,7 +51,7 @@ class MediaElement extends EventTarget {
   }
 }
 
-function setup(t, mode, { connect, microphone } = {}) {
+function setup(t, mode, { connect, microphone, livekitUrl = 'wss://media.invalid', onPlaybackBlocked } = {}) {
   const robot = participant('A');
   const other = participant('B');
   const camera = robot.publish(Track.Kind.Video);
@@ -83,11 +88,12 @@ function setup(t, mode, { connect, microphone } = {}) {
 
   const mod = { exports: {} };
   new Function('require', 'module', 'exports', outputText)(name => {
+    if (name === './secureMediaOrigin') return origin;
     assert.equal(name, 'livekit-client');
     return { ...sdk, Room, setLogLevel() {} };
   }, mod, mod.exports);
   const controller = mod.exports.startWebRoom({
-    livekitUrl: 'wss://media.invalid', livekitToken: 'session-token', existingSessionId: 'sample',
+    livekitUrl, onPlaybackBlocked, livekitToken: 'session-token', existingSessionId: 'sample',
     robotId: 'A', mode, video, audio, onEvent: event => events.push(event),
   });
   t.after(() => controller.close());
@@ -109,6 +115,47 @@ function setup(t, mode, { connect, microphone } = {}) {
     last: type => events.findLast(event => event.type === type), deliver, micCalls,
   };
 }
+
+test('only root HTTPS and WSS media origins are accepted and no staff data is sent in a URL', async t => {
+  for (const url of ['http://media.invalid', 'ws://media.invalid', 'https://host/path', 'wss://host?token=x',
+    'https://user:pass@host', 'https://example.invalid#x', '//host', '', undefined]) {
+    assert.equal(origin.secureMediaOrigin(url), null);
+  }
+  const s = setup(t, 'MONITOR', { livekitUrl: 'https://media.invalid:8443/' });
+  await flush();
+  assert.equal(s.room.connection.url, 'wss://media.invalid:8443');
+  assert.equal(s.room.connection.token, 'session-token');
+});
+
+test('a blocked inline video can resume with a tap, without opening a second session or a mic', async t => {
+  const changes = [];
+  const s = setup(t, 'MONITOR', { onPlaybackBlocked: value => changes.push(value) });
+  await flush();
+  const connection = s.room.connection;
+  s.video.play = async () => { throw Object.assign(Error('blocked'), { name: 'NotAllowedError' }); };
+  s.deliver(s.camera);
+  await flush();
+  assert.deepEqual(changes, [true]);
+  s.video.play = async () => s.video.firstFrame();
+  s.controller.playVideo();
+  await flush();
+  assert.deepEqual(changes, [true, false]);
+  assert.equal(s.last('status').status, 'CONNECTED');
+  assert.equal(s.room.connection, connection);
+  assert.deepEqual(s.micCalls, []);
+});
+
+test('an unlabelled camera source must have a camera name and belong to the exact robot', async t => {
+  const s = setup(t, 'MONITOR');
+  await flush();
+  const pub = { ...s.camera, source: Track.Source.Unknown, trackName: 'camera' };
+  s.deliver(pub, s.other);
+  s.deliver({ ...pub, trackName: 'screen' });
+  s.deliver({ ...pub, source: Track.Source.ScreenShare });
+  assert.equal(s.video.srcObject, null);
+  const track = s.deliver(pub);
+  assert.equal(s.video.srcObject, track);
+});
 
 test('MONITOR renders the requested robot only, waits for a frame and never enables audio', async t => {
   const s = setup(t, 'MONITOR');

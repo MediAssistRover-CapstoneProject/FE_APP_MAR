@@ -4,6 +4,16 @@
   "installCommand": "npm ci --no-audit --no-fund",
   "buildCommand": "npm run build:web",
   "outputDirectory": "dist",
+  "headers": [
+    {
+      "source": "/",
+      "headers": [{ "key": "Cache-Control", "value": "no-store, max-age=0" }]
+    },
+    {
+      "source": "/index.html",
+      "headers": [{ "key": "Cache-Control", "value": "no-store, max-age=0" }]
+    }
+  ],
   "build": {
     "env": {
       "EXPO_NO_DOTENV": "1",

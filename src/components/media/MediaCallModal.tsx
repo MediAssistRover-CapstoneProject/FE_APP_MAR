@@ -682,7 +682,10 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
               incidentStatus === 'CLOSED' ||
               incidentStatus === 'FALSE_ALARM' ? (
               <Text style={styles.verifyHintText}>
-                Sự cố đã kết thúc. Bạn không thể tiếp tục cuộc gọi này.
+                {showVerificationBar && !incidentId
+                  ? (incidentStatus === 'FALSE_ALARM' ? 'Đã báo nhầm' : 'Cảnh báo đã xử lý') +
+                    (isConnected && !isErrorState ? ' · Đang xem camera hiện tại' : '')
+                  : 'Sự cố đã kết thúc. Bạn không thể tiếp tục cuộc gọi này.'}
               </Text>
             ) : canConfirmIncident ? (
               <View style={styles.verifyActionContainer}>

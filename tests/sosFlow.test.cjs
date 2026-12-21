@@ -2385,6 +2385,11 @@ test('restrictedIntrusionHelper parses real payloads, excludes terminal items fr
   assert.equal(restrictedIntrusionHelper.isRestrictedIntrusionUnread(activeAlert, ['ZONE:zone-open-1']), false);
   assert.equal(restrictedIntrusionHelper.isRestrictedIntrusionUnread(falseAlarmAlert, []), false);
 
+  const ack = { ...activeAlert, status: 'ACKNOWLEDGED' };
+  const closed = { ...falseAlarmAlert, status: 'CLOSED' };
+  assert.deepEqual(restrictedIntrusionHelper.mergeRestrictedIntrusionLists([ack, closed], [activeAlert, falseAlarmAlert])
+    .map(a => a.status), ['ACKNOWLEDGED', 'CLOSED']);
+
   const staleFalse = { ...falseAlarmAlert, status: 'OPEN', rowVersion: 1 };
   const merged = restrictedIntrusionHelper.mergeRestrictedIntrusionLists(
     [activeAlert, staleFalse],
@@ -2471,4 +2476,39 @@ test('Restricted-zone camera actions, map pin/highlight, and history stay wired 
   assert.match(incidentSrc, /getRestrictedIntrusionFeed/);
   assert.match(incidentSrc, /focusRestrictedAlertId/);
   assert.match(incidentSrc, /Xem lại vị trí trên bản đồ/);
+
+  // Camera error translation stays pure and covers key BE media codes
+  assert.match(
+    restrictedIntrusionHelper.translateRestrictedCameraError({ code: 'MEDIA_DEVICE_NOT_CONNECTED' }),
+    /Chưa nhận được kết nối truyền camera/
+  );
+  assert.match(
+    restrictedIntrusionHelper.translateRestrictedCameraError({ message: 'MEDIA_CAMERA_CONNECTING' }),
+    /khởi động luồng camera/
+  );
+  assert.match(
+    restrictedIntrusionHelper.translateRestrictedCameraError({ message: 'ROBOT_MEDIA_SESSION_ALREADY_OPEN' }),
+    /phiên camera khác/
+  );
+  assert.equal(
+    restrictedIntrusionHelper.translateRestrictedCameraError({ message: 'UNRELATED_ERROR' }),
+    null
+  );
+
+  // ZoneCamera must live outside parsed.isTerminal ternary so terminal updates never unmount it mid-view
+  const zoneCamIdx = timelineSrc.indexOf('<ZoneCamera');
+  const terminalCloseIdx = timelineSrc.indexOf('</>}');
+  assert.ok(zoneCamIdx > -1 && terminalCloseIdx > -1, 'Expected ZoneCamera and ternary close in SosNotificationTimeline');
+  assert.ok(zoneCamIdx > terminalCloseIdx, 'ZoneCamera must be rendered outside parsed.isTerminal branch');
+  assert.match(timelineSrc, /translateRestrictedCameraError/);
+  assert.match(timelineSrc, /quickCameraRow/);
+
+  // AlertScreen preserves restricted alerts from /alerts across both fb_feed and emergency subviews
+  const alertSrc = readWorkspaceFile('src/screens/main/AlertScreen.tsx');
+  assert.match(alertSrc, /const mergedIntrusions = React\.useMemo/);
+  assert.match(alertSrc, /inboxRestrictedAlerts/);
+  assert.match(alertSrc, /waiting=\{activeAlertCount \+ activeIntrusions\.length\}/);
+  assert.match(alertSrc, /key=\{zoneInboxScope \+ ':emergency'\}/);
+  assert.match(alertSrc, /inboxRestrictedAlerts\?\.scope === zoneInboxScope/);
+  assert.match(alertSrc, /isRestrictedIntrusion\(a\) && alertRecipientsIncludesAccount/);
 });

@@ -5,6 +5,7 @@ import { NavigationContainer } from '@react-navigation/native';
 import { Platform, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { RootNavigator } from './src/navigation/RootNavigator';
 import { Colors } from './src/constants/theme';
+import { WebUpdateNotice } from './src/components/common/WebUpdateNotice';
 import { AppAlertHost } from './src/components/common/AppAlert';
 import { installStaffAudio } from './src/utils/staffAudio';
 
@@ -93,6 +94,7 @@ export default function App() {
           edges={isWebDesktopFrame ? ['left', 'right'] : ['top', 'left', 'right']}
         >
           <StatusBar style="dark" />
+          {Platform.OS === 'web' && <WebUpdateNotice />}
           <NavigationContainer>
             <RootNavigator />
           </NavigationContainer>

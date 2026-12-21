@@ -462,7 +462,9 @@ test('Contract checks across BackendRobotMonitorModal, AlertScreen, and MediaCal
   const nativePlayer = readWorkspaceFile('src/components/media/MediaPlayer.tsx');
   const html = readWorkspaceFile('src/components/media/nativeMediaHtml.ts');
   const webPlayer = readWorkspaceFile('src/components/media/MediaPlayer.web.tsx');
-  assert.match(nativePlayer, /originWhitelist=\{\['https:\/\/\*', 'http:\/\/\*', 'about:blank'\]\}/);
+  assert.match(nativePlayer, /originWhitelist=\{\['https:\/\/\*', 'about:blank'\]\}/);
+  assert.match(nativePlayer, /mixedContentMode="never"/);
+  assert.match(nativePlayer, /secureMediaOrigin\(livekitUrl\)/);
   assert.match(callSrc, /!!livekitUrl && !!livekitToken/);
   assert.match(callSrc, /<MediaPlayer\s/);
   assert.match(webPlayer, /<video\s/);
@@ -541,4 +543,86 @@ test('AlertScreen and BackendRobotMonitorModal enforce strict incident matching 
   const monitorSrc = readWorkspaceFile('src/components/map/BackendRobotMonitorModal.tsx');
   assert.match(monitorSrc, /isObservableMonitorSession/);
   assert.match(monitorSrc, /latestSessions\.find\(\(s\) => isSharedManualMonitorSession\(s, robot\.robotId\)\)\s*\|\|\s*latestSessions\.find\(\(s\) => isObservableMonitorSession\(s, robot\.robotId\)\)/);
+});
+
+test('zone camera never recreates a forbidden session or takes a token after a mismatched accept', async () => {
+  const { mediaSessionApi: api } = createMediaSessionModule(() => assert.fail('unexpected POST'));
+  const session = { sessionId: VALID_SESSION_ID, mode: 'MONITOR', robotId: 'robot-A', state: 'ACTIVE' };
+  const signal = new AbortController().signal;
+  api.getSessions = async () => [session];
+  api.waitForObserverToken = async () => { throw { status: 403, message: 'MEDIA_SESSION_CLOSED' }; };
+  await assert.rejects(api.openRobotObserver('robot-A', signal), e => e.status === 403);
+  session.state = 'RINGING';
+  api.acceptSession = async () => ({ ...session, robotId: 'robot-B' });
+  api.waitForObserverToken = async () => assert.fail('token after a mismatched accept');
+  await assert.rejects(api.openRobotObserver('robot-A', signal), /đã thay đổi/);
+});
+
+test('openRobotObserver passes 20s timeout and recreates fresh MONITOR session when reused shared session is closed', async () => {
+  const { mediaSessionApi: api } = createMediaSessionModule(() => assert.fail('unexpected POST'));
+  const staleShared = {
+    sessionId: VALID_SESSION_ID,
+    robotId: 'robot-A',
+    incidentId: null,
+    mode: 'MONITOR',
+    state: 'ACTIVE',
+  };
+  const freshSession = {
+    sessionId: '44444444-4444-4444-8444-444444444444',
+    robotId: 'robot-A',
+    incidentId: null,
+    mode: 'MONITOR',
+    state: 'CONNECTING',
+    staffAccountId: 'acc-1',
+  };
+
+  const timeouts = [];
+  const tokenCalls = [];
+  let createCalls = 0;
+
+  api.getSessions = async () => [staleShared];
+  api.createSession = async (body) => {
+    createCalls += 1;
+    assert.deepEqual(body, { robotId: 'robot-A', mode: 'MONITOR' });
+    return freshSession;
+  };
+  api.waitForObserverToken = async (id, opts) => {
+    tokenCalls.push(id);
+    timeouts.push(opts && opts.timeoutMs);
+    if (id === staleShared.sessionId) {
+      throw Object.assign(new Error('MEDIA_SESSION_CLOSED'), { status: 400, code: 'BUSINESS_RULE_VIOLATION' });
+    }
+    return {
+      url: 'wss://camera.example.test',
+      token: 'fresh-obs-token',
+      session: { ...freshSession, state: 'ACTIVE' },
+    };
+  };
+
+  const signal = new AbortController().signal;
+  const res = await api.openRobotObserver('robot-A', signal);
+  assert.equal(createCalls, 1);
+  assert.deepEqual(tokenCalls, [staleShared.sessionId, freshSession.sessionId]);
+  assert.deepEqual(timeouts, [20_000, 20_000]);
+  assert.equal(res.sessionId, freshSession.sessionId);
+  assert.equal(res.token, 'fresh-obs-token');
+
+  // Verify 404 also triggers recreation
+  createCalls = 0;
+  tokenCalls.length = 0;
+  api.waitForObserverToken = async (id) => {
+    tokenCalls.push(id);
+    if (id === staleShared.sessionId) {
+      throw Object.assign(new Error('Not found'), { status: 404 });
+    }
+    return {
+      url: 'wss://camera.example.test',
+      token: 'fresh-obs-token-404',
+      session: { ...freshSession, state: 'ACTIVE' },
+    };
+  };
+  const res404 = await api.openRobotObserver('robot-A', signal);
+  assert.equal(createCalls, 1);
+  assert.deepEqual(tokenCalls, [staleShared.sessionId, freshSession.sessionId]);
+  assert.equal(res404.token, 'fresh-obs-token-404');
 });

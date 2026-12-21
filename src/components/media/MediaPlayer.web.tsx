@@ -1,10 +1,11 @@
-import React, { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
+import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import type { MediaPlayerHandle, MediaPlayerProps } from './mediaPlayerTypes';
-import type { startWebRoom } from './webRoom';
+import { startWebRoom } from './webRoom';
 
 export const MediaPlayer = forwardRef<MediaPlayerHandle, MediaPlayerProps>(function MediaPlayer(
   { livekitUrl, livekitToken, robotId, mode, existingSessionId, onEvent }, ref
 ) {
+  const [tapToPlay, setTapToPlay] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const room = useRef<ReturnType<typeof startWebRoom> | null>(null);
@@ -21,6 +22,7 @@ export const MediaPlayer = forwardRef<MediaPlayerHandle, MediaPlayerProps>(funct
 
   useEffect(() => {
     let disposed = false;
+    setTapToPlay(false);
     let wakeLock: WakeLockSentinel | undefined;
     let wakeLockPending = false;
     const video = videoRef.current;
@@ -80,16 +82,17 @@ export const MediaPlayer = forwardRef<MediaPlayerHandle, MediaPlayerProps>(funct
     void acquireWakeLock();
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pagehide', pageHidden);
-    // Only load LiveKit for staff who actually open a camera or answer an SOS.
-    void import('./webRoom').then(({ startWebRoom }) => {
-      if (disposed) return;
+    // Include the player in the web build. A tab left open across a deploy must
+    // not have to fetch a removed, older chunk when a new alert arrives.
+    try {
       room.current = startWebRoom({
         video, audio, livekitUrl, livekitToken, robotId, mode, existingSessionId,
+        onPlaybackBlocked: blocked => { if (!disposed) setTapToPlay(blocked); },
         onEvent: event => { if (!disposed) listener.current(event); },
       });
-    }).catch(() => {
-      if (!disposed) listener.current({ type: 'status', status: 'ERROR', error: 'Không thể tải trình phát camera. Tải lại trang và thử lại.' });
-    });
+    } catch {
+      listener.current({ type: 'status', status: 'ERROR', error: 'Không thể tải trình phát camera. Tải lại trang và thử lại.' });
+    }
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', pageHidden);
@@ -101,6 +104,14 @@ export const MediaPlayer = forwardRef<MediaPlayerHandle, MediaPlayerProps>(funct
     <>
       <video ref={videoRef} muted autoPlay playsInline aria-label="Camera trực tiếp của robot"
         style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain', backgroundColor: '#000' }} />
+      {tapToPlay && (
+        <button type="button" onClick={() => room.current?.playVideo()}
+          style={{ position: 'absolute', zIndex: 2, top: '50%', left: '50%', transform: 'translate(-50%, -50%)',
+            borderRadius: 24, padding: '14px 20px', fontSize: 15, fontWeight: 600, whiteSpace: 'nowrap',
+            border: '1px solid #87D7DD', background: '#0A5666', color: '#FFF' }}>
+          Chạm để phát camera
+        </button>
+      )}
       {mode === 'ASSIST' && <audio ref={audioRef} autoPlay />}
     </>
   );

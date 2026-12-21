@@ -1,5 +1,6 @@
 import React, { forwardRef, useImperativeHandle, useMemo, useRef } from 'react';
 import WebView from 'react-native-webview';
+import { secureMediaOrigin } from './secureMediaOrigin';
 import { buildMediaCallHtml } from './nativeMediaHtml';
 import type { MediaPlayerHandle, MediaPlayerProps } from './mediaPlayerTypes';
 
@@ -10,7 +11,8 @@ export const MediaPlayer = forwardRef<MediaPlayerHandle, MediaPlayerProps>(funct
   const webView = useRef<WebView<unknown>>(null);
   const isAssist = mode === 'ASSIST';
   const source = useMemo(() => ({
-    html: buildMediaCallHtml({ mode, robotId, existingSessionId, incidentId, livekitUrl, livekitToken }),
+    html: buildMediaCallHtml({ mode, robotId, existingSessionId, incidentId,
+      livekitUrl: secureMediaOrigin(livekitUrl) || undefined, livekitToken }),
     baseUrl: 'https://mediassistrover.duckdns.org',
   }), [mode, robotId, existingSessionId, incidentId, livekitUrl, livekitToken]);
 
@@ -28,7 +30,8 @@ export const MediaPlayer = forwardRef<MediaPlayerHandle, MediaPlayerProps>(funct
       ref={webView}
       source={source}
       style={{ flex: 1, backgroundColor: '#000' }}
-      originWhitelist={['https://*', 'http://*', 'about:blank']}
+      originWhitelist={['https://*', 'about:blank']}
+      mixedContentMode="never"
       javaScriptEnabled
       domStorageEnabled
       mediaPlaybackRequiresUserAction={false}

@@ -170,6 +170,7 @@ import {
   buildRestrictedMapMarker,
   isRestrictedIntrusionActive,
   isRestrictedIntrusionUnread,
+  mergeRestrictedIntrusionLists,
 } from './restrictedIntrusionHelper';
 
 const MODAL_DISMISS_SETTLE_MS = Platform.OS === 'ios' ? 480 : 120;
@@ -326,6 +327,10 @@ export const AlertScreen: React.FC = () => {
   }, [liveIncidents]);
   const [isLoadingIncidents, setIsLoadingIncidents] = useState(false);
   const [liveAlerts, setLiveAlerts] = useState<AlertResponse[]>([]);
+  const [inboxRestrictedAlerts, setInboxRestrictedAlerts] = useState<{
+    scope: string;
+    rows: AlertResponse[];
+  } | null>(null);
   const liveAlertsRef = useRef<AlertResponse[]>([]);
   useEffect(() => {
     liveAlertsRef.current = liveAlerts;
@@ -500,6 +505,18 @@ export const AlertScreen: React.FC = () => {
     [currentUser, staffMe, shifts, rooms, liveIncidents]
   );
   const isSosDuty = sosDutyAccess.isSosDuty;
+  const zoneInboxScope = isSosDuty && signedIn ? deliveryScopeKey : '';
+  const saveZoneAlerts = useCallback((alerts: AlertResponse[]) => {
+    if (!zoneInboxScope || !currentUser?.accountId || !alerts.length) return;
+    const addressed = alerts.filter(a =>
+      isRestrictedIntrusion(a) && alertRecipientsIncludesAccount(a, currentUser.accountId)
+    );
+    if (!addressed.length) return;
+    setInboxRestrictedAlerts(previous => ({
+      scope: zoneInboxScope,
+      rows: mergeRestrictedIntrusionLists(previous?.scope === zoneInboxScope ? previous.rows : [], addressed).slice(0, 100),
+    }));
+  }, [zoneInboxScope, currentUser?.accountId]);
   const webAssistRef = useRef<AbortController | null>(null);
   const [waitingForRobotStop, setWaitingForRobotStop] = useState(false);
   const [answeringWebCall, setAnsweringWebCall] = useState(false);
@@ -1447,7 +1464,9 @@ export const AlertScreen: React.FC = () => {
     try {
       const page = await alertApi.getAlerts({ page: 0, size });
       if (!isCurrent()) return [];
-      const result = (page?.content || []).filter(a => !isRestrictedIntrusion(a));
+      const content = page?.content || [];
+      saveZoneAlerts(content);
+      const result = content.filter(a => !isRestrictedIntrusion(a));
       liveAlertsRef.current = result;
       setLiveAlerts(result);
       lastAlertsFetchOkRef.current = true;
@@ -1460,7 +1479,7 @@ export const AlertScreen: React.FC = () => {
     } finally {
       if (isCurrent()) setIsLoadingAlerts(false);
     }
-  }, []);
+  }, [saveZoneAlerts]);
   const lastBatchProgressSyncAtRef = useRef(0);
   const lastNormalBgPollAtRef = useRef(0);
   const lastIdleMediaSessionPollAtRef = useRef(0);
@@ -1958,6 +1977,31 @@ export const AlertScreen: React.FC = () => {
     update: updateIntrusion,
   } = useRestrictedIntrusions(intrusionScope, alertPollingPlan.intervalMs);
 
+  useEffect(() => {
+    setInboxRestrictedAlerts(prev => prev?.scope === zoneInboxScope ? prev : null);
+  }, [zoneInboxScope]);
+
+  const mergedIntrusions = React.useMemo(() => {
+    if (!zoneInboxScope) return [];
+    const inbox = inboxRestrictedAlerts?.scope === zoneInboxScope ? inboxRestrictedAlerts.rows : [];
+    return mergeRestrictedIntrusionLists(inbox, intrusions);
+  }, [zoneInboxScope, intrusions, inboxRestrictedAlerts]);
+
+  const handleUpdateIntrusion = useCallback(
+    (updated: AlertResponse) => {
+      updateIntrusion(updated);
+      saveZoneAlerts([updated]);
+    },
+    [updateIntrusion, saveZoneAlerts]
+  );
+
+  const handleRefreshIntrusions = useCallback(async () => {
+    await Promise.all([
+      intrusionScope ? refreshIntrusions() : Promise.resolve(),
+      fetchAlerts(userAccountIdRef.current, 60).then(() => undefined),
+    ]);
+  }, [intrusionScope, refreshIntrusions, fetchAlerts]);
+
   const pollAll = useCallback(async () => {
     if (alertPollingPlan.mode === 'PAUSED' || appStateRef.current !== 'active') return;
     if (isPollingRef.current) return;
@@ -2036,7 +2080,9 @@ export const AlertScreen: React.FC = () => {
           size: alertPollingPlan.pageSize,
         });
         if (accountAtStart && userAccountIdRef.current !== accountAtStart) return;
-        const openAlerts = (openPage?.content || []).filter(a => !isRestrictedIntrusion(a));
+        const openContent = openPage?.content || [];
+        saveZoneAlerts(openContent);
+        const openAlerts = openContent.filter(a => !isRestrictedIntrusion(a));
         const mergedAlerts = mergeBackgroundOpenAlerts(liveAlertsRef.current, openAlerts, 60);
         liveAlertsRef.current = mergedAlerts;
         setLiveAlerts(mergedAlerts);
@@ -2081,6 +2127,7 @@ export const AlertScreen: React.FC = () => {
     alertPollingPlan.pageSize,
     fetchIncidents,
     fetchAlerts,
+    saveZoneAlerts,
     fetchMediaSessions,
     syncDeliveryNotifications,
     syncDeliveryProgressDetails,
@@ -2979,8 +3026,8 @@ export const AlertScreen: React.FC = () => {
   );
 
   const activeIntrusions = React.useMemo(
-    () => intrusions.filter(isRestrictedIntrusionActive),
-    [intrusions]
+    () => mergedIntrusions.filter(isRestrictedIntrusionActive),
+    [mergedIntrusions]
   );
   const intrusionKeys = React.useMemo(
     () => activeIntrusions.map(a => 'zone:' + a.alertId),
@@ -3126,12 +3173,12 @@ export const AlertScreen: React.FC = () => {
       );
     }
 
-    if (intrusionScope && intrusionsLoaded) {
+    if ((intrusionScope && intrusionsLoaded) || sosAlertsLoadedScope === deliveryScopeKey) {
       runSource(
         'intrusions',
         collectSosAlertSignalCandidates({
           source: 'intrusions',
-          alerts: intrusions,
+          alerts: mergedIntrusions,
         })
       );
     }
@@ -3208,7 +3255,7 @@ export const AlertScreen: React.FC = () => {
     sosAlertsLoaded,
     displayAlerts,
     liveIncidents,
-    intrusions,
+    mergedIntrusions,
     handoverAlerts,
     showSOSCall,
     activeCall,
@@ -3598,10 +3645,10 @@ export const AlertScreen: React.FC = () => {
   const refreshSosInbox = () => {
     if (sosSubView === 'fb_feed') {
       void refreshNormalDeliveryFeed();
-      if (intrusionScope) void refreshIntrusions();
     } else {
       void fetchAlerts(userAccountIdRef.current);
     }
+    if (intrusionScope) void refreshIntrusions();
     if (sosHandoverScope) void refreshSosHandoverAlerts();
     void fetchIncidents(userAccountIdRef.current);
   };
@@ -3653,7 +3700,7 @@ export const AlertScreen: React.FC = () => {
           </MobileBottomSheet>
       )}
       <SosInboxTabs value={sosSubView} onChange={setSosSubView}
-        unread={sosUnifiedFeed.unreadCount + unreadZoneIds.size} waiting={activeAlertCount} />
+        unread={sosUnifiedFeed.unreadCount + unreadZoneIds.size} waiting={activeAlertCount + activeIntrusions.length} />
 
       {sosSubView === 'fb_feed' ? (
         <ScrollView
@@ -3682,19 +3729,19 @@ export const AlertScreen: React.FC = () => {
             </View>
           )}
           {isFocused && appState === 'active' && <SosFeedFilter value={sosFeedFilter} onChange={setSosFeedFilter}
-            counts={{ all: sosUnifiedFeed.totalCount + intrusions.length, unread: sosUnifiedFeed.unreadCount + unreadZoneIds.size,
-              sos: sosUnifiedFeed.sosCount + intrusions.length, delivery: sosUnifiedFeed.deliveryCount }} />}
+            counts={{ all: sosUnifiedFeed.totalCount + mergedIntrusions.length, unread: sosUnifiedFeed.unreadCount + unreadZoneIds.size,
+              sos: sosUnifiedFeed.sosCount + mergedIntrusions.length, delivery: sosUnifiedFeed.deliveryCount }} />}
 
           {isFocused && appState === 'active' && (
             <SosNotificationTimeline
-              key={intrusionScope + ':' + sosFeedFilter}
+              key={zoneInboxScope + ':' + sosFeedFilter}
               feed={sosUnifiedFeed}
               nowMs={nowMs}
               renderEntry={renderSosNotification}
-              alerts={sosFeedFilter === 'delivery' ? [] : intrusions}
+              alerts={sosFeedFilter === 'delivery' ? [] : mergedIntrusions}
               error={sosFeedFilter === 'delivery' ? undefined : intrusionError}
-              onRefresh={refreshIntrusions}
-              onUpdate={updateIntrusion}
+              onRefresh={handleRefreshIntrusions}
+              onUpdate={handleUpdateIntrusion}
               onRead={id => markBellKeysRead(['zone:' + id])}
               onOpenRestrictedOnMap={handleOpenRestrictedOnMap}
               unreadIds={sosFeedFilter === 'unread' ? unreadZoneIds : undefined}
@@ -3729,6 +3776,23 @@ export const AlertScreen: React.FC = () => {
                 onRecovered={() => { void refreshSosHandoverAlerts(); }}
               />
             ))}
+          </View>
+        )}
+        {isFocused && appState === 'active' && mergedIntrusions.length > 0 && (
+          <View style={{ marginBottom: 12 }}>
+            <SosNotificationTimeline
+              key={zoneInboxScope + ':emergency'}
+              feed={{ newEntries: [], earlierEntries: [] }}
+              nowMs={nowMs}
+              renderEntry={renderSosNotification}
+              alerts={mergedIntrusions}
+              error={intrusionError}
+              onRefresh={handleRefreshIntrusions}
+              onUpdate={handleUpdateIntrusion}
+              onRead={id => markBellKeysRead(['zone:' + id])}
+              onOpenRestrictedOnMap={handleOpenRestrictedOnMap}
+              emptyState={null}
+            />
           </View>
         )}
         {emergencyCards.length > 0 ? (
@@ -4239,7 +4303,7 @@ export const AlertScreen: React.FC = () => {
               </View>
             );
           })
-        ) : isLoadingAlerts && !liveAlerts.length ? (
+        ) : mergedIntrusions.length > 0 ? null : isLoadingAlerts && !liveAlerts.length ? (
           <ActivityIndicator style={{ marginTop: 28 }} accessibilityLabel="Đang tải cảnh báo" color={Colors.primary} />
         ) : (
           <View style={styles.emptyContainer}>

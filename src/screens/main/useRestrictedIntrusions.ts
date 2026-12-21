@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { alertApi } from '../../api/modules/alert.api';
 import type { AlertResponse } from '../../api/types';
 import { userMessage } from '../../api/userMessage';
+import { mergeRestrictedIntrusionLists } from './restrictedIntrusionHelper';
 
 const EMPTY: AlertResponse[] = [];
 type Snapshot = { scope: string; alerts: AlertResponse[]; error?: string };
@@ -63,11 +64,8 @@ export function useRestrictedIntrusions(scope: string, intervalMs: number) {
     pending.current = false;
     setSnapshot(previous => {
       if (previous?.scope !== scope) return previous;
-      const exists = previous.alerts.some(item => item.alertId === alert.alertId);
-      const nextAlerts = exists
-        ? previous.alerts.map(item => (item.alertId === alert.alertId ? alert : item))
-        : [alert, ...previous.alerts];
-      return { scope, alerts: nextAlerts };
+      // A detail response may arrive after a newer alert from the feed.
+      return { scope, alerts: mergeRestrictedIntrusionLists(previous.alerts, [alert]) };
     });
   }, [scope]);
 

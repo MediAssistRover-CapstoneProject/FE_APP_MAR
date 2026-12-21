@@ -6,7 +6,10 @@ import { mediaSessionApi } from '../../api/modules/mediaSession.api';
 import type { AlertResponse } from '../../api/types';
 import { userMessage } from '../../api/userMessage';
 import { groupSosNotificationsByDay, type SosFacebookFeedEntry, type buildSosUnifiedFacebookFeed } from '../../screens/main/facebookNotificationFeed';
-import { parseRestrictedIntrusionAlert } from '../../screens/main/restrictedIntrusionHelper';
+import {
+  parseRestrictedIntrusionAlert,
+  translateRestrictedCameraError,
+} from '../../screens/main/restrictedIntrusionHelper';
 import { MediaCallModal } from '../media/MediaCallModal';
 
 const FALSE_ALARM_PRESETS = [
@@ -60,7 +63,12 @@ function ZoneCamera({
     mediaSessionApi.openRobotObserver(robotId, controller.signal).then(result => {
       if (!controller.signal.aborted) setViewer(result);
     }).catch(err => {
-      if (!controller.signal.aborted) setError(userMessage(err, 'Chưa kết nối được camera robot.'));
+      if (!controller.signal.aborted) {
+        setError(
+          translateRestrictedCameraError(err) ||
+            userMessage(err, 'Chưa kết nối được camera robot.')
+        );
+      }
     });
     return () => controller.abort();
   }, [robotId, attempt]);
@@ -104,11 +112,20 @@ function Review({
   onRefresh,
   onFinish,
   onOpenRestrictedOnMap,
+  autoOpenCamera,
+  onAutoOpenCameraHandled,
 }: Pick<Props, 'onUpdate' | 'onRefresh' | 'onOpenRestrictedOnMap'> & {
   alert: AlertResponse;
   onFinish: (message: string) => void;
+  autoOpenCamera?: boolean;
+  onAutoOpenCameraHandled?: () => void;
 }) {
+  const id = alert.alertId;
+  const parsed = parseRestrictedIntrusionAlert(alert);
+  const robotId = parsed.robotId;
+  const hasRobot = Boolean(robotId);
   const [loaded, setLoaded] = useState(false);
+  const [historyOnly, setHistoryOnly] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -117,35 +134,44 @@ function Review({
   const [reason, setReason] = useState('');
   const mounted = useRef(false);
   const submitting = useRef(false);
-  const id = alert.alertId;
-  const parsed = parseRestrictedIntrusionAlert(alert);
+  const onUpdateRef = useRef(onUpdate);
+  onUpdateRef.current = onUpdate;
+  const isTerminalRef = useRef(parsed.isTerminal);
+  isTerminalRef.current = parsed.isTerminal;
+  useEffect(() => {
+    if (!autoOpenCamera || !loaded) return;
+    if (!historyOnly && robotId) setCamera(true);
+    onAutoOpenCameraHandled?.();
+  }, [autoOpenCamera, loaded, historyOnly, robotId, onAutoOpenCameraHandled]);
 
   useEffect(() => {
     let current = true;
     mounted.current = true;
     setLoaded(false);
+    setHistoryOnly(false);
     setError('');
     alertApi.getAlertDetail(id).then(detail => {
       if (!current) return;
       if (detail.alertId !== id || !isRestrictedIntrusion(detail)) {
         throw new Error('Không tìm thấy cảnh báo vùng cấm này.');
       }
-      onUpdate(detail);
+      onUpdateRef.current(detail);
       setLoaded(true);
     }).catch(err => {
       if (!current) return;
       const status = (err as { status?: number } | null)?.status;
-      if (parsed.isTerminal && (status === 403 || status === 404)) {
+      if (isTerminalRef.current && (status === 403 || status === 404)) {
+        setHistoryOnly(true);
         setLoaded(true);
         return;
       }
       setError(userMessage(err, 'Chưa tải được chi tiết cảnh báo.'));
     });
     return () => { current = false; mounted.current = false; };
-  }, [id, attempt, onUpdate, parsed.isTerminal]);
+  }, [id, attempt]);
 
   const submit = async (action: 'ack' | 'resolve' | 'false') => {
-    if (!loaded || submitting.current) return;
+    if (!loaded || historyOnly || !parsed.isActive || submitting.current) return;
     submitting.current = true;
     setBusy(true);
     setError('');
@@ -172,13 +198,8 @@ function Review({
   };
 
   const confirmAndOpenMap = async () => {
-    if (!loaded || submitting.current) return;
+    if (!loaded || historyOnly || !parsed.isActive || submitting.current) return;
     if (parsed.status === 'ACKNOWLEDGED') {
-      setCamera(false);
-      onOpenRestrictedOnMap?.(alert);
-      return;
-    }
-    if (parsed.status !== 'OPEN') {
       setCamera(false);
       onOpenRestrictedOnMap?.(alert);
       return;
@@ -207,8 +228,6 @@ function Review({
     }
   };
 
-  const robotId = parsed.robotId;
-  const hasRobot = Boolean(robotId);
   const locationText = parsed.personLocation
     ? `Vị trí ghi nhận: X ${parsed.personLocation.xM.toFixed(2)}m · Y ${parsed.personLocation.yM.toFixed(2)}m${
         parsed.personLocation.rangeM != null
@@ -245,16 +264,28 @@ function Review({
           ) : alert.message ? (
             <Text style={s.historyMeta}>{userMessage(alert.message, '')}</Text>
           ) : null}
-          {onOpenRestrictedOnMap ? (
-            <TouchableOpacity
-              accessibilityRole="button"
-              style={s.mapBtn}
-              onPress={() => onOpenRestrictedOnMap(alert)}
-            >
-              <MapPin size={15} color="#126585" />
-              <Text style={s.link}>Xem lại vị trí trên bản đồ</Text>
-            </TouchableOpacity>
-          ) : null}
+          <View style={s.actions}>
+            {!historyOnly && hasRobot && robotId ? (
+              <TouchableOpacity
+                accessibilityRole="button"
+                style={s.mapBtn}
+                onPress={() => setCamera(true)}
+              >
+                <Video size={15} color="#126585" />
+                <Text style={s.link}>Xem trực tiếp hiện tại</Text>
+              </TouchableOpacity>
+            ) : null}
+            {onOpenRestrictedOnMap ? (
+              <TouchableOpacity
+                accessibilityRole="button"
+                style={s.mapBtn}
+                onPress={() => onOpenRestrictedOnMap(alert)}
+              >
+                <MapPin size={15} color="#126585" />
+                <Text style={s.link}>Xem lại vị trí trên bản đồ</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
         </View>
       ) : <>
         <Text style={s.meta}>Kiểm tra xem có người trong vùng cấm trước khi xác nhận hoặc báo nhầm.</Text>
@@ -330,27 +361,29 @@ function Review({
             <Text style={s.white}>Gửi báo nhầm</Text>
           </TouchableOpacity>
         </View>}
-        {camera && hasRobot && robotId && (
-          <ZoneCamera
-            robotId={robotId}
-            zone={parsed.zoneName}
-            alertStatus={parsed.status}
-            canDecide={loaded && parsed.isActive}
-            busy={busy}
-            onConfirm={confirmAndOpenMap}
-            onFalseAlarm={() => {
-              setCamera(false);
-              setEnterReason(true);
-              setReason(prev => (prev.trim().length >= 5 ? prev : FALSE_ALARM_PRESETS[0]));
-            }}
-            onOpenMap={() => {
-              setCamera(false);
-              onOpenRestrictedOnMap?.(alert);
-            }}
-            onClose={() => setCamera(false)}
-          />
-        )}
       </>}
+      {/* Keep the same player mounted when another responder closes the alert. */}
+      {camera && !historyOnly && robotId && (
+        <ZoneCamera
+          key={robotId}
+          robotId={robotId}
+          zone={parsed.zoneName}
+          alertStatus={parsed.isFalseAlarm ? 'FALSE_ALARM' : parsed.status}
+          canDecide={loaded && parsed.isActive}
+          busy={busy}
+          onConfirm={confirmAndOpenMap}
+          onFalseAlarm={() => {
+            setCamera(false);
+            setEnterReason(true);
+            setReason(prev => (prev.trim().length >= 5 ? prev : FALSE_ALARM_PRESETS[0]));
+          }}
+          onOpenMap={() => {
+            setCamera(false);
+            onOpenRestrictedOnMap?.(alert);
+          }}
+          onClose={() => setCamera(false)}
+        />
+      )}
     </View>
   );
 }
@@ -369,7 +402,9 @@ export function SosNotificationTimeline({
   unreadIds,
 }: Props) {
   const [selected, setSelected] = useState<string | null>(null);
+  const [autoCameraId, setAutoCameraId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState('');
+
   const days = useMemo(() => {
     // Keep an open review mounted when opening it also marks the alert as read.
     const visible = unreadIds ? alerts.filter(a => a.alertId === selected || unreadIds.has(a.alertId)) : alerts;
@@ -394,6 +429,7 @@ export function SosNotificationTimeline({
                 <TouchableOpacity accessibilityRole="button" accessibilityState={{ expanded }} style={s.row}
                   onPress={() => {
                     setFeedback('');
+                    setAutoCameraId(null);
                     setSelected(expanded ? null : alert.alertId);
                     if (!expanded) onRead(alert.alertId);
                   }}>
@@ -409,6 +445,21 @@ export function SosNotificationTimeline({
                   </View>
                   <Chevron size={17} color="#597081" />
                 </TouchableOpacity>
+                {!expanded && parsed.isActive && parsed.robotId ? (
+                  <TouchableOpacity
+                    accessibilityRole="button"
+                    style={s.quickCameraRow}
+                    onPress={() => {
+                      setFeedback('');
+                      setSelected(alert.alertId);
+                      setAutoCameraId(alert.alertId);
+                      onRead(alert.alertId);
+                    }}
+                  >
+                    <Video size={15} color="#fff" />
+                    <Text style={s.quickCameraText}>Xem camera robot</Text>
+                  </TouchableOpacity>
+                ) : null}
                 {expanded && (
                   <Review
                     alert={alert}
@@ -416,6 +467,10 @@ export function SosNotificationTimeline({
                     onRefresh={onRefresh}
                     onFinish={setFeedback}
                     onOpenRestrictedOnMap={onOpenRestrictedOnMap}
+                    autoOpenCamera={autoCameraId === alert.alertId}
+                    onAutoOpenCameraHandled={() =>
+                      setAutoCameraId(cur => (cur === alert.alertId ? null : cur))
+                    }
                   />
                 )}
               </View>
@@ -445,6 +500,8 @@ const s = StyleSheet.create({
   details: { gap: 10, paddingBottom: 12 },
   actions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' },
   camera: { backgroundColor: '#126585', borderRadius: 10, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 44 },
+  quickCameraRow: { backgroundColor: '#126585', borderRadius: 10, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, minHeight: 38, marginBottom: 10, paddingHorizontal: 12 },
+  quickCameraText: { color: '#fff', fontSize: 13, fontWeight: '700' },
   confirmBtn: { backgroundColor: '#059669', borderRadius: 10, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingHorizontal: 14, minHeight: 44 },
   outline: { borderColor: '#BCCDD6', borderWidth: 1, borderRadius: 10, paddingHorizontal: 14, minHeight: 44, justifyContent: 'center' },
   mapBtn: { alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: 6, borderWidth: 1, borderColor: '#BAE6FD', backgroundColor: '#E0F2FE', borderRadius: 9, paddingHorizontal: 12, paddingVertical: 8, marginTop: 4 },

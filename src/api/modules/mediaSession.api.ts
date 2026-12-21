@@ -315,13 +315,12 @@ export const mediaSessionApi = {
 
   /** Open a view-only camera for the robot named by a restricted-zone alert. */
   async openRobotObserver(robotId: string, signal: AbortSignal) {
+    if (signal.aborted) throw createAbortError();
     const findShared = async () =>
       (await this.getSessions()).find(session => isSharedManualMonitorSession(session, robotId));
-    let session = await findShared();
-    if (signal.aborted) throw createAbortError();
-    if (!session) {
+    const acquireNewOrConflictSession = async () => {
       try {
-        session = await this.createSession({ robotId, mode: 'MONITOR' });
+        return await this.createSession({ robotId, mode: 'MONITOR' });
       } catch (error) {
         const isConflict =
           (error as { status?: number })?.status === 409 ||
@@ -330,27 +329,64 @@ export const mediaSessionApi = {
             .includes('ROBOT_MEDIA_SESSION_ALREADY_OPEN');
         if (signal.aborted || !isConflict) throw error;
         const latest = await this.getSessions();
-        session =
+        const recovered =
           latest.find(item => isSharedManualMonitorSession(item, robotId)) ||
           latest.find(item => isObservableMonitorSession(item, robotId));
-        if (!session) throw error;
+        if (!recovered) throw error;
+        return recovered;
       }
+    };
+    const prepareAndWaitToken = async (candidate: MediaSessionResponse) => {
+      if (!isObservableMonitorSession(candidate, robotId)) {
+        throw new Error('Chưa có phiên camera phù hợp cho robot này.');
+      }
+      let ready = candidate;
+      if (ready.state === 'RINGING' || (ready.state === 'CONNECTING' && !ready.staffAccountId)) {
+        ready = await this.acceptSession(ready.sessionId);
+        if (signal.aborted) throw createAbortError();
+        if (ready.sessionId !== candidate.sessionId || (ready.incidentId ?? null) !== (candidate.incidentId ?? null) ||
+            !isObservableMonitorSession(ready, robotId)) {
+          throw new Error('Phiên camera đã thay đổi. Vui lòng mở lại.');
+        }
+      }
+      const credentials = await this.waitForObserverToken(ready.sessionId, {
+        signal,
+        timeoutMs: 20_000,
+      });
+      if (signal.aborted) throw createAbortError();
+      if (!credentials.url || !credentials.token ||
+        (credentials.session && (credentials.session.sessionId !== ready.sessionId ||
+          credentials.session.robotId !== robotId || credentials.session.mode !== 'MONITOR'))) {
+        throw new Error('Máy chủ chưa cấp quyền xem camera của robot này.');
+      }
+      return { sessionId: ready.sessionId, url: credentials.url, token: credentials.token };
+    };
+
+    let session = await findShared();
+    if (signal.aborted) throw createAbortError();
+    const reusedInitialShared = Boolean(session);
+    if (!session) {
+      session = await acquireNewOrConflictSession();
     }
     if (signal.aborted) throw createAbortError();
-    if (!isObservableMonitorSession(session, robotId)) {
-      throw new Error('Chưa có phiên camera phù hợp cho robot này.');
-    }
-    if (session.state === 'RINGING' || (session.state === 'CONNECTING' && !session.staffAccountId)) {
-      session = await this.acceptSession(session.sessionId);
+    try {
+      return await prepareAndWaitToken(session);
+    } catch (err) {
+      if (!reusedInitialShared || signal.aborted) throw err;
+      const status = (err as { status?: number })?.status;
+      if (status === 401 || status === 403) throw err;
+      const failure = err as { code?: string; message?: string };
+      const upper = [failure?.code, failure?.message].join(' ').toUpperCase();
+      const isClosedSession =
+        status === 404 ||
+        status === 410 ||
+        upper.includes('MEDIA_SESSION_CLOSED') ||
+        upper.includes('SESSION_EXPIRED');
+      if (!isClosedSession) throw err;
+      const fresh = await acquireNewOrConflictSession();
       if (signal.aborted) throw createAbortError();
+      return await prepareAndWaitToken(fresh);
     }
-    const credentials = await this.waitForObserverToken(session.sessionId, { signal });
-    if (!credentials.url || !credentials.token ||
-      (credentials.session && (credentials.session.sessionId !== session.sessionId ||
-        credentials.session.robotId !== robotId || credentials.session.mode !== 'MONITOR'))) {
-      throw new Error('Máy chủ chưa cấp quyền xem camera của robot này.');
-    }
-    return { sessionId: session.sessionId, url: credentials.url, token: credentials.token };
   },
 
   /**

@@ -2,15 +2,17 @@ import {
   DisconnectReason, LogLevel, Room, RoomEvent, Track, setLogLevel,
   type RemoteParticipant, type RemoteTrack, type RemoteTrackPublication,
 } from 'livekit-client';
+import { secureMediaOrigin } from './secureMediaOrigin';
 import type { CallStatus, MediaPlayerEvent, MediaPlayerProps } from './mediaPlayerTypes';
 
 interface WebRoomOptions extends MediaPlayerProps {
   video: HTMLVideoElement;
   audio: HTMLAudioElement | null;
+  onPlaybackBlocked?: (blocked: boolean) => void;
 }
 
 export function startWebRoom({
-  robotId, existingSessionId, mode, livekitUrl, livekitToken, video, audio, onEvent,
+  robotId, existingSessionId, mode, livekitUrl, livekitToken, video, audio, onEvent, onPlaybackBlocked,
 }: WebRoomOptions) {
   const assist = mode === 'ASSIST';
   const identity = 'robot-' + robotId;
@@ -22,6 +24,7 @@ export function startWebRoom({
   let micBusy = false;
   let speakerMuted = false;
   let audioBlocked = false;
+  let videoBlocked = false;
   let videoTrack: RemoteTrack | undefined;
   let audioTrack: RemoteTrack | undefined;
   let phase: CallStatus = 'INIT';
@@ -41,6 +44,7 @@ export function startWebRoom({
   function close() {
     if (closed) return;
     closed = true;
+    if (videoBlocked) onPlaybackBlocked?.(false);
     clearTimeout(watchdog);
     clearTimeout(waitingForMic);
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', resumeMedia);
@@ -62,6 +66,7 @@ export function startWebRoom({
     if (closed || !connected) return;
     status('ROOM_CONNECTED');
     clearTimeout(watchdog);
+    if (videoBlocked) return;
     // Start even when the Pi never publishes a camera track.
     watchdog = setTimeout(() => {
       status('TIMEOUT', 'Đã vào phòng nhưng chưa nhận được hình ảnh từ robot. Hãy thử kết nối lại.');
@@ -70,9 +75,13 @@ export function startWebRoom({
   }
 
   function firstFrame() {
-    if (!connected || !videoTrack || videoTrack.isMuted || !video.srcObject ||
+    if (closed || !connected || !videoTrack || videoTrack.isMuted || video.paused || !video.srcObject ||
         video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
     clearTimeout(watchdog);
+    if (videoBlocked) {
+      videoBlocked = false;
+      onPlaybackBlocked?.(false);
+    }
     status('CONNECTED');
   }
 
@@ -97,9 +106,28 @@ export function startWebRoom({
     }, 5000);
   }
 
+  // A muted video can still require a tap in iOS Low Power Mode.
+  function playVideo() {
+    if (closed || !videoTrack || !video.srcObject) return;
+    const track = videoTrack;
+    if (videoBlocked) {
+      videoBlocked = false;
+      onPlaybackBlocked?.(false);
+      waitForVideo();
+    }
+    video.muted = true;
+    video.playsInline = true;
+    void video.play().then(firstFrame).catch(error => {
+      if (closed || videoTrack !== track || error?.name !== 'NotAllowedError') return;
+      videoBlocked = true;
+      clearTimeout(watchdog);
+      onPlaybackBlocked?.(true);
+    });
+  }
+
   function resumeMedia() {
     if (document.hidden || !connected || closed) return;
-    if (videoTrack && video.paused) void video.play().catch(() => waitForVideo());
+    if (videoTrack && video.paused) playVideo();
     if (audioTrack && audio?.paused && !speakerMuted) attachSpeaker();
   }
 
@@ -162,7 +190,8 @@ export function startWebRoom({
 
   function wanted(pub: RemoteTrackPublication, participant: RemoteParticipant) {
     return participant.identity === identity && (
-      (pub.kind === Track.Kind.Video && pub.source === Track.Source.Camera) ||
+      (pub.kind === Track.Kind.Video && (pub.source === Track.Source.Camera ||
+        (pub.source === Track.Source.Unknown && /^(?:robot[-_ ])?camera$/i.test(pub.trackName || '')))) ||
       (assist && pub.kind === Track.Kind.Audio && pub.source === Track.Source.Microphone)
     );
   }
@@ -174,8 +203,9 @@ export function startWebRoom({
       videoTrack?.detach(video);
       videoTrack = track;
       video.muted = true;
+      video.playsInline = true;
       track.attach(video);
-      void video.play().catch(() => {}); // A rejected play is bounded by the first-frame timeout.
+      playVideo();
     } else if (assist && audio && audioTrack !== track) {
       clearTimeout(waitingForMic);
       audioTrack?.detach(audio);
@@ -214,6 +244,8 @@ export function startWebRoom({
     if (track === videoTrack) {
       track.detach(video);
       videoTrack = undefined;
+      videoBlocked = false;
+      onPlaybackBlocked?.(false);
       waitForVideo();
     } else if (track === audioTrack && audio) {
       track.detach(audio);
@@ -226,6 +258,7 @@ export function startWebRoom({
     if (audioTrack && pub.track === audioTrack) reportSpeaker(false);
   });
   room.on(RoomEvent.TrackUnmuted, pub => {
+    if (videoTrack && pub.track === videoTrack) playVideo();
     if (audioTrack && pub.track === audioTrack) attachSpeaker();
   });
   room.on(RoomEvent.AudioPlaybackStatusChanged, () => reportSpeaker(!room.canPlaybackAudio));
@@ -248,15 +281,14 @@ export function startWebRoom({
 
   async function connect() {
     try {
-      const url = new URL(livekitUrl);
-      if (!robotId || !livekitToken || url.protocol !== 'wss:' || url.username || url.password ||
-          url.search || url.hash || url.pathname !== '/') {
+      const url = secureMediaOrigin(livekitUrl);
+      if (!robotId || !livekitToken || !url) {
         fail('Thông tin kết nối camera chưa hợp lệ.');
         return;
       }
       status('CONNECTING');
       watchdog = setTimeout(() => fail('Không kết nối được phòng. Kiểm tra mạng và thử lại.'), 25000);
-      await room.connect(livekitUrl, livekitToken, {
+      await room.connect(url, livekitToken, {
         autoSubscribe: false, maxRetries: 1, peerConnectionTimeout: 10000, websocketTimeout: 10000,
       });
       if (closed) {
@@ -271,5 +303,5 @@ export function startWebRoom({
   }
 
   void connect();
-  return { close, toggleMic, toggleAudio };
+  return { close, toggleMic, toggleAudio, playVideo };
 }

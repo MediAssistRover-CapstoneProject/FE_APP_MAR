@@ -113,7 +113,8 @@ export function StaffWebSignals({ duty, openInbox }: {
           style={[styles.banner, { backgroundColor: urgent ? Colors.danger : Colors.primary }]}>
           <BellRing size={18} color="#fff" />
           <Text style={styles.bannerText} accessibilityRole="alert">
-            {urgent ? 'Cảnh báo khẩn cấp' : notice.kind === 'delivery' ? 'Có đơn giao mới' : 'Có cảnh báo mới'}
+            {notice.key?.startsWith('zone:') ? 'Có người vào vùng cấm' :
+              urgent ? 'Cảnh báo khẩn cấp' : notice.kind === 'delivery' ? 'Có đơn giao mới' : 'Có cảnh báo mới'}
           </Text>
           <Text style={styles.link}>Xem ngay</Text>
           <ChevronRight size={16} color="#fff" />

@@ -373,6 +373,18 @@ test('triggerSosAlertSignal and stopSosAlertSignal work across Android, iOS, Web
   assert.deepEqual(stopWebCalls, [0]);
 });
 
+test('an outdated OPEN alert cannot ring again for an accepted or confirmed incident', () => {
+  const signal = loadSosAlertSignal();
+  for (const status of ['ACKNOWLEDGED', 'IN_PROGRESS']) {
+    const candidates = signal.collectSosAlertSignalCandidates({
+      source: 'alerts',
+      alerts: [{ alertId: 'new-alert', incidentId: 'one', status: 'OPEN', notificationType: 'SOS' }],
+      incidents: [{ incidentId: 'one', status }],
+    });
+    assert.equal(candidates.length, 0);
+  }
+});
+
 test('playWebSosAlertSound schedules oscillator alert bursts via AudioContext', async () => {
   const prevAudioCtx = globalThis.AudioContext;
   const startedFreqs = [];

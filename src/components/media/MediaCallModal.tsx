@@ -87,7 +87,7 @@ interface MediaCallModalProps {
   isRetrying?: boolean;
   /** Nhãn tùy chỉnh cho nút kết thúc ở thanh điều khiển */
   endButtonLabel?: string;
-  /** Trạng thái hiện tại của sự cố để hiển thị nút xác nhận ngay khi đang xem camera MONITOR */
+  /** Trạng thái của sự cố gắn với cuộc gọi hoặc phiên xem camera. */
   incidentStatus?: string | null;
   /** Tài khoản hiện tại có quyền xác nhận/báo nhầm hay không */
   canConfirmIncident?: boolean;
@@ -97,10 +97,11 @@ interface MediaCallModalProps {
   isSubmittingDecision?: boolean;
   /** Tóm tắt vị trí đã lưu từ GET /emergency-incidents/{id}/location */
   locationSummary?: string | null;
-  /** Xác nhận sự cố ngay trong lúc phiên MONITOR đang ACTIVE */
+  /** Xác nhận trong cuộc gọi SOS hoặc khi đang xem camera. */
   onConfirmWhileViewing?: () => Promise<void> | void;
-  /** Mở luồng Báo nhầm ngay từ màn hình camera MONITOR */
+  /** Báo nhầm trong cuộc gọi SOS hoặc khi đang xem camera. */
   onFalseAlarmWhileViewing?: () => void;
+  falseAlarmEditor?: React.ReactNode;
   /** Mở bản đồ tuyến đường đến SOS ngay sau khi xác nhận trên camera */
   onOpenMapRouteWhileViewing?: () => void;
   /** Bật thanh Xác nhận / Báo nhầm ngay cả khi cảnh báo không gắn incidentId (ví dụ vùng cấm) */
@@ -193,10 +194,11 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
   isSubmittingDecision = false,
   onConfirmWhileViewing,
   onFalseAlarmWhileViewing,
+  falseAlarmEditor,
   onOpenMapRouteWhileViewing,
   showVerificationBar = false,
   confirmActionLabel = 'Xác nhận sự cố',
-  confirmedStatusLabel = 'Đã xác nhận sự cố (IN_PROGRESS)',
+  confirmedStatusLabel = 'Đã xác nhận sự cố',
   openMapActionLabel = 'Xem đường đến SOS',
   onSessionEnd,
 }) => {
@@ -368,6 +370,8 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
   const isAssist = mode === 'ASSIST';
   const voiceOnly = Platform.OS === 'web' && isAssist && callStatus === 'TIMEOUT';
   const canControlAudio = isConnected || voiceOnly || (Platform.OS === 'web' && callStatus === 'ROOM_CONNECTED');
+  // SOS is an audio call too. A delayed video frame must not block a responder.
+  const decisionReady = isConnected || (isAssist && (voiceOnly || callStatus === 'ROOM_CONNECTED'));
   const isErrorState =
     Boolean(externalError) ||
     callStatus === 'ERROR' ||
@@ -597,7 +601,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
             ) : (
               <Monitor size={12} color="#fff" />
             )}
-            <Text style={styles.modeBadgeText}>{isAssist ? 'ASSIST' : 'CHỈ XEM'}</Text>
+            <Text style={styles.modeBadgeText}>{isAssist ? 'ĐÀM THOẠI' : 'CHỈ XEM'}</Text>
           </View>
         </View>
 
@@ -658,8 +662,7 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
           )}
         </View>
 
-        {/* Active-review verification bar while MONITOR session is active */}
-        {!isAssist && (Boolean(incidentId) || Boolean(showVerificationBar)) && (
+        {(Boolean(incidentId) || showVerificationBar) && (
           <View style={styles.verifyBar}>
             {incidentStatus === 'IN_PROGRESS' || (showVerificationBar && incidentStatus === 'ACKNOWLEDGED') ? (
               <View style={styles.verifyConfirmedRow}>
@@ -670,6 +673,8 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
                 {onOpenMapRouteWhileViewing ? (
                   <TouchableOpacity
                     style={styles.verifyRouteBtn}
+                    accessibilityRole="button"
+                    disabled={isSubmittingDecision}
                     onPress={onOpenMapRouteWhileViewing}
                     activeOpacity={0.85}
                   >
@@ -683,25 +688,24 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
               incidentStatus === 'FALSE_ALARM' ? (
               <Text style={styles.verifyHintText}>
                 {showVerificationBar && !incidentId
-                  ? (incidentStatus === 'FALSE_ALARM' ? 'Đã báo nhầm' : 'Cảnh báo đã xử lý') +
-                    (isConnected && !isErrorState ? ' · Đang xem camera hiện tại' : '')
+                  ? (incidentStatus === 'FALSE_ALARM' ? 'Đã báo nhầm' : 'Cảnh báo đã xử lý')
                   : 'Sự cố đã kết thúc. Bạn không thể tiếp tục cuộc gọi này.'}
               </Text>
-            ) : canConfirmIncident ? (
+            ) : canConfirmIncident && falseAlarmEditor ? falseAlarmEditor : canConfirmIncident ? (
               <View style={styles.verifyActionContainer}>
-                {!isConnected && !isErrorState ? (
+                {!decisionReady && !isErrorState ? (
                   <Text style={styles.verifyHintText}>
-                    Đang chờ hình ảnh trực tiếp từ camera để bật nút {confirmActionLabel}...
+                    {isAssist ? 'Đang kết nối cuộc gọi SOS…' : 'Đang chờ hình ảnh trực tiếp…'}
                   </Text>
                 ) : null}
                 <View style={styles.verifyBtnRow}>
                   <TouchableOpacity
                     style={[
                       styles.verifyConfirmBtn,
-                      (!isConnected || isSubmittingDecision || isErrorState) &&
+                      (!decisionReady || isSubmittingDecision || isErrorState) &&
                         styles.verifyBtnDisabled,
                     ]}
-                    disabled={!isConnected || isSubmittingDecision || isErrorState}
+                    disabled={!decisionReady || isSubmittingDecision || isErrorState}
                     onPress={() => {
                       void onConfirmWhileViewing?.();
                     }}
@@ -720,9 +724,9 @@ export const MediaCallModal: React.FC<MediaCallModalProps> = ({
                   <TouchableOpacity
                     style={[
                       styles.verifyFalseAlarmBtn,
-                      isSubmittingDecision && styles.verifyBtnDisabled,
+                      (isSubmittingDecision || !decisionReady || isErrorState) && styles.verifyBtnDisabled,
                     ]}
-                    disabled={isSubmittingDecision}
+                    disabled={isSubmittingDecision || !decisionReady || isErrorState}
                     onPress={() => onFalseAlarmWhileViewing?.()}
                     activeOpacity={0.85}
                   >
@@ -1038,9 +1042,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    height: 38,
+    minHeight: 44,
     borderRadius: 10,
-    backgroundColor: '#0284C7',
+    backgroundColor: '#0369A1',
     paddingHorizontal: 12,
   },
   verifyBtnDisabled: {
@@ -1069,6 +1073,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   verifyConfirmedText: {
+    flexShrink: 1,
     color: '#A7F3D0',
     fontSize: 13,
     fontWeight: '700',

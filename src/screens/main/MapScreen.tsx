@@ -329,6 +329,9 @@ export const MapScreen: React.FC = () => {
   );
 
   // Trạng thái tuyến đi bộ hỗ trợ SOS (từ phòng trực SOS -> vị trí SOS đã ghi nhận)
+  const mapScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const mapCardRef = useRef<React.ComponentRef<typeof View>>(null);
+  const [mapCardTop, setMapCardTop] = useState<number | null>(null);
   const [focusedSosIncidentId, setFocusedSosIncidentId] = useState<string | null>(null);
   const [focusedSosIncident, setFocusedSosIncident] = useState<IncidentResponse | null>(null);
   const [resolvedPendingCloseIncident, setResolvedPendingCloseIncident] =
@@ -1135,6 +1138,7 @@ export const MapScreen: React.FC = () => {
   useEffect(() => {
     const incId = route.params?.focusSosIncidentId;
     if (incId) {
+      clearActiveRestrictedZone(null, serverUrlRef.current, accountKeyRef.current);
       const prefix = `${incId.trim().toLowerCase()}::`;
       for (const k of Array.from(dismissedSosKeysRef.current)) {
         if (k.startsWith(prefix)) {
@@ -1145,17 +1149,23 @@ export const MapScreen: React.FC = () => {
       setFocusedSosIncidentId(incId);
       setSosRouteReloadTick((t) => t + 1);
     }
-  }, [route.params?.focusSosIncidentId, route.params?.sosRequestNonce]);
+  }, [route.params?.focusSosIncidentId, route.params?.sosRequestNonce, clearActiveRestrictedZone]);
 
   // Nhận điều hướng từ cảnh báo vùng cấm (AlertScreen / IncidentScreen) để đồng bộ vị trí ghim mới nhất
   useEffect(() => {
     const alertId = route.params?.focusRestrictedAlertId;
     if (!alertId || !authToken || !canViewRobotCamera) return;
+    const server = serverUrlRef.current;
+    const account = accountKeyRef.current;
+    const isSelected = () => server === serverUrlRef.current && account === accountKeyRef.current &&
+      useSosContextStore.getState().getActiveRestrictedZone(server, account)?.alertId === alertId;
+    if (!isSelected()) return;
+    setShowRobotMonitor(false);
     let cancelled = false;
     void alertApi
       .getAlertDetail(alertId)
       .then((detail) => {
-        if (cancelled || !detail || detail.alertId !== alertId || !isRestrictedIntrusion(detail)) {
+        if (cancelled || !isSelected() || !detail || detail.alertId !== alertId || !isRestrictedIntrusion(detail)) {
           return;
         }
         setActiveRestrictedZone(
@@ -1396,9 +1406,14 @@ export const MapScreen: React.FC = () => {
   ]);
 
   useEffect(() => {
+    if (activeRestrictedZone) {
+      // A late SOS response must not change the map while a zone pin is selected.
+      sosRequestGuardRef.current.invalidate();
+      return;
+    }
     if (!focusedSosIncidentId) return;
     void loadSosRouteForIncident(focusedSosIncidentId);
-  }, [focusedSosIncidentId, sosRouteReloadTick, loadSosRouteForIncident]);
+  }, [focusedSosIncidentId, sosRouteReloadTick, loadSosRouteForIncident, activeRestrictedZone]);
 
   const handleCloseSosRoute = useCallback(() => {
     sosRequestGuardRef.current.invalidate();
@@ -1452,8 +1467,24 @@ export const MapScreen: React.FC = () => {
     ]
   );
 
+  // Open the requested pin or walking route above the fold, without resetting scroll on every poll.
+  const mapFocusKey = activeRestrictedZone?.alertId ||
+    (sosRouteState.kind !== 'IDLE' && sosRouteState.kind !== 'LOADING' ? focusedSosIncidentId : null);
+  useEffect(() => {
+    if (!isFocused || !mapFocusKey) return;
+    const frame = requestAnimationFrame(() => {
+      const card = mapCardRef.current;
+      if (Platform.OS === 'web' && card instanceof HTMLElement) {
+        card.scrollIntoView({ block: 'start' });
+      } else if (mapCardTop != null) {
+        mapScrollRef.current?.scrollTo({ y: Math.max(0, mapCardTop - 8), animated: false });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [isFocused, mapFocusKey, mapCardTop, route.params?.sosRequestNonce, route.params?.restrictedRequestNonce]);
+
   const showCompleteSosSheet = Boolean(
-    completionIncidentId && completionIncidentId === focusedSosIncidentId &&
+    !activeRestrictedZone && completionIncidentId && completionIncidentId === focusedSosIncidentId &&
     mapCompletionUi.visible && !mapCompletionUi.isRetryCloseOnly && isFocused && canViewRobotCamera
   );
   useEffect(() => {
@@ -1851,7 +1882,7 @@ export const MapScreen: React.FC = () => {
       ? sosRouteState.fallbackLocations || null
       : null;
   const renderableSosRoute =
-    candidateSosRoute &&
+    !activeRestrictedZone && candidateSosRoute &&
     activeMap &&
     (!candidateSosRoute.mapId || candidateSosRoute.mapId === activeMap.mapId) &&
     (!candidateSosRoute.mapAssetHash ||
@@ -1863,6 +1894,7 @@ export const MapScreen: React.FC = () => {
     <View style={styles.container}>
       <StaffHeader title="Bản đồ" subtitle={activeMap?.mapName || activeFloor?.floorName || 'Bản đồ bệnh viện'} />
       <ScrollView
+        ref={mapScrollRef}
         style={styles.mainScroll}
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
@@ -1954,7 +1986,7 @@ export const MapScreen: React.FC = () => {
             </TouchableOpacity>
 
             {/* 3. Camera & Đàm thoại (chỉ hiện với Staff trực SOS / Admin) */}
-            {canViewRobotCamera && (
+            {canViewRobotCamera && !activeRestrictedZone && (
               <TouchableOpacity
                 style={styles.heroActionCol}
                 accessibilityRole="button"
@@ -1996,7 +2028,7 @@ export const MapScreen: React.FC = () => {
           </View>
         )}
 
-        <View style={styles.mapCard}>
+        <View ref={mapCardRef} style={styles.mapCard} onLayout={event => setMapCardTop(event.nativeEvent.layout.y)}>
           <View style={styles.mapCardHeaderRow}>
             <View style={{ flex: 1 }}>
               <Text style={styles.mapCardTitle}>Sơ đồ bệnh viện</Text>
@@ -2021,7 +2053,7 @@ export const MapScreen: React.FC = () => {
           </View>
 
           {/* Tuyến đi bộ hỗ trợ SOS (độc lập với điều phối robot) */}
-          {sosRouteState.kind !== 'IDLE' && (
+          {!activeRestrictedZone && sosRouteState.kind !== 'IDLE' && (
             <View
               style={[
                 styles.sosRouteCard,
@@ -2043,7 +2075,7 @@ export const MapScreen: React.FC = () => {
                     <Text style={styles.sosRouteTitle}>
                       {sosRouteState.route.isPreviewOnly
                         ? '📍 Vị trí nghi té ngã đã ghi nhận (Chưa xác nhận)'
-                        : `🆘 Tuyến đi bộ hỗ trợ SOS · ${formatDistanceFromCm(sosRouteState.route.distanceCm)}`}
+                        : `Đường đi bộ · ${formatDistanceFromCm(sosRouteState.route.distanceCm)}`}
                     </Text>
                     <TouchableOpacity accessibilityRole="button" accessibilityLabel="Đóng tuyến SOS" hitSlop={10} onPress={handleCloseSosRoute}>
                       <X size={16} color="#64748B" />
@@ -2051,7 +2083,7 @@ export const MapScreen: React.FC = () => {
                   </View>
                   {!sosRouteState.route.isPreviewOnly && sosRouteState.route.origin ? (
                     <Text style={styles.sosRouteMeta}>
-                      Từ: {sosRouteState.route.origin.label} → Đến: {sosRouteState.route.destination.label}
+                      {sosRouteState.route.origin.label} → {sosRouteState.route.destination.label}
                     </Text>
                   ) : null}
                   {(sosRouteState.route.destinationBasis ||
@@ -2254,7 +2286,7 @@ export const MapScreen: React.FC = () => {
             </View>
           )}
 
-          {canViewRobotCamera && sosRouteState.kind === 'IDLE' && resolvedPendingCloseIncident ? (
+          {canViewRobotCamera && !activeRestrictedZone && sosRouteState.kind === 'IDLE' && resolvedPendingCloseIncident ? (
             <View style={styles.sosPendingCloseCard}>
               <View style={styles.sosRouteHeaderRow}>
                 <Text style={styles.sosPendingCloseTitle}>
@@ -2361,19 +2393,6 @@ export const MapScreen: React.FC = () => {
                 </Text>
               ) : null}
               <View style={styles.sosRouteActions}>
-                {(activeRestrictedZone.robotId || robotData) ? (
-                  <TouchableOpacity
-                    style={styles.sosRouteRetryBtn}
-                    onPress={() => setShowRobotMonitor(true)}
-                    activeOpacity={0.85}
-                    accessibilityRole="button"
-                  >
-                    <Video size={13} color="#0369A1" />
-                    <Text style={[styles.sosRouteRetryText, { color: '#0369A1' }]}>
-                      Xem camera
-                    </Text>
-                  </TouchableOpacity>
-                ) : null}
                 {activeRestrictedZone.status === 'OPEN' ||
                 activeRestrictedZone.status === 'ACKNOWLEDGED' ? (
                   <TouchableOpacity
@@ -2431,7 +2450,7 @@ export const MapScreen: React.FC = () => {
                 robotPose={robotPose}
                 isPoseLive={isPoseLive}
                 poseEpoch={poseEpoch}
-                plannedPath={robotSnapshot?.navigationPlan?.points || null}
+                plannedPath={activeRestrictedZone || renderableSosRoute ? null : robotSnapshot?.navigationPlan?.points || null}
                 sosRoute={renderableSosRoute}
                 restrictedMarker={canViewRobotCamera ? activeRestrictedZone : null}
               />
@@ -2455,7 +2474,9 @@ export const MapScreen: React.FC = () => {
           <View style={styles.mapCardFooter}>
             <MapPin size={15} color={Colors.primary} />
             <Text style={styles.mapCardFooterText}>
-              Chạm vào phòng hoặc điểm đến để điều robot.
+              {activeRestrictedZone ? 'Vị trí ghi nhận khi có cảnh báo vùng cấm.'
+                : renderableSosRoute ? 'Đường đi bộ dành cho nhân viên trực SOS.'
+                : 'Chạm vào phòng hoặc điểm đến để điều robot.'}
             </Text>
           </View>
         </View>
@@ -3113,7 +3134,7 @@ export const MapScreen: React.FC = () => {
           MODAL 7: MÀN HÌNH CẢM ỨNG GẮN TRÊN ROBOT (ROBOT INTERFACE KIOSK)
       ======================================================== */}
       <BackendRobotMonitorModal
-        visible={canViewRobotCamera && showRobotMonitor}
+        visible={canViewRobotCamera && !activeRestrictedZone && showRobotMonitor}
         onClose={() => setShowRobotMonitor(false)}
         robot={robotData}
         battery={robotBattery}

@@ -28,7 +28,7 @@ export function SosInboxTabs({ value, onChange, unread, waiting }: {
 }
 
 const labels: Record<SosFeedFilterTab, string> = {
-  all: 'Tất cả', unread: 'Chưa đọc', sos: 'Khẩn cấp SOS', delivery: 'Giao nhận hàng',
+  all: 'Tất cả', unread: 'Chưa đọc', zone: 'Vùng cấm', delivery: 'Giao nhận hàng',
 };
 
 export function SosFeedFilter({ value, onChange, counts }: {

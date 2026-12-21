@@ -2445,6 +2445,45 @@ test('alertApi.getRestrictedIntrusionFeed keeps RESOLVED history while getRestri
   ]);
 });
 
+test('Staff routes patient emergencies separately from restricted zones, battery and delivery', () => {
+  const sos = { alertId: 'one', notificationType: 'SOS', incidentId: 'inc1', status: 'ACKNOWLEDGED',
+    dataJson: { robot_code: 'mar-v1' }, createdAt: '2026-12-21T15:16:00Z' };
+  const newer = { ...sos, alertId: 'one-newer', createdAt: '2026-12-21T15:16:01Z' };
+  const second = { ...sos, alertId: 'two', incidentId: 'inc2' };
+  const fall = { alertId: 'fall', notificationType: 'AI_SUSPECTED_FALL', status: 'CLOSED' };
+  const gesture = { alertId: 'gesture', notificationType: 'AI_GESTURE_SOS' };
+  const pin = { ...sos, alertId: 'battery', notificationType: 'ROBOT_BATTERY_LOW', severity: 'CRITICAL' };
+  const input = [sos, newer, second, fall, gesture, pin, { ...pin, rowVersion: 2, status: 'CLOSED' },
+    { alertId: 'delivery', notificationType: 'DELIVERY_SOS_HANDOVER_ARRIVED' },
+    { alertId: 'zone', notificationType: 'PATROL_RESTRICTED_INTRUSION', severity: 'CRITICAL' }];
+  const { emergencies, notices } = sosDecision.partitionSosInbox(input, []);
+  assert.deepEqual(emergencies.map(a => a.alertId), ['one-newer', 'two', 'fall', 'gesture']);
+  assert.deepEqual(notices.map(a => [a.alertId, a.status]), [['battery', 'CLOSED']]);
+});
+
+test('a delayed incident response cannot roll back the in-call route or reopen a terminal decision', () => {
+  const confirmed = { incidentId: 'first', status: 'IN_PROGRESS', rowVersion: 3 };
+  const stale = { ...confirmed, status: 'ACKNOWLEDGED', rowVersion: 2 };
+  const closed = { ...confirmed, status: 'CLOSED', rowVersion: 4 };
+  assert.equal(sosDecision.preferLatestIncident(confirmed, stale), confirmed);
+  assert.equal(sosDecision.preferLatestIncident(confirmed, closed), closed);
+  assert.equal(sosDecision.preferLatestIncident(closed, confirmed), closed);
+  assert.equal(sosDecision.preferLatestIncident(confirmed, { ...stale, rowVersion: undefined }), confirmed);
+  const next = { ...stale, incidentId: 'second' };
+  assert.equal(sosDecision.preferLatestIncident(confirmed, next), next);
+});
+
+test('SOS decisions remain available in the two-way call and route to the matching incident', () => {
+  const modal = readWorkspaceFile('src/components/media/MediaCallModal.tsx');
+  const alerts = readWorkspaceFile('src/screens/main/AlertScreen.tsx');
+  assert.match(modal, /\(Boolean\(incidentId\) \|\| showVerificationBar\) &&/);
+  assert.match(modal, /decisionReady = isConnected \|\| \(isAssist/);
+  assert.match(alerts, /activeCallIncident\?\.status === 'IN_PROGRESS' && activeCall/);
+  assert.match(alerts, /'Vị trí té ngã' : 'Vị trí robot'/);
+  assert.match(alerts, /falseAlarmEditor=/);
+  assert.match(alerts, /call\.mode === 'ASSIST' \? 'STAFF_ENDED' : 'STAFF_ENDED_VIEW'/);
+});
+
 test('Restricted-zone camera actions, map pin/highlight, and history stay wired across screens', () => {
   const hookSrc = readWorkspaceFile('src/screens/main/useRestrictedIntrusions.ts');
   assert.match(hookSrc, /getRestrictedIntrusionFeed/);
@@ -2495,20 +2534,19 @@ test('Restricted-zone camera actions, map pin/highlight, and history stay wired 
     null
   );
 
-  // ZoneCamera must live outside parsed.isTerminal ternary so terminal updates never unmount it mid-view
-  const zoneCamIdx = timelineSrc.indexOf('<ZoneCamera');
-  const terminalCloseIdx = timelineSrc.indexOf('</>}');
-  assert.ok(zoneCamIdx > -1 && terminalCloseIdx > -1, 'Expected ZoneCamera and ternary close in SosNotificationTimeline');
-  assert.ok(zoneCamIdx > terminalCloseIdx, 'ZoneCamera must be rendered outside parsed.isTerminal branch');
+  assert.match(timelineSrc, /camera && parsed\.isActive && !historyOnly && robotId/);
+  assert.match(timelineSrc, /parsed\.isActive && !historyOnly && robotId\) setCamera/);
+  assert.doesNotMatch(timelineSrc, /Xem trực tiếp hiện tại/);
   assert.match(timelineSrc, /translateRestrictedCameraError/);
   assert.match(timelineSrc, /quickCameraRow/);
+  assert.doesNotMatch(mapSrc, /activeRestrictedZone\.robotId \|\| robotData/);
 
-  // AlertScreen preserves restricted alerts from /alerts across both fb_feed and emergency subviews
   const alertSrc = readWorkspaceFile('src/screens/main/AlertScreen.tsx');
-  assert.match(alertSrc, /const mergedIntrusions = React\.useMemo/);
+  assert.equal(alertSrc.match(/<SosNotificationTimeline/g).length, 1);
+  assert.match(alertSrc, /emergencyAlerts: notices,/);
+  assert.match(alertSrc, /waiting=\{activeAlertCount\}/);
+  assert.doesNotMatch(alertSrc, /zoneInboxScope \+ ':emergency'/);
   assert.match(alertSrc, /inboxRestrictedAlerts/);
-  assert.match(alertSrc, /waiting=\{activeAlertCount \+ activeIntrusions\.length\}/);
-  assert.match(alertSrc, /key=\{zoneInboxScope \+ ':emergency'\}/);
   assert.match(alertSrc, /inboxRestrictedAlerts\?\.scope === zoneInboxScope/);
   assert.match(alertSrc, /isRestrictedIntrusion\(a\) && alertRecipientsIncludesAccount/);
 });

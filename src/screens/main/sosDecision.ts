@@ -306,6 +306,49 @@ export function classifyEmergencyAlertKind(
   return 'OTHER';
 }
 
+/** A poll started before /confirm must not remove the map button when it finishes later. */
+export function preferLatestIncident(previous: IncidentResponse | undefined, next: IncidentResponse) {
+  if (!previous || previous.incidentId !== next.incidentId) return next;
+  if (previous.rowVersion != null && next.rowVersion != null && previous.rowVersion !== next.rowVersion) {
+    return previous.rowVersion > next.rowVersion ? previous : next;
+  }
+  if (isTerminalIncidentStatus(next.status)) return next;
+  if (isTerminalIncidentStatus(previous.status) ||
+      (previous.status === 'IN_PROGRESS' && next.status !== 'IN_PROGRESS') ||
+      (previous.status === 'ACKNOWLEDGED' && next.status === 'OPEN')) return previous;
+  return next;
+}
+
+/** One row per incident. Distinct calls from the same robot can arrive in the same second. */
+export function partitionSosInbox(alerts: AlertResponse[], incidents: IncidentResponse[]) {
+  const byId = new Map(incidents.map(item => [item.incidentId.toLowerCase(), item]));
+  const unique = new Map<string, AlertResponse>();
+  for (const alert of alerts) {
+    const type = alert.notificationType?.trim().toUpperCase();
+    if (!alert.alertId || type === 'PATROL_RESTRICTED_INTRUSION' || type?.startsWith('DELIVERY_')) continue;
+    const key = alert.incidentId && !isBatteryAlert(alert)
+      ? 'incident:' + alert.incidentId.toLowerCase()
+      : 'alert:' + alert.alertId.toLowerCase();
+    const prev = unique.get(key);
+    if (prev && (prev.alertId === alert.alertId
+      ? (prev.rowVersion ?? 0) >= (alert.rowVersion ?? 0)
+      : (Date.parse(prev.createdAt || '') || 0) >= (Date.parse(alert.createdAt || '') || 0))) continue;
+    unique.set(key, alert);
+  }
+
+  const emergencies: AlertResponse[] = [];
+  const notices: AlertResponse[] = [];
+  for (const alert of unique.values()) {
+    const incident = alert.incidentId ? byId.get(alert.incidentId.toLowerCase()) : undefined;
+    const urgent = !isBatteryAlert(alert) && (
+      classifyEmergencyAlertKind(alert, incident) !== 'OTHER' ||
+      alert.severity === 'CRITICAL' || incident?.severity === 'CRITICAL'
+    );
+    (urgent ? emergencies : notices).push(alert);
+  }
+  return { emergencies, notices, all: [...unique.values()] };
+}
+
 export function isFallIncident(
   alertItem?: SosAlertLike | null,
   incident?: Pick<IncidentResponse, 'incidentType'> | null

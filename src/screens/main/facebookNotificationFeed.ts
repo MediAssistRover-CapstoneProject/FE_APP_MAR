@@ -9,7 +9,7 @@ import type {
   OrganizedDeliveryNotificationItem,
 } from './deliveryNotificationOrganizer';
 
-export type SosFeedFilterTab = 'all' | 'unread' | 'sos' | 'delivery';
+export type SosFeedFilterTab = 'all' | 'unread' | 'zone' | 'delivery';
 
 export interface SosFacebookFeedEntry {
   id: string;
@@ -310,7 +310,7 @@ export function buildSosUnifiedFacebookFeed(params: {
   incidents: IncidentResponse[];
   deliveryItems: OrganizedDeliveryNotificationItem[];
   readKeys: Iterable<string>;
-  filter?: SosFeedFilterTab;
+  filter?: SosFeedFilterTab | 'sos';
   nowMs?: number;
   tzOffsetMinutes?: number;
 }): {
@@ -431,6 +431,7 @@ export function buildSosUnifiedFacebookFeed(params: {
 
   const filtered = allEntries.filter((entry) => {
     if (filter === 'unread') return entry.isUnread;
+    if (filter === 'zone') return false; // Zone entries are merged by the timeline.
     if (filter === 'sos') return entry.kind === 'SOS';
     if (filter === 'delivery') return entry.kind === 'DELIVERY';
     return true;

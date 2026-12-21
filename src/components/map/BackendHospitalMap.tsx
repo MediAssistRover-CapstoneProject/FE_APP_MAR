@@ -1459,6 +1459,12 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
             const approachPillW = Math.max(approachText.length * labelFont * 0.56 + 7, 38);
             const destPillW = Math.max(destText.length * labelFont * 0.56 + 7, 44);
 
+            // On short routes the two labels can cover the whole path. Keep the pins and legend.
+            const targetPx = patientPx || destPx;
+            const labelsOverlap = originPx && targetPx &&
+              Math.abs(originPx.x - targetPx.x) < (originPillW + (patientPx ? patientPillW : destPillW)) / 2 &&
+              Math.abs(originPx.y - targetPx.y) < 3 * markerR + 2 * pillH + 6;
+
             return (
               <G>
                 {routePixelPoints.length >= 2 && (
@@ -1500,26 +1506,28 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                       stroke="#FFFFFF"
                       strokeWidth={Math.max(1.0, viewWidth / 190)}
                     />
-                    <Rect
-                      x={originPx.x - originPillW / 2}
-                      y={originPx.y - markerR - pillH - 2}
-                      width={originPillW}
-                      height={pillH}
-                      rx={pillH / 2}
-                      fill="rgba(6, 95, 70, 0.92)"
-                      stroke="#A7F3D0"
-                      strokeWidth={0.5}
-                    />
-                    <SvgText
-                      x={originPx.x}
-                      y={originPx.y - markerR - pillH * 0.5 + labelFont * 0.34 - 2}
-                      textAnchor="middle"
-                      fontSize={labelFont}
-                      fontWeight="800"
-                      fill="#FFFFFF"
-                    >
-                      {originText}
-                    </SvgText>
+                    {!labelsOverlap && <G>
+                      <Rect
+                        x={originPx.x - originPillW / 2}
+                        y={originPx.y - markerR - pillH - 2}
+                        width={originPillW}
+                        height={pillH}
+                        rx={pillH / 2}
+                        fill="rgba(6, 95, 70, 0.92)"
+                        stroke="#A7F3D0"
+                        strokeWidth={0.5}
+                      />
+                      <SvgText
+                        x={originPx.x}
+                        y={originPx.y - markerR - pillH * 0.5 + labelFont * 0.34 - 2}
+                        textAnchor="middle"
+                        fontSize={labelFont}
+                        fontWeight="800"
+                        fill="#FFFFFF"
+                      >
+                        {originText}
+                      </SvgText>
+                    </G>}
                   </>
                 )}
 
@@ -1623,26 +1631,28 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                       r={markerR * 0.38}
                       fill="#FFFFFF"
                     />
-                    <Rect
-                      x={patientPx.x - patientPillW / 2}
-                      y={patientPx.y + markerR * 1.35 + 1.5}
-                      width={patientPillW}
-                      height={pillH}
-                      rx={pillH / 2}
-                      fill={isEstimatedPatient ? 'rgba(159, 18, 57, 0.94)' : 'rgba(153, 27, 27, 0.94)'}
-                      stroke="#FECACA"
-                      strokeWidth={0.5}
-                    />
-                    <SvgText
-                      x={patientPx.x}
-                      y={patientPx.y + markerR * 1.35 + pillH * 0.5 + labelFont * 0.34 + 1.5}
-                      textAnchor="middle"
-                      fontSize={labelFont}
-                      fontWeight="800"
-                      fill="#FFFFFF"
-                    >
-                      {patientText}
-                    </SvgText>
+                    {!labelsOverlap && <G>
+                      <Rect
+                        x={patientPx.x - patientPillW / 2}
+                        y={patientPx.y + markerR * 1.35 + 1.5}
+                        width={patientPillW}
+                        height={pillH}
+                        rx={pillH / 2}
+                        fill={isEstimatedPatient ? 'rgba(159, 18, 57, 0.94)' : 'rgba(153, 27, 27, 0.94)'}
+                        stroke="#FECACA"
+                        strokeWidth={0.5}
+                      />
+                      <SvgText
+                        x={patientPx.x}
+                        y={patientPx.y + markerR * 1.35 + pillH * 0.5 + labelFont * 0.34 + 1.5}
+                        textAnchor="middle"
+                        fontSize={labelFont}
+                        fontWeight="800"
+                        fill="#FFFFFF"
+                      >
+                        {patientText}
+                      </SvgText>
+                    </G>}
                   </>
                 )}
 
@@ -1669,26 +1679,28 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
                       r={markerR * 0.38}
                       fill="#FFFFFF"
                     />
-                    <Rect
-                      x={destPx.x - destPillW / 2}
-                      y={destPx.y + markerR * 1.35 + 1.5}
-                      width={destPillW}
-                      height={pillH}
-                      rx={pillH / 2}
-                      fill={isViewpointOnlyBasis ? 'rgba(180, 83, 9, 0.94)' : 'rgba(153, 27, 27, 0.94)'}
-                      stroke={isViewpointOnlyBasis ? '#FDE68A' : '#FECACA'}
-                      strokeWidth={0.5}
-                    />
-                    <SvgText
-                      x={destPx.x}
-                      y={destPx.y + markerR * 1.35 + pillH * 0.5 + labelFont * 0.34 + 1.5}
-                      textAnchor="middle"
-                      fontSize={labelFont}
-                      fontWeight="800"
-                      fill="#FFFFFF"
-                    >
-                      {destText}
-                    </SvgText>
+                    {!labelsOverlap && <G>
+                      <Rect
+                        x={destPx.x - destPillW / 2}
+                        y={destPx.y + markerR * 1.35 + 1.5}
+                        width={destPillW}
+                        height={pillH}
+                        rx={pillH / 2}
+                        fill={isViewpointOnlyBasis ? 'rgba(180, 83, 9, 0.94)' : 'rgba(153, 27, 27, 0.94)'}
+                        stroke={isViewpointOnlyBasis ? '#FDE68A' : '#FECACA'}
+                        strokeWidth={0.5}
+                      />
+                      <SvgText
+                        x={destPx.x}
+                        y={destPx.y + markerR * 1.35 + pillH * 0.5 + labelFont * 0.34 + 1.5}
+                        textAnchor="middle"
+                        fontSize={labelFont}
+                        fontWeight="800"
+                        fill="#FFFFFF"
+                      >
+                        {destText}
+                      </SvgText>
+                    </G>}
                   </>
                 )}
               </G>
@@ -1889,14 +1901,15 @@ export const BackendHospitalMap: React.FC<BackendHospitalMapProps> = ({
           </View>
         )}
 
-        {!hasPresentation && imageFailed && (
-          <View style={styles.warningBadge} pointerEvents="none">
-            <Text style={styles.warningText}>
-              BE chưa trả ảnh PNG · đang hiển thị tọa độ waypoint/zone
-            </Text>
-          </View>
-        )}
       </View>
+
+      {!hasPresentation && imageFailed && (
+        <View style={styles.warningBadge} pointerEvents="none">
+          <Text style={styles.warningText}>
+            Chưa có ảnh nền bản đồ. Kiểm tra vị trí trước khi di chuyển.
+          </Text>
+        </View>
+      )}
 
       {/* Thanh chú thích tuyến SOS (chỉ hiện khi có tuyến SOS hợp lệ) */}
       {validSosRoute && (() => {
@@ -2077,10 +2090,6 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   warningBadge: {
-    position: 'absolute',
-    left: 8,
-    right: 8,
-    bottom: 38,
     paddingHorizontal: 8,
     paddingVertical: 5,
     borderRadius: 7,

@@ -111,7 +111,9 @@ export function collectSosAlertSignalCandidates(params: {
       const linkedInc = alert.incidentId
         ? incidentsById.get(normalizeKeyPart(alert.incidentId))
         : undefined;
-      if (!battery && linkedInc && isTerminalIncidentStatus(linkedInc.status)) continue;
+      // An old OPEN alert may still be in the feed after a responder takes the call.
+      if (!battery && linkedInc && (isTerminalIncidentStatus(linkedInc.status) ||
+          linkedInc.status === 'ACKNOWLEDGED' || linkedInc.status === 'IN_PROGRESS')) continue;
 
       const key = `sos:${id}`;
       if (seenLocal.has(key)) continue;

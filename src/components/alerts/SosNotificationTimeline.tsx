@@ -140,9 +140,9 @@ function Review({
   isTerminalRef.current = parsed.isTerminal;
   useEffect(() => {
     if (!autoOpenCamera || !loaded) return;
-    if (!historyOnly && robotId) setCamera(true);
+    if (parsed.isActive && !historyOnly && robotId) setCamera(true);
     onAutoOpenCameraHandled?.();
-  }, [autoOpenCamera, loaded, historyOnly, robotId, onAutoOpenCameraHandled]);
+  }, [autoOpenCamera, loaded, historyOnly, parsed.isActive, robotId, onAutoOpenCameraHandled]);
 
   useEffect(() => {
     let current = true;
@@ -265,16 +265,6 @@ function Review({
             <Text style={s.historyMeta}>{userMessage(alert.message, '')}</Text>
           ) : null}
           <View style={s.actions}>
-            {!historyOnly && hasRobot && robotId ? (
-              <TouchableOpacity
-                accessibilityRole="button"
-                style={s.mapBtn}
-                onPress={() => setCamera(true)}
-              >
-                <Video size={15} color="#126585" />
-                <Text style={s.link}>Xem trực tiếp hiện tại</Text>
-              </TouchableOpacity>
-            ) : null}
             {onOpenRestrictedOnMap ? (
               <TouchableOpacity
                 accessibilityRole="button"
@@ -362,8 +352,8 @@ function Review({
           </TouchableOpacity>
         </View>}
       </>}
-      {/* Keep the same player mounted when another responder closes the alert. */}
-      {camera && !historyOnly && robotId && (
+      {/* Only unresolved alerts allow live verification. History links to the recorded position. */}
+      {camera && parsed.isActive && !historyOnly && robotId && (
         <ZoneCamera
           key={robotId}
           robotId={robotId}
@@ -441,7 +431,7 @@ export function SosNotificationTimeline({
                         <Text style={[s.statusPillText, { color: colors.text }]}>{parsed.statusLabel}</Text>
                       </View>
                     </View>
-                    <Text style={s.meta}>{['Vùng cấm', parsed.statusLabel, time].filter(Boolean).join(' · ')}</Text>
+                    <Text style={s.meta}>{['Vùng cấm', time].filter(Boolean).join(' · ')}</Text>
                   </View>
                   <Chevron size={17} color="#597081" />
                 </TouchableOpacity>
